@@ -1298,6 +1298,21 @@ async fn statuses_from_meta_move_a_message_forward_once_and_only_its_own(db: PgP
         StatusCode::NOT_FOUND
     );
     assert_eq!(status_of(&h, &a).await, "sent");
+    // Nor does the account's secret open the route of the gateways' webhooks.
+    let as_a_gateway = json!({ "event": "message.ack", "sessionId": through,
+        "data": { "messageId": wamid_a, "status": "delivered" } });
+    let raw = as_a_gateway.to_string();
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/hooks/openwa/{META}"))
+        .header(
+            "x-openwa-signature",
+            common::sign(APP_SECRET, raw.as_bytes()),
+        )
+        .body(Body::from(raw))
+        .unwrap();
+    assert_eq!(h.raw(request).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(status_of(&h, &a).await, "sent");
     // The same message id reported for another number is not this message.
     assert_eq!(
         hook(&h, &statuses(other, vec![status(&wamid_a, "delivered")])).await,

@@ -462,16 +462,19 @@ fn refusal(code: i64, subcode: Option<i64>) -> Refusal {
         // customer-service window (131047), the per-recipient marketing limit (131049), the
         // message's type or media (131051, 131052, 131053), and templates (132000 to 132999:
         // not found, parameters, paused, disabled).
+        //
+        // Also here: too many messages from this number to this one recipient (131056, the
+        // pair rate limit). It is a limit, but one recipient's: treated as the number's, it
+        // would cool the number down for everybody because of one busy chat.
         100 | 130472 | 131008 | 131009 | 131021 | 131026 | 131030 | 131047 | 131049 | 131050
-        | 131051 | 131052 | 131053 | 135000 => Refusal::Message,
+        | 131051 | 131052 | 131053 | 131056 | 135000 => Refusal::Message,
         132000..=132999 => Refusal::Message,
         // Meta's own trouble: an unknown error (1, 131000), a service that is temporarily
         // unavailable (2, 131016, 133004). Nothing says the message was not handed on first.
         1 | 2 | 131000 | 131016 | 133004 => Refusal::Uncertain,
         // Who is sending, checked before anything is sent: the token (0, 190), permissions
         // (3, 10, 200 to 299), policy (368), rate limits of the app (4), the account (80007),
-        // the number (130429), the pair of sender and recipient (131056) and spam protection
-        // (131048), the account or the number itself (131005, 131031, 131042, 131045, 131057,
+        // the number (130429) and spam protection (131048), the account or the number itself (131005, 131031, 131042, 131045, 131057,
         // 131064, 133000 to 133999: not registered, …).
         0
         | 3
@@ -487,7 +490,6 @@ fn refusal(code: i64, subcode: Option<i64>) -> Refusal {
         | 131042
         | 131045
         | 131048
-        | 131056
         | 131057
         | 131064
         | 133000..=133999 => Refusal::Session,
@@ -661,7 +663,7 @@ mod tests {
         // tenant could send this message either.
         for code in [
             100, 130472, 131008, 131009, 131021, 131026, 131030, 131047, 131049, 131050, 131051,
-            131052, 131053, 132000, 132001, 132005, 132007, 132012, 132015, 132016, 135000,
+            131052, 131053, 131056, 132000, 132001, 132005, 132007, 132012, 132015, 132016, 135000,
         ] {
             for status in [400, 404, 500] {
                 assert!(
@@ -680,7 +682,7 @@ mod tests {
         // Checked before anything is sent: the token, permissions, limits, the number itself.
         for code in [
             0, 3, 4, 10, 190, 200, 299, 368, 80007, 130429, 131005, 131031, 131042, 131045, 131048,
-            131056, 131057, 131064, 133000, 133010, 133016,
+            131057, 131064, 133000, 133010, 133016,
         ] {
             for status in [400, 401, 403, 429, 500] {
                 assert!(
