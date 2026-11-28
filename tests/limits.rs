@@ -921,6 +921,46 @@ async fn a_text_request_keeps_its_idempotency_across_the_upgrade(db: PgPool) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["id"], id.to_string());
     assert_eq!(h.count("SELECT count(*) FROM messages").await, 1);
+
+    // One build in between hashed a text request with `"template": null` in it. What it
+    // accepted is recognised too; a request that really differs still is not.
+    let mut between = before.clone();
+    between["template"] = Value::Null;
+    between["text"] = json!("Your invoice is ready");
+    let hash = Sha256::digest(serde_json::to_vec(&between).unwrap());
+    let second = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, idempotency_key, request_hash, recipient, body, \
+                               status, next_attempt_at, created_at, updated_at, expires_at) \
+         VALUES ($1, $2, 'invoice-7', $3, '8801712345678', 'Your invoice is ready', 'sent', \
+                 now(), now(), now(), now() + interval '1 hour')",
+    )
+    .bind(second)
+    .bind(h.tenant_id)
+    .bind(hash.as_slice())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    let retry = |text: &'static str| {
+        let h = &h;
+        async move {
+            h.call(
+                "POST",
+                "/v1/messages",
+                Some(&h.key),
+                &[("idempotency-key", "invoice-7")],
+                Some(json!({ "to": "8801712345678", "text": text })),
+            )
+            .await
+        }
+    };
+    let (status, body) = retry("Your invoice is ready").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], second.to_string());
+    let (status, body) = retry("Something else").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "idempotency_key_reused");
+    assert_eq!(h.count("SELECT count(*) FROM messages").await, 2);
 }
 
 #[sqlx::test]
