@@ -35,6 +35,14 @@ pub struct Config {
     pub audit: AuditConfig,
     #[serde(default)]
     pub shutdown: ShutdownConfig,
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+    #[serde(default)]
+    pub registration: RegistrationConfig,
+    /// The URL nodes reach msgproxy at, e.g. `https://msgproxy.internal` (no path). When set,
+    /// msgproxy registers its webhook on every session a tenant uses.
+    #[serde(default)]
+    pub public_url: Option<String>,
     /// Reverse proxies in front of msgproxy that append to `X-Forwarded-For`. 0 uses the
     /// connection's address as the client address (audit log).
     #[serde(default)]
@@ -245,6 +253,47 @@ impl Default for AuditConfig {
     }
 }
 
+/// Registration of msgproxy's webhook on node sessions (active when `public_url` is set).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RegistrationConfig {
+    /// How often a registration that is in order is looked at again on its node, in seconds.
+    pub recheck_secs: u64,
+    /// Delay before a failed registration is tried again, in seconds.
+    pub retry_secs: u64,
+    /// Sessions handled per node per poll.
+    pub per_poll: i64,
+}
+
+impl Default for RegistrationConfig {
+    fn default() -> Self {
+        Self {
+            recheck_secs: 3_600,
+            retry_secs: 300,
+            per_poll: 5,
+        }
+    }
+}
+
+/// Prometheus metrics (`GET /metrics`).
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsConfig {
+    /// The bearer token a scraper must send. Not set: `/metrics` does not exist.
+    pub token: Option<String>,
+}
+
+impl fmt::Debug for MetricsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetricsConfig")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Shortest metrics token accepted.
+pub const MIN_METRICS_TOKEN_LEN: usize = 16;
+
 /// What `msgproxy serve` does on SIGTERM / Ctrl-C.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -311,6 +360,9 @@ impl fmt::Debug for Config {
             .field("webhooks", &self.webhooks)
             .field("audit", &self.audit)
             .field("shutdown", &self.shutdown)
+            .field("metrics", &self.metrics)
+            .field("registration", &self.registration)
+            .field("public_url", &self.public_url)
             .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field("nodes", &self.nodes)
             .finish()
@@ -469,6 +521,40 @@ impl Config {
         if self.shutdown.drain_delay_secs > 300 {
             return bad("shutdown.drain_delay_secs must be 0..=300".into());
         }
+        if let Some(token) = &self.metrics.token
+            && (token.len() < MIN_METRICS_TOKEN_LEN
+                || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)))
+        {
+            return bad(format!(
+                "metrics.token must be at least {MIN_METRICS_TOKEN_LEN} printable characters \
+                 without spaces"
+            ));
+        }
+        let g = &self.registration;
+        if g.recheck_secs < 60 || g.retry_secs < 10 || !(1..=100).contains(&g.per_poll) {
+            return bad(
+                "registration.recheck_secs must be >= 60, retry_secs >= 10, per_poll 1..=100"
+                    .into(),
+            );
+        }
+        if let Some(url) = &self.public_url {
+            let rest = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"));
+            // Scheme and host (and port) only: msgproxy appends its own path.
+            let plain = rest.is_some_and(|r| {
+                !r.is_empty()
+                    && r.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                    })
+            });
+            if !plain {
+                return bad(
+                    "public_url must be http(s)://host[:port] without a path, query or trailing /"
+                        .into(),
+                );
+            }
+        }
         if self.trusted_proxy_hops > 16 {
             return bad("trusted_proxy_hops must be 0..=16".into());
         }
@@ -607,6 +693,34 @@ mod tests {
             ),
             ("grace", format!("{MINIMAL}\n[shutdown]\ngrace_secs = 0\n")),
             (
+                "public url with a path",
+                format!("public_url = \"https://mp.example.com/base\"\n{MINIMAL}"),
+            ),
+            (
+                "public url with a trailing slash",
+                format!("public_url = \"https://mp.example.com/\"\n{MINIMAL}"),
+            ),
+            (
+                "public url without a scheme",
+                format!("public_url = \"mp.example.com\"\n{MINIMAL}"),
+            ),
+            (
+                "public url with credentials",
+                format!("public_url = \"https://u:p@mp.example.com\"\n{MINIMAL}"),
+            ),
+            (
+                "registration recheck",
+                format!("{MINIMAL}\n[registration]\nrecheck_secs = 5\n"),
+            ),
+            (
+                "metrics token",
+                format!("{MINIMAL}\n[metrics]\ntoken = \"short\"\n"),
+            ),
+            (
+                "metrics token with a space",
+                format!("{MINIMAL}\n[metrics]\ntoken = \"0123456789 abcdefgh\"\n"),
+            ),
+            (
                 "recovery attempts",
                 format!("{MINIMAL}\n[recovery]\nmax_attempts = 0\n"),
             ),
@@ -651,6 +765,12 @@ mod tests {
         let shown = format!("{c:?}");
         assert!(!shown.contains("0123456789abcdef"));
         assert!(!shown.contains("u:p@"));
+        let with_token = Config::parse(&format!(
+            "{MINIMAL}\n[metrics]\ntoken = \"scrape-token-0123456789\"\n"
+        ))
+        .unwrap();
+        with_token.validate().unwrap();
+        assert!(!format!("{with_token:?}").contains("scrape-token"));
         assert!(shown.contains("<redacted>"));
     }
 
@@ -673,6 +793,20 @@ mod tests {
         assert_eq!(format!("{:?}", c.audit), format!("{:?}", d.audit));
         assert_eq!(format!("{:?}", c.shutdown), format!("{:?}", d.shutdown));
         assert_eq!(c.trusted_proxy_hops, d.trusted_proxy_hops);
+        assert!(c.metrics.token.is_none(), "metrics are off in the example");
+        assert!(c.public_url.is_none(), "so is webhook registration");
+        assert_eq!(
+            format!("{:?}", c.registration),
+            format!("{:?}", d.registration)
+        );
+        for url in [
+            "https://mp.example.com",
+            "http://10.0.0.5:8080",
+            "https://[fd00::1]:8443",
+        ] {
+            let ok = Config::parse(&format!("public_url = \"{url}\"\n{MINIMAL}")).unwrap();
+            ok.validate().unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
         assert_eq!(c.nodes[0].timeout_secs, default_node_timeout());
     }
 

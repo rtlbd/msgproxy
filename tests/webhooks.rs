@@ -825,6 +825,142 @@ async fn one_tenants_dead_endpoint_does_not_hold_up_another_tenant(db: PgPool) {
     assert_eq!((failures, paused), (4, true));
 }
 
+#[sqlx::test]
+async fn a_delivery_and_a_change_of_the_endpoint_lock_in_the_same_order(db: PgPool) {
+    // Disabling or removing an endpoint locks the endpoint, then its events. Recording a
+    // delivery must take them in that order too, or the two can wait for each other forever
+    // (PostgreSQL then aborts one of them).
+    let h = sending(db).await;
+    let rx = receiver(200).await;
+    h.set_webhook(&h.key, &hook_url(&rx)).await;
+    send_one(&h, &h.key, "1").await;
+    let now = time::OffsetDateTime::now_utc();
+    let mut claimed =
+        msgproxy::store::claim_events(&h.state.db, now, now + time::Duration::minutes(1), 10, 4)
+            .await
+            .unwrap();
+    let event = claimed.pop().unwrap();
+
+    // Somebody is changing the endpoint: its row is locked.
+    let mut holder = h.state.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM webhook_endpoints WHERE tenant_id = $1 FOR UPDATE")
+        .bind(h.tenant_id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let (db, id) = (h.state.db.clone(), event.id);
+    let recording = tokio::spawn(async move {
+        msgproxy::store::complete_delivery(
+            &db,
+            &event,
+            &msgproxy::store::DeliveryOutcome {
+                started_at: now,
+                finished_at: now,
+                http_status: Some(200),
+                error: None,
+                after: msgproxy::store::AfterDelivery::Delivered,
+                pause_base_secs: 10.0,
+                pause_max_secs: 300.0,
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!recording.is_finished(), "it waits for the endpoint");
+    // While it waits it holds nothing the endpoint's changer needs: the event is free.
+    let mut probe = h.state.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tenant_events WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(id)
+        .execute(&mut *probe)
+        .await
+        .expect("the event row must not be locked before the endpoint row");
+    probe.rollback().await.unwrap();
+    holder.rollback().await.unwrap();
+    assert!(recording.await.unwrap().unwrap());
+    assert_eq!(events(&h, "").await[0]["status"], "delivered");
+}
+
+#[sqlx::test]
+async fn a_replay_waits_for_the_endpoint_before_it_touches_an_event(db: PgPool) {
+    // The same lock order for a replay: endpoint first. Otherwise a replay holding an event
+    // and waiting for the endpoint meets an endpoint change holding the endpoint and waiting
+    // for that event.
+    let h = sending(db).await;
+    let rx = receiver(200).await;
+    h.set_webhook(&h.key, &hook_url(&rx)).await;
+    send_one(&h, &h.key, "1").await;
+    h.deliver().await;
+    let id = events(&h, "").await[0]["id"].as_str().unwrap().to_owned();
+
+    let mut holder = h.state.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM webhook_endpoints WHERE tenant_id = $1 FOR UPDATE")
+        .bind(h.tenant_id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (app, key, uri) = (
+        h.app.clone(),
+        h.key.clone(),
+        format!("/v1/events/{id}/replay"),
+    );
+    let replay = tokio::spawn(async move {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {key}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        tower::ServiceExt::oneshot(app, request)
+            .await
+            .unwrap()
+            .status()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!replay.is_finished(), "it waits for the endpoint");
+    let mut probe = h.state.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tenant_events WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(Uuid::parse_str(&id).unwrap())
+        .execute(&mut *probe)
+        .await
+        .expect("the event row must not be locked before the endpoint row");
+    probe.rollback().await.unwrap();
+    holder.rollback().await.unwrap();
+    assert_eq!(replay.await.unwrap(), StatusCode::OK);
+    assert_eq!(events(&h, "").await[0]["replays"], 1);
+}
+
+#[sqlx::test]
+async fn a_token_in_the_endpoint_url_is_kept_out_of_the_audit_log(db: PgPool) {
+    let h = sending(db).await;
+    let rx = receiver(200).await;
+    let url = format!("{}/hook?token=s3cret-in-the-url", rx.uri());
+    h.set_webhook(&h.key, &url).await;
+    h.call("POST", "/v1/webhook/secret", Some(&h.key), &[], None)
+        .await;
+    // The endpoint itself is stored and used with its full URL...
+    assert_eq!(h.get("/v1/webhook").await["url"], url.as_str());
+    send_one(&h, &h.key, "1").await;
+    assert_eq!(h.deliver().await, 1);
+    assert_eq!(deliveries(&rx).await.len(), 1);
+    // ...but what is kept about who set it names only where it lives.
+    let targets: Vec<String> = sqlx::query_scalar(
+        "SELECT target_id FROM audit_log WHERE action LIKE 'webhook.%' ORDER BY id",
+    )
+    .fetch_all(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(targets, [rx.uri(), rx.uri()]);
+    let everything: Vec<String> = sqlx::query_scalar("SELECT a::text FROM audit_log a")
+        .fetch_all(&h.state.db)
+        .await
+        .unwrap();
+    assert!(
+        everything.iter().all(|row| !row.contains("s3cret")),
+        "{everything:?}"
+    );
+}
+
 // ---- endpoint URLs ---------------------------------------------------------------------------
 
 #[sqlx::test]

@@ -8,6 +8,12 @@ listen = "0.0.0.0:8080"
 # (1 for a single nginx). 0 records the connection's own address in the audit log.
 trusted_proxy_hops = 0
 
+# The URL the nodes reach msgproxy at (scheme and host, no path). When set, msgproxy registers
+# its webhook (receipts, status changes, inbound messages) on every session a tenant uses,
+# with that node's webhook_secret, and keeps it in order. Not set: register it by hand
+# (docs/api.md). A private address must be allowed on the node (SSRF_ALLOWED_HOSTS).
+# public_url = "https://msgproxy.internal"
+
 # REQUIRED, or set MSGPROXY_DATABASE_URL (which wins).
 database_url = "postgres://msgproxy:change-me@localhost:5432/msgproxy"
 
@@ -76,6 +82,17 @@ retention_days = 365
 [shutdown]
 drain_delay_secs = 0
 grace_secs = 40
+
+# How msgproxy keeps its webhook registered on node sessions (only with public_url, above).
+[registration]
+recheck_secs = 3600
+retry_secs = 300
+per_poll = 5
+
+# Prometheus metrics at GET /metrics. Off (404) until a token is set; the scraper then sends
+# "Authorization: Bearer <token>". At least 16 characters.
+# [metrics]
+# token = "change-me-to-a-long-random-string"
 
 # One block per wa-gateway node. REQUIRED to send anything.
 [[nodes]]

@@ -663,3 +663,180 @@ async fn a_tenant_with_no_usable_session_does_not_delay_another_tenants_send(db:
     assert_eq!(status, StatusCode::OK);
     assert_eq!(m["status"], "sent", "{m}");
 }
+
+// ---- the queue's queries stay cheap however much history a tenant has ------------------------
+
+/// The plan of `sql` with sequential scans switched off, as one text. With them off the
+/// planner has to say which index it would use, which is what these tests are about.
+async fn plan_of(h: &Harness, sql: &'static str, binds: PlanBinds) -> String {
+    let mut tx = h.state.db.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let explain = sqlx::AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {sql}"));
+    let now = OffsetDateTime::now_utc();
+    let query = sqlx::query_scalar::<_, String>(explain);
+    let rows = match binds {
+        PlanBinds::Waiting(tenant) => query.bind(tenant).bind(10_001_i64),
+        PlanBinds::ClaimMessages => query
+            .bind(now)
+            .bind(now + time::Duration::minutes(1))
+            .bind(16_i64),
+        PlanBinds::ClaimEvents => query
+            .bind(now)
+            .bind(now + time::Duration::minutes(1))
+            .bind(16_i64)
+            .bind(4_i64),
+    }
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    rows.join("\n")
+}
+
+enum PlanBinds {
+    Waiting(Uuid),
+    ClaimMessages,
+    ClaimEvents,
+}
+
+#[sqlx::test]
+async fn the_queue_cap_and_the_claims_read_only_their_partial_indexes(db: PgPool) {
+    let h = harness(db).await;
+    // A tenant with history: finished messages far outnumber what is waiting.
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, request_hash, recipient, body, status, \
+                               next_attempt_at, created_at, updated_at, expires_at) \
+         SELECT gen_random_uuid(), $1, '\\x00', '8801712345678', 'x', 'sent', now(), now(), \
+                now(), now() FROM generate_series(1, 3000)",
+    )
+    .bind(h.tenant_id)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    backlog(&h, h.tenant_id, 50, 60).await;
+    sqlx::query("ANALYZE messages")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+
+    // The queue cap: one lookup in each partial index, and nothing that grows with history.
+    let plan = plan_of(
+        &h,
+        store::WAITING_BOUNDED_SQL,
+        PlanBinds::Waiting(h.tenant_id),
+    )
+    .await;
+    assert!(plan.contains("messages_tenant_due"), "{plan}");
+    assert!(plan.contains("messages_tenant_leased"), "{plan}");
+    assert!(
+        !plan.contains("idempotency"),
+        "must not walk the tenant's history:\n{plan}"
+    );
+    assert!(!plan.contains("messages_pkey"), "{plan}");
+
+    // The fair claim: each tenant's due messages in index order (it can stop after a batch),
+    // not a bitmap of the whole backlog that then has to be sorted.
+    let plan = plan_of(&h, store::CLAIM_MESSAGES_SQL, PlanBinds::ClaimMessages).await;
+    assert!(
+        plan.contains("Index Scan using messages_tenant_due"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("Index Scan using messages_tenant_leased"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Bitmap Heap Scan on messages"), "{plan}");
+
+    let plan = plan_of(&h, store::CLAIM_EVENTS_SQL, PlanBinds::ClaimEvents).await;
+    assert!(
+        plan.contains("Index Scan using tenant_events_due"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("Index Scan using tenant_events_leased"),
+        "{plan}"
+    );
+    assert!(
+        !plan.contains("Bitmap Heap Scan on tenant_events"),
+        "{plan}"
+    );
+
+    // The indexes the tenant-wise ones replaced are gone: left in place, the planner could
+    // choose them and walk every tenant's queue to find one tenant's rows.
+    let old: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes \
+          WHERE tablename = 'messages' AND indexname IN ('messages_due', 'messages_leased')",
+    )
+    .fetch_all(&h.state.db)
+    .await
+    .unwrap();
+    assert!(old.is_empty(), "{old:?}");
+    assert!(
+        store::invalid_indexes(&h.state.db)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[sqlx::test]
+async fn an_expired_lease_is_claimed_in_its_tenants_turn(db: PgPool) {
+    // The claim reads due messages and expired leases separately; together they still take
+    // turns per tenant, oldest first.
+    let h = harness(db).await;
+    let (other, _) = h.tenant("other").await;
+    backlog(&h, h.tenant_id, 30, 600).await;
+    backlog(&h, other, 1, 5).await;
+    // Two of the other tenant's messages were held by a worker that died.
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, request_hash, recipient, body, status, \
+                               next_attempt_at, locked_until, lease_id, created_at, updated_at, \
+                               expires_at) \
+         SELECT gen_random_uuid(), $1, '\\x00', '8801712345678', 'x', 'sending', \
+                now() - interval '1 hour', now() - interval '1 minute', gen_random_uuid(), \
+                now(), now(), now() + interval '1 hour' FROM generate_series(1, 2)",
+    )
+    .bind(other)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    // And one lease of the noisy tenant is still valid: not claimable.
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, request_hash, recipient, body, status, \
+                               next_attempt_at, locked_until, lease_id, created_at, updated_at, \
+                               expires_at) \
+         VALUES (gen_random_uuid(), $1, '\\x00', '8801712345678', 'x', 'sending', \
+                 now() - interval '2 hours', now() + interval '1 minute', gen_random_uuid(), \
+                 now(), now(), now() + interval '1 hour')",
+    )
+    .bind(h.tenant_id)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+
+    let batch = claim(&h, 8).await;
+    assert_eq!(batch.len(), 8);
+    let theirs: Vec<&store::Claimed> = batch.iter().filter(|m| m.tenant_id == other).collect();
+    assert_eq!(
+        theirs.len(),
+        3,
+        "its queued message and both expired leases"
+    );
+    assert_eq!(
+        theirs.iter().filter(|m| m.prev_status == "sending").count(),
+        2,
+        "taken over, and known as such"
+    );
+    assert_eq!(
+        batch.iter().filter(|m| m.prev_status == "sending").count(),
+        2
+    );
+    // The live lease was left alone.
+    assert_eq!(
+        h.count("SELECT count(*) FROM messages WHERE status = 'sending'")
+            .await,
+        9
+    );
+}

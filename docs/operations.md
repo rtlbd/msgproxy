@@ -62,10 +62,21 @@ $MP session assign --node node-1 --session <OpenWA session id> --tenant acme
 $MP session assign --node node-1 --session <another> --tenant acme --pool marketing
 ```
 
-Then register msgproxy's webhook on every assigned session on its node, as in
-[api.md](api.md#post-v1hooksopenwanode). Without it, messages still send and fail over; only
-`delivered`/`read` receipts and instant status changes are missing (the poller still catches
-status changes within `poll_interval_secs`).
+msgproxy needs its webhook on every assigned session, on the session's node, to learn about
+`delivered`/`read` receipts, instant status changes and inbound messages. Set **`public_url`**
+(the address the nodes reach msgproxy at) and msgproxy registers it itself, keeps it in order
+and removes it when a session is unassigned:
+
+```toml
+public_url = "https://msgproxy.internal"
+```
+
+`msgproxy session list` shows `registered`, or the node's refusal, per session. A node refuses a
+private address unless its `SSRF_ALLOWED_HOSTS` lists msgproxy's host name; a registration that
+failed is tried again every `registration.retry_secs`. Without `public_url`, register the
+webhook by hand as in [api.md](api.md#post-v1hooksopenwanode). Without any webhook, messages
+still send and fail over; only receipts, inbound messages and instant status changes are
+missing (the poller still catches status changes within `poll_interval_secs`).
 
 Other commands:
 
@@ -182,7 +193,14 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | **`[shutdown]`** | | |
 | `drain_delay_secs` | `0` | Seconds `/readyz` answers 503 before the listener closes (0–300). Set it to a little more than your load balancer's health-check interval. |
 | `grace_secs` | `40` | Seconds in-flight requests, sends and deliveries get to finish (1–3600). Keep it above every node's `timeout_secs` + 5. |
+| **`[registration]`** | | only with `public_url` |
+| `recheck_secs` | `3600` | How often a registration that is in order is looked at again on its node (≥ 60) |
+| `retry_secs` | `300` | Delay before a failed registration is tried again (≥ 10) |
+| `per_poll` | `5` | Sessions handled per node per poll (1–100) |
+| **`[metrics]`** | | |
+| `token` | none | The bearer token for `GET /metrics`, at least 16 characters. Not set: the route answers 404. |
 | **top level** | | |
+| `public_url` | none | Where the nodes reach msgproxy: `http(s)://host[:port]`, no path. Set: msgproxy registers its webhook on every session a tenant uses. |
 | `trusted_proxy_hops` | `0` | Reverse proxies in front of msgproxy that append the client address to `X-Forwarded-For` (1 for one nginx). 0 records the connection's address in the audit log. Setting it without such a proxy lets clients forge the recorded address. |
 | **`[[nodes]]`** | | one block per wa-gateway node |
 | `name` | none | Stable id, `[a-z0-9-]`. Sessions are stored by it: never rename a node in use. |
@@ -197,6 +215,71 @@ Logging: `MSGPROXY_LOG` (an `EnvFilter`, default `info`, e.g. `msgproxy=debug,in
 
 Webhook deliveries connect directly: `HTTP_PROXY` / `HTTPS_PROXY` are ignored for them, because a
 proxy would resolve names itself and defeat the private-address filter.
+
+## Metrics
+
+Set a token and point Prometheus at `/metrics`:
+
+```toml
+[metrics]
+token = "a-long-random-string"
+```
+
+```yaml
+scrape_configs:
+  - job_name: msgproxy
+    authorization: { credentials_file: /etc/prometheus/msgproxy.token }
+    static_configs: [{ targets: ["msgproxy-1:8080", "msgproxy-2:8080"] }]
+```
+
+Counters are per instance: `sum` them. Gauges describe the shared database, so every instance
+reports the same value: use `max` (or one instance).
+
+| Metric | Type | |
+|---|---|---|
+| `msgproxy_messages_accepted_total` | counter | Messages accepted (`202`) |
+| `msgproxy_api_refusals_total{reason}` | counter | `429`s: `rate_limited`, `quota_exceeded`, `queue_full` |
+| `msgproxy_send_attempts_total{node,outcome}` | counter | Sends to a node: `sent`, `not_sent`, `rejected`, `ambiguous`, `unknown` |
+| `msgproxy_send_duration_seconds{node}` | histogram | How long a node took to answer a send |
+| `msgproxy_messages_ended_total{status}` | counter | Messages that left the queue: `sent`, `failed`, `unknown` |
+| `msgproxy_receipts_total{status}` | counter | Receipts applied: `delivered`, `read`, `failed` |
+| `msgproxy_inbound_messages_total{result}` | counter | Inbound messages: `forwarded`, `ignored` |
+| `msgproxy_webhook_deliveries_total{result}` | counter | Requests to tenant endpoints: `delivered`, `failed`, `refused` |
+| `msgproxy_node_polls_total{node,result}` | counter | Polls: `ok`, `failed`, `skipped` (circuit open) |
+| `msgproxy_node_circuit_opens_total{node}` | counter | Circuit openings |
+| `msgproxy_session_recovery_total{node,step}` | counter | `begun`, `start_ok`, `start_failed`, `recovered`, `abandoned` |
+| `msgproxy_hook_registrations_total{node,result}` | counter | `created`, `updated`, `unchanged`, `removed`, `failed` |
+| `msgproxy_queue_messages{status}` | gauge | Messages `queued` and `sending` |
+| `msgproxy_queue_due_messages` | gauge | Queued messages whose attempt is due now |
+| `msgproxy_queue_oldest_due_seconds` | gauge | How long the longest-waiting due message has been due |
+| `msgproxy_sessions{node,status}` | gauge | Assigned sessions by the status their node reports |
+| `msgproxy_sessions_eligible{node}` | gauge | Assigned sessions that could send right now |
+| `msgproxy_sessions_recovering{node}` | gauge | Sessions being started again |
+| `msgproxy_node_circuit_open{node}` | gauge | 1 while nothing is sent to the node |
+| `msgproxy_node_consecutive_failures{node}` | gauge | Failures in a row |
+| `msgproxy_tenant_events{status}` | gauge | Events not yet delivered: `pending`, `delivering` |
+| `msgproxy_webhook_endpoints_paused` | gauge | Tenant endpoints paused after failures |
+| `msgproxy_draining`, `msgproxy_database_up`, `msgproxy_build_info{version}` | gauge | This instance |
+
+No series is per tenant. Worth alerting on:
+
+```yaml
+- alert: MsgproxyNodeDown          # nothing is sent through this node
+  expr: max by (node) (msgproxy_node_circuit_open) == 1
+  for: 2m
+- alert: MsgproxyNoUsableSession   # a node with sessions, none of which can send
+  expr: max by (node) (msgproxy_sessions_eligible) == 0 and max by (node) (sum by (node, instance) (msgproxy_sessions)) > 0
+  for: 5m
+- alert: MsgproxyQueueStuck        # due messages are not being picked up
+  expr: max(msgproxy_queue_oldest_due_seconds) > 120
+  for: 5m
+- alert: MsgproxyUncertainSends    # sends whose outcome the gateway could not tell
+  expr: sum(rate(msgproxy_send_attempts_total{outcome=~"ambiguous|unknown"}[10m])) > 0.1
+  for: 10m
+```
+
+`msgproxy_queue_oldest_due_seconds` also grows when a tenant simply has no usable session; read it
+together with `msgproxy_sessions_eligible`.
 
 ## Deploying without losing work
 
@@ -283,6 +366,24 @@ Upgrading from the first release (migration `0001` only) to this one:
 - Nothing else changes until you use it: no tenant has a webhook endpoint, the duplicate window
   is off, and session recovery only acts after a node outage.
 - The old and the new version can serve side by side during the switch.
+
+From this release on, a database that a newer version has migrated further is accepted, because
+migrations only ever add. An old instance can therefore restart in the middle of a rolling
+upgrade, and a release can be rolled back without restoring the database. (The very first
+release did not have this: once the database is migrated it cannot be started again.)
+
+Upgrading to the release with inbound messages, webhook registration and metrics (migrations
+`0009`–`0012`):
+
+- `0010` and `0011` drop two indexes on `messages` (`CONCURRENTLY`, no lock) that the tenant-wise
+  ones replaced.
+- A tenant endpoint that takes **all** event types (the default) now also gets
+  `message.received` once the node's webhook reports inbound messages. Tenants that do not want
+  them name the types they want in `PUT /v1/webhook`.
+- Nothing is registered on the nodes until `public_url` is set. A webhook that was registered by
+  hand for the same URL is adopted, not doubled; msgproxy sets its secret to the node's
+  `webhook_secret` and adds the `message.received` event.
+- `/metrics` stays off until `metrics.token` is set.
 
 ## Development
 

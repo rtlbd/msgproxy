@@ -15,12 +15,14 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod hooks;
+pub mod metrics;
 pub mod openwa;
 pub mod phone;
 pub mod poller;
 pub mod quota;
 pub mod ratelimit;
 pub mod recovery;
+pub mod registration;
 pub mod router;
 pub mod server;
 pub mod state;
@@ -28,4 +30,14 @@ pub mod store;
 pub mod webhooks;
 
 /// Embedded database migrations (`migrations/`).
-pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+///
+/// A database that a newer msgproxy has already migrated further is accepted: migrations only
+/// ever add (`.claude/skills/add-migration`), so the previous version keeps working on the
+/// newer schema. That is what lets an old instance restart during a rolling upgrade, and a
+/// release be rolled back without restoring the database.
+pub static MIGRATOR: std::sync::LazyLock<sqlx::migrate::Migrator> =
+    std::sync::LazyLock::new(|| {
+        let mut migrator = sqlx::migrate!("./migrations");
+        migrator.set_ignore_missing(true);
+        migrator
+    });

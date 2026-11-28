@@ -21,7 +21,7 @@ curl -sS -X POST https://msgproxy.example.com/v1/messages \
 # -> 202 {"id": "…", "status": "queued", …}
 ```
 
-Status: milestones 1 and most of 2 of [the plan](docs/plan.md).
+Status: milestones 1 and 2 of [the plan](docs/plan.md).
 
 | | |
 |---|---|
@@ -29,10 +29,11 @@ Status: milestones 1 and most of 2 of [the plan](docs/plan.md).
 | Tenant isolation | Per-tenant rate limit, plan quotas (messages per day / month), queue cap, fair dispatch |
 | Resilience | Node circuit breaker, session recovery after a node restart, graceful shutdown |
 | No duplicates | `Idempotency-Key`, optional duplicate window, at-most-once towards WhatsApp |
-| Callbacks | Signed tenant webhooks with retries, a delivery log and replay |
+| Callbacks | Signed tenant webhooks with retries, a delivery log and replay; inbound messages |
+| Operations | Webhook registration on the nodes, Prometheus metrics |
 | Accountability | Audit log of API, CLI and system actions |
 
-Inbound messages, metrics and multi-node management come next.
+Multi-node management (nodes at runtime, placement, pairing) comes next.
 
 ## Documentation
 

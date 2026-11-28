@@ -6,8 +6,10 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::breaker::{self, Circuit};
+use crate::metrics::Counter;
 use crate::openwa::NodeClient;
 use crate::recovery::{self, RecoveryReport};
+use crate::registration::{self, RegistrationReport};
 use crate::state::AppState;
 use crate::{audit, store};
 
@@ -28,6 +30,7 @@ pub struct PollReport {
     pub sessions_seen: usize,
     pub sessions_gone: u64,
     pub recovery: RecoveryReport,
+    pub registration: RegistrationReport,
 }
 
 /// Polls every node once. A node whose circuit is open is not asked; once its open period is
@@ -56,62 +59,85 @@ async fn poll_and_record(
     {
         tracing::debug!(node = %name, %until, "node circuit open: not polled");
         report.nodes_skipped += 1;
+        state
+            .metrics
+            .inc(Counter::NodePolls, &[("node", name), ("result", "skipped")]);
         return Ok(());
     }
-    match poll_node(state, name, client, now).await {
-        Ok((seen, gone)) => {
-            report.nodes_ok += 1;
-            report.sessions_seen += seen;
-            report.sessions_gone += gone;
-            let finished = OffsetDateTime::now_utc().max(now);
-            let Some(before) = store::node_poll_succeeded(&state.db, name, finished).await? else {
-                return Ok(());
-            };
-            if before.circuit_opened_at.is_some() {
-                tracing::info!(node = %name, "node answers again: circuit closed");
-                audit::system(
-                    state,
-                    None,
-                    "circuit-breaker",
-                    "node.circuit_closed",
-                    Some(("node", name)),
-                    serde_json::json!({
-                        "opened_at": before.circuit_opened_at.map(OffsetDateTime::unix_timestamp),
-                    }),
-                )
-                .await;
-            }
-            let recovery = recovery::after_poll(state, name, client, before, finished).await?;
-            report.recovery.begun += recovery.begun;
-            report.recovery.started += recovery.started;
-            report.recovery.recovered += recovery.recovered;
-            report.recovery.abandoned += recovery.abandoned;
-        }
+    // Only the node's own answer says anything about the node.
+    let sessions = match client.list_sessions().await {
+        Ok(sessions) => sessions,
         Err(e) => {
+            state
+                .metrics
+                .inc(Counter::NodePolls, &[("node", name), ("result", "failed")]);
             report.nodes_failed += 1;
             // Its sessions turn ineligible once `stale_after_secs` passes without a sighting,
             // or at once when enough failures open the node's circuit.
-            let error = format!("{e:#}");
+            let error = e.to_string();
             tracing::warn!(node = %name, error, "node poll failed");
             let finished = OffsetDateTime::now_utc().max(now);
             breaker::record_failure(state, name, &error, true, finished).await?;
+            return Ok(());
         }
-    }
-    Ok(())
-}
-
-async fn poll_node(
-    state: &AppState,
-    name: &str,
-    client: &NodeClient,
-    now: OffsetDateTime,
-) -> anyhow::Result<(usize, u64)> {
-    let sessions = client.list_sessions().await?;
+    };
+    // From here on an error is the database's. It is reported to the caller and logged, and
+    // never counted against the node: the node answered.
+    let mut listed = 0;
     for s in &sessions {
-        store::upsert_remote_session(&state.db, name, s, now).await?;
+        let Some(s) = s.storable() else {
+            tracing::warn!(node = %name, "a session with an unusable id was left out");
+            continue;
+        };
+        store::upsert_remote_session(&state.db, name, &s, now).await?;
+        listed += 1;
     }
     let gone = store::mark_missing_sessions_gone(&state.db, name, now).await?;
-    Ok((sessions.len(), gone))
+
+    // The poll's result and what follows from it are one transaction: if recovery could not be
+    // begun (an error, a shutdown), the node still counts as failing and the next good poll
+    // begins it. Otherwise the outage would be forgotten with its sessions still down.
+    let finished = OffsetDateTime::now_utc().max(now);
+    let mut tx = state.db.begin().await?;
+    let Some(before) = store::node_poll_succeeded(&mut *tx, name, now, finished).await? else {
+        return Ok(());
+    };
+    let begun = recovery::begin(&mut tx, state, name, &before, finished).await?;
+    tx.commit().await?;
+
+    state
+        .metrics
+        .inc(Counter::NodePolls, &[("node", name), ("result", "ok")]);
+    report.nodes_ok += 1;
+    report.sessions_seen += listed;
+    report.sessions_gone += gone;
+    if before.circuit_opened_at.is_some() {
+        tracing::info!(node = %name, "node answers again: circuit closed");
+        audit::system(
+            state,
+            None,
+            "circuit-breaker",
+            "node.circuit_closed",
+            Some(("node", name)),
+            serde_json::json!({
+                "opened_at": before.circuit_opened_at.map(OffsetDateTime::unix_timestamp),
+            }),
+        )
+        .await;
+    }
+    let recovery = recovery::after_poll(state, name, client, begun, finished).await?;
+    report.recovery.begun += recovery.begun;
+    report.recovery.started += recovery.started;
+    report.recovery.recovered += recovery.recovered;
+    report.recovery.abandoned += recovery.abandoned;
+
+    let registration = registration::after_poll(state, name, client, finished).await?;
+    report.registration.created += registration.created;
+    report.registration.updated += registration.updated;
+    report.registration.unchanged += registration.unchanged;
+    report.registration.removed += registration.removed;
+    report.registration.failed += registration.failed;
+    Ok(())
 }
 
 /// Hourly housekeeping: forgets what is past its retention.
@@ -126,6 +152,10 @@ pub async fn prune_once(state: &AppState, now: OffsetDateTime) {
     log(
         "webhook keys",
         store::prune_webhook_events(&state.db, now - WEBHOOK_DEDUPE_WINDOW).await,
+    );
+    log(
+        "inbound message ids",
+        store::prune_inbound_seen(&state.db, now - WEBHOOK_DEDUPE_WINDOW).await,
     );
     log(
         "duplicate-window entries",

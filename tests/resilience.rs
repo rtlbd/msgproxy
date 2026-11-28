@@ -223,6 +223,21 @@ async fn refused_connections_open_the_circuit_and_messages_use_another_node(db: 
     let (failures, open, trips, _) = circuit(&h, "node-2").await;
     assert_eq!((failures, open, trips), (2, true, 1));
     assert!(!circuit(&h, common::NODE).await.1);
+    // What is kept about the refused attempts (and shown to the tenant as the message's
+    // `error` while it waits) does not name the node's address.
+    let details: Vec<String> =
+        sqlx::query_scalar("SELECT detail FROM message_attempts WHERE outcome = 'not_sent'")
+            .fetch_all(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(details.len(), 2);
+    for detail in &details {
+        assert!(detail.starts_with("transport:"), "{detail}");
+        assert!(
+            !detail.contains("http") && !detail.contains("127.0.0.1"),
+            "{detail}"
+        );
+    }
 
     // From now on the dead node is not even tried.
     let second = queue(&h, "8801812345678").await;
@@ -615,6 +630,214 @@ async fn only_sessions_that_were_up_before_the_outage_are_started(db: PgPool) {
     for id in ["never-up", "unassigned", "unlinked"] {
         assert_eq!(h.starts_of(id).await, 0, "{id} must be left alone");
     }
+}
+
+#[sqlx::test]
+async fn a_session_that_went_down_before_the_outage_is_not_restarted(db: PgPool) {
+    let h = harness(db).await;
+    h.ready_sessions(&["stopped", "up"]).await;
+    // Somebody stops one session. The node keeps answering, and says so on its next poll.
+    h.node_lists(vec![down("stopped"), remote("up", "ready", true)])
+        .await;
+    assert_eq!(h.poll().await.nodes_ok, 1);
+    // Seconds later the node has an outage, and comes back with everything down.
+    h.node_list_fails(500).await;
+    h.poll().await;
+    h.node_lists(vec![down("stopped"), down("up")]).await;
+    h.node_start_answers("stopped", 200).await;
+    h.node_start_answers("up", 200).await;
+    let report = h.poll().await;
+    // Only the session the last good poll listed as ready is msgproxy's to bring back. The
+    // other was down before the outage, however recently: that was somebody's decision.
+    assert_eq!((report.recovery.begun, report.recovery.started), (1, 1));
+    assert_eq!(h.starts_of("up").await, 1);
+    assert_eq!(h.starts_of("stopped").await, 0);
+}
+
+/// Makes every write (`on`: `INSERT OR UPDATE`, or `UPDATE`) to the sessions table that
+/// matches `condition` fail, as a database in trouble would. Returns the statement that
+/// removes the fault again.
+async fn fail_session_writes(h: &Harness, on: &str, condition: &str) -> &'static str {
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION test_fault() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected database fault'; END $$",
+    )
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER test_fault BEFORE {on} ON sessions \
+         FOR EACH ROW WHEN ({condition}) EXECUTE FUNCTION test_fault()"
+    )))
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    "DROP TRIGGER test_fault ON sessions"
+}
+
+#[sqlx::test]
+async fn a_database_error_during_a_poll_is_not_held_against_the_node(db: PgPool) {
+    let h = harness_with(db, "[circuit_breaker]\nfailure_threshold = 2").await;
+    h.ready_sessions(&["s1"]).await;
+    // The node answers every poll; storing its answer is what fails.
+    let undo = fail_session_writes(&h, "INSERT OR UPDATE", "NEW.remote_id = 's1'").await;
+    for _ in 0..4 {
+        let report = h.poll().await;
+        assert_eq!(
+            (report.nodes_ok, report.nodes_failed),
+            (0, 0),
+            "neither a good poll nor a failure of the node"
+        );
+    }
+    assert_eq!(circuit(&h, common::NODE).await, (0, false, 0, None));
+    assert!(
+        reasons(&h, "s1").await.is_empty(),
+        "the session stays usable"
+    );
+    sqlx::query(undo).execute(&h.state.db).await.unwrap();
+    assert_eq!(h.poll().await.nodes_ok, 1);
+}
+
+#[sqlx::test]
+async fn an_outage_is_not_forgotten_when_recovery_could_not_begin(db: PgPool) {
+    let h = harness(db).await;
+    let s = h.ready_sessions(&["s1"]).await;
+    h.node_list_fails(500).await;
+    h.poll().await;
+    h.node_lists(vec![down("s1")]).await;
+    h.node_start_answers("s1", 200).await;
+
+    // The first good poll after the outage hits a database error at the very moment it would
+    // put the session into recovery.
+    let undo = fail_session_writes(
+        &h,
+        "UPDATE",
+        "NEW.recovery_started_at IS NOT NULL AND OLD.recovery_started_at IS NULL",
+    )
+    .await;
+    let report = h.poll().await;
+    assert_eq!((report.nodes_ok, report.recovery.begun), (0, 0));
+    assert_eq!(recovering(&h, s[0].1).await, (false, 0));
+    let still_failing: bool =
+        sqlx::query_scalar("SELECT failing_since IS NOT NULL FROM nodes WHERE name = $1")
+            .bind(common::NODE)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert!(
+        still_failing,
+        "the poll's result was rolled back with what should follow from it"
+    );
+
+    // The next poll begins it: the outage was not lost.
+    sqlx::query(undo).execute(&h.state.db).await.unwrap();
+    let report = h.poll().await;
+    assert_eq!(
+        (
+            report.nodes_ok,
+            report.recovery.begun,
+            report.recovery.started
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(h.starts_of("s1").await, 1);
+}
+
+#[sqlx::test]
+async fn an_attempt_is_only_spent_on_a_start_request_that_was_made(db: PgPool) {
+    let mut gone = FixedNode::start().await;
+    let h = harness_custom(
+        db,
+        "[recovery]\nstarts_per_poll = 3",
+        &[("node-2", gone.uri())],
+        |_| {},
+    )
+    .await;
+    common::lists(gone.server(), vec![down("a"), down("b"), down("c")]).await;
+    h.poll().await;
+    let now = OffsetDateTime::now_utc();
+    for id in ["a", "b", "c"] {
+        store::assign_session(&h.state.db, "node-2", id, h.tenant_id, "default", now)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE sessions SET recovery_started_at = now(), \
+                             recovery_next_at = now() - interval '1 second', \
+                             recovery_attempts = 0 WHERE node = 'node-2'",
+    )
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+
+    // The node disappears between the poll and the first start request.
+    gone.stop().await;
+    let client = h.state.nodes.get("node-2").unwrap();
+    let now = OffsetDateTime::now_utc();
+    let report = msgproxy::recovery::after_poll(&h.state, "node-2", client, Vec::new(), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.started, 1,
+        "it stops at the first refused connection"
+    );
+    let attempts: Vec<i32> = sqlx::query_scalar(
+        "SELECT recovery_attempts FROM sessions WHERE node = 'node-2' ORDER BY recovery_attempts",
+    )
+    .fetch_all(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        attempts,
+        [0, 0, 1],
+        "the two that were never tried lost nothing"
+    );
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE node = 'node-2' AND recovery_next_at <= now()",
+    )
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(waiting, 2, "and are due as soon as the node is back");
+    assert_eq!(
+        circuit(&h, "node-2").await.0,
+        1,
+        "the refused connection counts for the node"
+    );
+
+    // What the tenant can read about it names no address.
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail::text FROM audit_log WHERE action = 'session.recovery_start'",
+    )
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert!(detail.contains("could not connect to the node"), "{detail}");
+    assert!(
+        !detail.contains("http") && !detail.contains("127.0.0.1"),
+        "{detail}"
+    );
+}
+
+#[sqlx::test]
+async fn a_database_migrated_by_a_newer_version_is_accepted(db: PgPool) {
+    // A newer msgproxy has applied a migration this version does not know. Migrations only
+    // add, so this version must still start: an old instance restarting during a rolling
+    // upgrade, or a rollback.
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (99990101, 'from a newer version', true, '\\x00', 0)",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    msgproxy::MIGRATOR.run(&db).await.unwrap();
+    // A migration this version knows but the database has changed is still refused.
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = '\\x00' WHERE version = 2")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(msgproxy::MIGRATOR.run(&db).await.is_err());
 }
 
 #[sqlx::test]

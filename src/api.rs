@@ -11,6 +11,7 @@ use axum::{Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -22,6 +23,7 @@ use crate::config::{self, MAX_MESSAGE_TTL_SECS, MIN_MESSAGE_TTL_SECS};
 use crate::dispatcher::assess_session;
 use crate::error::ApiError;
 use crate::health::secs;
+use crate::metrics::Counter;
 use crate::state::AppState;
 use crate::store::{
     self, AcceptLimits, Acceptance, Accepted, AuditFilter, AuditRow, DeliveryRow, EndpointRow,
@@ -31,6 +33,8 @@ use crate::{events, hooks, phone, quota, webhooks};
 
 /// Largest request body accepted.
 pub const BODY_LIMIT: usize = 64 * 1024;
+/// Largest webhook body accepted from a node.
+pub const HOOK_BODY_LIMIT: usize = 1024 * 1024;
 /// Longest text, in characters (OpenWA's limit for `send-text`).
 pub const TEXT_MAX_CHARS: usize = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -66,7 +70,12 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/v1/hooks/openwa/{node}", post(hooks::openwa_webhook))
+        .route("/metrics", get(metrics))
+        .route(
+            "/v1/hooks/openwa/{node}",
+            // Inbound messages can be larger than anything a client sends.
+            post(hooks::openwa_webhook).layer(DefaultBodyLimit::max(HOOK_BODY_LIMIT)),
+        )
         .merge(tenant_routes)
         .fallback(|| async { ApiError::NotFound("no such route") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -98,6 +107,35 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
             (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
         }
     }
+}
+
+/// `GET /metrics` for a Prometheus scraper. Exists only when `metrics.token` is configured, and
+/// then only for a request that carries it: the numbers describe the whole service.
+async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(expected) = state.config.metrics.token.as_deref() else {
+        return ApiError::NotFound("no such route").into_response();
+    };
+    let given = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    // Constant time, so the answer's timing says nothing about the token.
+    let authorised =
+        given.is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())));
+    if !authorised {
+        return ApiError::Unauthorized.into_response();
+    }
+    let body = crate::metrics::gather(&state).await;
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static(crate::metrics::CONTENT_TYPE),
+        )],
+        body,
+    )
+        .into_response()
 }
 
 // ---- messages ---------------------------------------------------------------------------------
@@ -183,6 +221,16 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     Ok(Some(key.to_owned()))
 }
 
+/// The error for a JSON body that could not be taken: too large is `413`, anything else
+/// (not JSON, a missing or unknown field) is `422 invalid_body`.
+fn bad_body(rejection: JsonRejection) -> ApiError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::TooLarge { limit: BODY_LIMIT }
+    } else {
+        ApiError::invalid("invalid_body", rejection.body_text())
+    }
+}
+
 /// Set on a `200` that returns an existing message instead of queueing a new one.
 const REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");
 
@@ -193,7 +241,7 @@ async fn send_message(
     headers: HeaderMap,
     body: Result<Json<SendRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
+    let Json(req) = body.map_err(bad_body)?;
     let key = idempotency_key(&headers)?;
 
     let recipient = phone::normalize(&req.to).ok_or_else(|| {
@@ -307,7 +355,10 @@ async fn send_message(
     )
     .await?;
     let (id, status) = match accepted {
-        Accepted::New(id) => (id, StatusCode::ACCEPTED),
+        Accepted::New(id) => {
+            state.metrics.inc(Counter::MessagesAccepted, &[]);
+            (id, StatusCode::ACCEPTED)
+        }
         Accepted::Replayed {
             id,
             request_hash: h,
@@ -318,6 +369,9 @@ async fn send_message(
             let left = quota::resets_at(period, now) - now;
             tracing::info!(tenant_id = %tenant.tenant_id, period = period.as_str(), limit,
                 "message refused: quota used up");
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "quota_exceeded")]);
             return Err(ApiError::QuotaExceeded {
                 period: period.as_str(),
                 limit,
@@ -326,6 +380,9 @@ async fn send_message(
         }
         Accepted::QueueFull { limit } => {
             tracing::info!(tenant_id = %tenant.tenant_id, limit, "message refused: queue full");
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "queue_full")]);
             return Err(ApiError::QueueFull { limit });
         }
     };
@@ -372,6 +429,9 @@ pub struct SessionResponse {
     pub reasons: Vec<String>,
     /// msgproxy is starting the session again after its node came back.
     pub recovering: bool,
+    /// msgproxy's webhook is registered on the node for this session: receipts and inbound
+    /// messages arrive. `false` when msgproxy does not register it itself, or could not yet.
+    pub webhook_registered: bool,
     pub consecutive_failures: i32,
     pub sent_last_minute: i64,
     pub sent_last_day: i64,
@@ -408,6 +468,7 @@ async fn list_sessions(
                 score: a.score,
                 reasons: a.reasons,
                 recovering: row.recovery_started_at.is_some(),
+                webhook_registered: row.hook_checked_at.is_some() && row.hook_error.is_none(),
                 consecutive_failures: row.consecutive_failures,
                 sent_last_minute: row.sent_last_minute,
                 sent_last_day: row.sent_last_day,
@@ -558,7 +619,7 @@ async fn put_webhook(
     ctx: RequestContext,
     body: Result<Json<WebhookRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<WebhookResponse>), ApiError> {
-    let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
+    let Json(req) = body.map_err(bad_body)?;
     let url = webhooks::validate_url(&req.url, &state.config.webhooks)
         .map_err(|reason| ApiError::invalid("invalid_url", reason))?;
     let types = checked_event_types(req.events)?;
@@ -581,7 +642,8 @@ async fn put_webhook(
         actor: &tenant.actor(),
         tenant_id: Some(tenant.tenant_id),
         action: "webhook.set",
-        target: Some(("webhook", url.as_str())),
+        // The origin only: a path or query may carry a token, and the record is kept.
+        target: Some(("webhook", &webhooks::origin_of(url.as_str()))),
         detail: json!({ "events": types, "enabled": enabled, "created": created }),
         ip: ctx.ip_text().as_deref(),
         request_id: Some(&ctx.request_id),
@@ -620,7 +682,7 @@ async fn rotate_webhook_secret(
         actor: &tenant.actor(),
         tenant_id: Some(tenant.tenant_id),
         action: "webhook.rotate_secret",
-        target: Some(("webhook", &row.url)),
+        target: Some(("webhook", &webhooks::origin_of(&row.url))),
         detail: json!({}),
         ip: ctx.ip_text().as_deref(),
         request_id: Some(&ctx.request_id),
@@ -851,12 +913,13 @@ async fn get_event(
     Ok(Json(EventResponse::new(row, Some(log))))
 }
 
-/// A replay needs somewhere to send to.
+/// A replay needs somewhere to send to. The endpoint row stays locked for the transaction:
+/// every writer of a tenant's events locks the endpoint first (`store::endpoint_for_update`).
 async fn endpoint_for_replay(
     conn: &mut sqlx::PgConnection,
     tenant_id: Uuid,
 ) -> Result<EndpointRow, ApiError> {
-    let endpoint = store::endpoint(&mut *conn, tenant_id)
+    let endpoint = store::endpoint_for_update(&mut *conn, tenant_id)
         .await?
         .ok_or_else(|| {
             ApiError::conflict(
@@ -1016,7 +1079,7 @@ async fn replay_events(
     ctx: RequestContext,
     body: Result<Json<ReplayRequest>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
+    let Json(req) = body.map_err(bad_body)?;
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
     let after = replay_position(&mut tx, tenant.tenant_id, req.after).await?;

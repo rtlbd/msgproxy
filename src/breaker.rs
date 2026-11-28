@@ -120,6 +120,9 @@ pub async fn record_failure(
     };
     match transition {
         Transition::Opened { until } => {
+            state
+                .metrics
+                .inc(crate::metrics::Counter::CircuitOpens, &[("node", node)]);
             tracing::warn!(node, %until, failures = row.consecutive_failures, error,
                 "node circuit opened: no requests to this node until it is probed");
             audit::system(

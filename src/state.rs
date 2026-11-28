@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::health::HealthPolicy;
+use crate::metrics::Metrics;
 use crate::openwa::NodeClient;
 use crate::ratelimit::RateLimiter;
 use crate::webhooks;
@@ -21,6 +22,8 @@ pub struct AppState {
     pub policy: HealthPolicy,
     /// Per-tenant API rate limit buckets of this process.
     pub limiter: Arc<RateLimiter>,
+    /// This process's counters (`GET /metrics`).
+    pub metrics: Arc<Metrics>,
     /// HTTP client for deliveries to tenant webhook endpoints.
     pub webhook_http: reqwest::Client,
     /// Cancelled when the process is asked to stop: workers finish what they hold and take
@@ -44,6 +47,7 @@ impl AppState {
             config: Arc::new(config),
             nodes: Arc::new(nodes),
             limiter: Arc::new(RateLimiter::new()),
+            metrics: Arc::new(Metrics::new()),
             shutdown: CancellationToken::new(),
             draining: Arc::new(AtomicBool::new(false)),
         })

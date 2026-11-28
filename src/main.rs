@@ -738,15 +738,23 @@ async fn session(
     match cmd {
         SessionCommand::List => {
             let state = AppState::new(db, config).map_err(anyhow::Error::msg)?;
-            println!("ID\tNODE\tSESSION\tTENANT\tPOOL\tPHONE\tSTATUS\tELIGIBLE\tSCORE\tREASONS");
+            println!(
+                "ID\tNODE\tSESSION\tTENANT\tPOOL\tPHONE\tSTATUS\tELIGIBLE\tSCORE\tREASONS\tWEBHOOK"
+            );
             for row in store::all_sessions(&state.db, now).await? {
                 let a = dispatcher::assess_session(&state, &row, now);
                 let mut reasons = a.reasons.clone();
                 if row.recovery_started_at.is_some() {
                     reasons.push("recovering".to_owned());
                 }
+                // msgproxy's webhook on the node: in order, failing (why), or not registered.
+                let webhook = match (&row.hook_error, row.hook_checked_at) {
+                    (Some(error), _) => format!("error: {error}"),
+                    (None, Some(_)) => "registered".to_owned(),
+                    (None, None) => "-".to_owned(),
+                };
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     row.id,
                     row.node,
                     row.remote_id,
@@ -758,6 +766,7 @@ async fn session(
                     a.eligible,
                     a.score,
                     reasons.join(","),
+                    webhook,
                 );
             }
         }
@@ -892,7 +901,7 @@ async fn webhook(
                 operator,
                 Some(id),
                 "webhook.set",
-                Some(("webhook", url.as_str())),
+                Some(("webhook", &webhooks::origin_of(url.as_str()))),
                 json!({ "events": types, "enabled": row.enabled, "created": created }),
             )
             .write(&mut *tx)
@@ -971,7 +980,7 @@ async fn webhook(
         } => {
             let id = tenant_id(db, &tenant).await?;
             let mut tx = db.begin().await?;
-            match store::endpoint(&mut *tx, id).await? {
+            match store::endpoint_for_update(&mut tx, id).await? {
                 None => bail!("{tenant} has no webhook endpoint to replay to"),
                 Some(row) if !row.enabled => bail!("the webhook endpoint of {tenant} is disabled"),
                 Some(_) => {}

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::health::{self, Assessment};
+use crate::metrics::Counter;
 use crate::openwa::SendOutcome;
 use crate::router::{self, Candidate};
 use crate::state::AppState;
@@ -231,9 +232,11 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         {
             tracing::error!(node = %session.node, error = %db, "recording a node failure failed");
         }
-        if let Ok(remote) = &checked {
+        if let Ok(remote) = &checked
+            && let Some(remote) = remote.storable()
+        {
             // Fresh state from the node: record it now rather than at the next poll.
-            store::upsert_remote_session(db, &session.node, remote, OffsetDateTime::now_utc())
+            store::upsert_remote_session(db, &session.node, &remote, OffsetDateTime::now_utc())
                 .await?;
         }
         result.outcome = match checked {
@@ -245,7 +248,7 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
                 detail: detail.clone(),
             },
             Err(e) => SendOutcome::Ambiguous {
-                detail: format!("{detail} (engine state unknown: {e})"),
+                detail: format!("{detail} (engine state unknown: {})", e.summary()),
                 retry_after: None,
                 blame_session: true,
             },
@@ -278,6 +281,13 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         SendOutcome::Unknown { detail } => ("unknown", Some(detail.as_str())),
         SendOutcome::CheckEngine { .. } => unreachable!("resolved above"),
     };
+    state.metrics.inc(
+        Counter::SendAttempts,
+        &[("node", &session.node), ("outcome", label)],
+    );
+    state
+        .metrics
+        .observe_send(&session.node, (finished_at - started_at).as_seconds_f64());
     store::insert_attempt(
         db,
         &Attempt {
@@ -304,6 +314,11 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
                 events::message_changed(&mut tx, m.tenant_id, m.id, "message.sent", now).await?;
             }
             tx.commit().await?;
+            if applied {
+                state
+                    .metrics
+                    .inc(Counter::MessagesEnded, &[("status", "sent")]);
+            }
             store::record_session_success(db, session.id, now).await?;
             store::bind_contact(db, m.tenant_id, &m.recipient, session.id, now).await?;
             applied
@@ -369,6 +384,11 @@ async fn finish(
         events::message_changed(&mut tx, m.tenant_id, m.id, kind, now).await?;
     }
     tx.commit().await?;
+    if applied {
+        state
+            .metrics
+            .inc(Counter::MessagesEnded, &[("status", status.as_str())]);
+    }
     Ok(applied)
 }
 

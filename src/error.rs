@@ -20,6 +20,8 @@ pub enum ApiError {
     IdempotencyKeyReused,
     #[error("{message}")]
     Conflict { code: &'static str, message: String },
+    #[error("the request body is larger than {limit} bytes")]
+    TooLarge { limit: usize },
     #[error("too many requests: the plan allows {per_minute} a minute")]
     RateLimited {
         per_minute: u32,
@@ -73,6 +75,7 @@ impl ApiError {
                 (StatusCode::UNPROCESSABLE_ENTITY, "idempotency_key_reused")
             }
             ApiError::Conflict { code, .. } => (StatusCode::CONFLICT, code),
+            ApiError::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
             ApiError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             ApiError::QuotaExceeded { .. } => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
             ApiError::QueueFull { .. } => (StatusCode::TOO_MANY_REQUESTS, "queue_full"),

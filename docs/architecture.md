@@ -39,8 +39,12 @@ are in the database. Only the request-rate buckets are per instance.
 | `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint. |
 | `audit_log` | Who did what: actor, action, target, detail, address, request id. Append-only. |
 
-`sessions` also carries `last_ready_at` and the recovery state (`recovery_started_at`,
-`recovery_attempts`, `recovery_next_at`).
+| `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
+
+`sessions` also carries `last_ready_at`, the recovery state (`recovery_started_at`,
+`recovery_attempts`, `recovery_next_at`) and the state of msgproxy's webhook on the node
+(`hook_id`, `hook_fingerprint`, `hook_checked_at`, `hook_next_at`, `hook_error`). `nodes` carries
+`last_polled_at`, the instant of the last good poll.
 
 ## Tenant isolation
 
@@ -119,7 +123,8 @@ closed ──failure_threshold failures in a row──▶ open ──open period
 
 | | |
 |---|---|
-| **What counts as a failure** | A failed poll of the node's session list (no answer, an error status, an unreadable body), and a connection that could not be opened (for a send or a session start). |
+| **What counts as a failure** | A failed poll of the node's session list (no answer, an error status, an unreadable body), and a connection that could not be opened (for a send, a session start or a webhook registration). |
+| **What never does** | An error of msgproxy's own database while it stores a poll's answer: the node answered. |
 | **What does not** | Any answer or timeout of a send that was accepted on a connection: that is about one session, which cools down on its own. So a tenant's broken session can never open the circuit for the other tenants on the node. |
 | **What resets the count** | A successful poll. |
 | **Open** | For `circuit_breaker.open_secs`, doubling each time in a row up to `open_max_secs`. The node's sessions are ineligible (`node_circuit_open`); the poller does not ask it either. |
@@ -127,6 +132,9 @@ closed ──failure_threshold failures in a row──▶ open ──open period
 | **Trips forgotten** | After the circuit has stayed closed for longer than `open_max_secs`. |
 
 The state is in `nodes`, so every instance sees the same circuit, and it survives a restart.
+Every instance's failures count towards the same threshold: with several instances a node that
+stops answering opens its circuit that many times sooner. Raise `failure_threshold` with the
+number of instances if one slow round of polls should not be enough.
 The transitions are single conditional updates: of many concurrent failures exactly one opens
 the circuit. Both transitions are written to the audit log (`node.circuit_opened`,
 `node.circuit_closed`). `msgproxy node list` shows the circuits; `msgproxy node reset <name>`
@@ -147,11 +155,17 @@ uses (`src/recovery.rs`), so a node restart heals without an operator:
    again.
 2. On that first good poll, every session that is **assigned to a tenant, linked (has a
    phone), was listed `ready` on the last good poll before the outage**, and is now
-   `disconnected` without an engine, goes into recovery.
+   `disconnected` without an engine, goes into recovery. "The last good poll" is exact: a poll
+   stamps its instant on the node (`last_polled_at`) and on every session it lists as ready
+   (`last_ready_at`). A session that went down earlier, however shortly before the outage, was
+   seen down by a later good poll and is not touched. The poll's result and this decision are
+   one transaction, so an error or a shutdown at that moment leaves the node marked as failing
+   and the next good poll decides again.
 3. Each poll starts at most `recovery.starts_per_poll` of them (launching an engine is heavy;
    OpenWA paces its own auto-start the same way). A session that is `initializing` or
    `authenticating` is left to come up. One that falls back to `disconnected` is started again
-   after `retry_base_secs × 2^attempts`, `max_attempts` times.
+   after `retry_base_secs × 2^attempts`, `max_attempts` times. An attempt is counted only for a
+   start request that was actually made.
 4. A session listed `ready` with an engine has recovered: messages waiting for exactly that
    session (pinned after an uncertain attempt, or sent with `session`) become due at once.
 5. A session that needs a person (`qr_ready`, `action_required`, `failed`), was unassigned, or
@@ -167,7 +181,74 @@ interval, with nothing sent meanwhile) is not noticed; `always` covers that case
 
 Recovery never sends a message and never moves one. Every step is in the audit log
 (`session.recovery_started`, `session.recovery_start`, `session.recovered`,
-`session.recovery_abandoned`), and `GET /v1/sessions` shows `recovering`.
+`session.recovery_abandoned`), and `GET /v1/sessions` shows `recovering`. The audit records,
+which the tenant can read, describe a failed start without the node's address.
+
+## Node webhook registration
+
+Receipts, status changes and inbound messages reach msgproxy through a webhook that has to
+exist on every session, on its node. With `public_url` configured msgproxy keeps it there itself
+(`src/registration.rs`). After each good poll of a node it takes a few assigned sessions
+(`registration.per_poll`) whose registration is due, and makes the node's list match:
+
+| The node lists | msgproxy |
+|---|---|
+| no webhook with its URL | creates one: URL `<public_url>/v1/hooks/openwa/<node>`, the node's `webhook_secret`, the events `message.ack`, `message.failed`, `message.received`, `session.status`, `session.disconnected` |
+| the webhook it registered, unchanged | nothing (one read, no write) |
+| its webhook switched off, or with other events | sets it right |
+| a webhook with its URL that it did not register (made by hand) | adopts it, and sets events and secret |
+| several webhooks with its URL | keeps one, deletes the rest |
+| its webhook under an earlier `public_url` | moves it to the new URL |
+
+Two facts about OpenWA's API (read in its source) shape this. It does **not** de-duplicate:
+every create adds a webhook, even for a URL already registered, and each delivers every event.
+So msgproxy always lists first, and a session is claimed in the database before the node is
+called, which keeps two msgproxy instances from registering it at the same moment. And it never
+returns a webhook's secret: msgproxy sends the secret again whenever it cannot know the node has
+the right one, and remembers what it registered as a fingerprint (a hash of URL, events and
+secret) so that a changed configuration registers again.
+
+A registration is "due" when it was never done, when the fingerprint differs, or every
+`registration.recheck_secs` to notice changes made on the node. A failure (the node refuses the
+address: its own SSRF guard does that for private addresses unless `SSRF_ALLOWED_HOSTS` allows
+msgproxy's host) is kept on the session, shown by `msgproxy session list`, and tried again after
+`registration.retry_secs`. A session that is unassigned loses msgproxy's webhook; other webhooks
+on the session are never touched.
+
+## Inbound messages
+
+A `message.received` webhook from a node becomes a `message.received` event for the tenant that
+uses the session (`src/hooks.rs`), through the same outbox as status changes:
+
+- Only one-to-one chats, and only messages from somebody else. Group, channel, status and
+  broadcast messages and the account's own messages are acknowledged and dropped.
+- **Once.** OpenWA's idempotency key covers a redelivery, but it differs per registered webhook,
+  so two webhooks on a session would deliver one message twice. `inbound_seen` records
+  `(session, WhatsApp message id)`; the insert and the event are one transaction.
+- The sender's number is taken from the chat id (`<digits>@c.us`), or from OpenWA's resolved
+  number; a privacy id (`…@lid`) is not a phone number and is passed on as `chat_id` only.
+- Media content is never read or passed on, only its type, name and size.
+- A session nobody uses, and a tenant without an endpoint (or one not subscribed to the type),
+  receive nothing and nothing is stored.
+
+## Metrics
+
+`GET /metrics` (`src/metrics.rs`) exists when `metrics.token` is set and answers its bearer
+only. Two kinds of numbers:
+
+- **Counters and a histogram** for what this process did: messages accepted, requests refused
+  (by reason), send attempts (by node and outcome) and their duration, messages ended (by
+  status), receipts, inbound messages, webhook deliveries, node polls, circuit openings,
+  recovery steps, webhook registrations. They start at zero with the process; sum them over
+  instances.
+- **Gauges** for the shared state, read from the database at scrape time: queue depth, due
+  messages and the age of the oldest, sessions by node and status, eligible and recovering
+  sessions, node circuits, undelivered tenant events, paused endpoints. Every instance reports
+  the same value: take `max`, not `sum`.
+
+Labels are nodes, outcomes and statuses. No series is per tenant, key or recipient, so the
+number of series does not grow with the number of customers, and the endpoint reveals nothing
+about any one of them.
 
 ## Routing
 
@@ -275,6 +356,13 @@ UPDATE messages SET status = 'sending', locked_until = now + lease, lease_id = g
 RETURNING …
 ```
 
+(In the real statement the due messages and the expired leases are two lateral subqueries, each
+in the order of its own partial index, `messages_tenant_due` and `messages_tenant_leased`, so a
+tenant's lookup stops after one batch of rows however deep its backlog is. The queue cap counts
+the same two indexes. The earlier indexes on all tenants together were dropped: with both
+present the planner could choose the global one and walk every tenant's queue to find one
+tenant's rows.)
+
 **Tenants take turns** (`turn`): a batch takes every tenant's oldest due message first, then
 every tenant's second oldest, and so on until it is full. A tenant with a backlog of any size
 therefore never keeps another tenant's message out of a batch, a tenant alone still fills whole
@@ -325,6 +413,9 @@ Events for tenants go through a transactional outbox (`src/events.rs`, `src/webh
    zero, `replays + 1`. The event keeps its id and its payload, so a receiver that already has
    it can tell.
 
+Everything that writes a tenant's events locks the endpoint row first and the events after it
+(recording a delivery, disabling or removing the endpoint, a replay), so these cannot deadlock.
+
 Delivery is at least once: an event whose worker died is delivered again when its lease
 expires, and a replay repeats on purpose. The event id is the receiver's key for dropping
 repeats.
@@ -341,6 +432,8 @@ addresses:
   A name that resolves to an internal address later, or to both kinds, does not get through.
 - Redirects are never followed, and no HTTP proxy is used (a proxy would resolve the name
   itself).
+- A name that does not exist and a name that exists only inside the operator's network give
+  the tenant the same error, so the error cannot be used to map the network.
 
 ## Audit log
 
@@ -355,7 +448,9 @@ addresses:
 An API or CLI record is written in the transaction that makes the change: there is no change
 without its record, and no record of a change that was rolled back. Refused requests and reads
 are not recorded (they are in the logs). Message text, API keys and secrets are never written;
-the recipient number is.
+the recipient number is. Of a webhook URL only the origin is kept (a path or query may carry a
+token), and a node's address never appears in a record a tenant can read: failures are
+summarised (`could not connect to the node`).
 
 The client address is the connection's, or, behind `trusted_proxy_hops` reverse proxies, the
 entry that many places from the right of `X-Forwarded-For`. Anything further left was written

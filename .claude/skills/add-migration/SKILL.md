@@ -26,7 +26,18 @@ advisory lock so only one instance runs them.
 5. **Timestamps** are `timestamptz`. Queries take `now` as a bind parameter from Rust
    (`OffsetDateTime::now_utc()`); do not use the database `now()` in decisions, so one `now`
    governs a whole decision (`src/store.rs` header).
-6. **Constraints over code**: `CHECK` for enumerations (see `messages.status`), `UNIQUE` for what
+6. **The previous release must keep working on the new schema.** `MIGRATOR` accepts a database
+   that a newer version has migrated further (`src/lib.rs`), so that an old instance can
+   restart during a rolling upgrade and a release can be rolled back. That only holds while
+   migrations add: never rename or drop what the previous release reads, and never make a new
+   column required for its inserts.
+7. **Indexes are part of the plan.** A query that must stay cheap as a table grows gets a test
+   of its plan (`tests/limits.rs`, `the_queue_cap_and_the_claims_read_only_their_partial_indexes`).
+   A predicate has to *imply* a partial index's `WHERE` for the planner to use it:
+   `status IN ('a', 'b')` does not imply `status = 'a'`. Drop an index that a new one replaces
+   (`DROP INDEX CONCURRENTLY`, own `-- no-transaction` file): left in place, the planner may
+   still choose it.
+8. **Constraints over code**: `CHECK` for enumerations (see `messages.status`), `UNIQUE` for what
    must be unique. The application still validates first, to return a clean `422`.
 
 ## Steps

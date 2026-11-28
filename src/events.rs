@@ -11,21 +11,30 @@ use uuid::Uuid;
 use crate::api::MessageResponse;
 use crate::store::{self, NewEvent};
 
-/// Every event type, one per message status a tenant can observe after `queued`.
-pub const TYPES: [&str; 5] = [
+/// A message arrived on one of the tenant's sessions.
+pub const MESSAGE_RECEIVED: &str = "message.received";
+
+/// Every event type: one per message status a tenant can observe after `queued`, and inbound
+/// messages.
+pub const TYPES: [&str; 6] = [
     "message.sent",
     "message.delivered",
     "message.read",
     "message.failed",
     "message.unknown",
+    MESSAGE_RECEIVED,
 ];
 
-/// The event that reports a message reaching `status`, if there is one.
+/// The event that reports a message of the tenant reaching `status`, if there is one.
 pub fn type_for_status(status: &str) -> Option<&'static str> {
-    TYPES
-        .iter()
-        .copied()
-        .find(|kind| kind.strip_prefix("message.") == Some(status))
+    match status {
+        "sent" => Some("message.sent"),
+        "delivered" => Some("message.delivered"),
+        "read" => Some("message.read"),
+        "failed" => Some("message.failed"),
+        "unknown" => Some("message.unknown"),
+        _ => None,
+    }
 }
 
 /// Records that a message changed, if the tenant's endpoint takes this event type. The payload
@@ -66,6 +75,38 @@ pub async fn message_changed(
     Ok(())
 }
 
+/// Records a message that arrived on one of the tenant's sessions. `data` is the event's
+/// `data` object. Returns whether an event was written (the endpoint may not take the type).
+pub async fn message_received(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    data: serde_json::Value,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    if !store::event_wanted(&mut *conn, tenant_id, MESSAGE_RECEIVED).await? {
+        return Ok(false);
+    }
+    let id = Uuid::new_v4();
+    let payload = json!({
+        "id": id,
+        "type": MESSAGE_RECEIVED,
+        "created_at": now.format(&Rfc3339).map_err(|e| sqlx::Error::Encode(Box::new(e)))?,
+        "data": data,
+    });
+    store::insert_event(
+        conn,
+        &NewEvent {
+            id,
+            tenant_id,
+            kind: MESSAGE_RECEIVED,
+            message_id: None,
+            payload: &payload,
+            now,
+        },
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,7 +118,12 @@ mod tests {
         assert_eq!(type_for_status("read"), Some("message.read"));
         assert_eq!(type_for_status("failed"), Some("message.failed"));
         assert_eq!(type_for_status("unknown"), Some("message.unknown"));
-        // Waiting states are not reported.
+        // Waiting states are not reported, and an inbound message is not a status.
+        assert_eq!(type_for_status("received"), None);
+        assert!(TYPES.contains(&MESSAGE_RECEIVED));
+        for status in ["sent", "delivered", "read", "failed", "unknown"] {
+            assert!(TYPES.contains(&type_for_status(status).unwrap()));
+        }
         assert_eq!(type_for_status("queued"), None);
         assert_eq!(type_for_status("sending"), None);
         assert_eq!(type_for_status(""), None);

@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::WebhooksConfig;
 use crate::health::secs;
+use crate::metrics::Counter;
 use crate::state::AppState;
 use crate::store::{self, AfterDelivery, ClaimedEvent, DeliveryOutcome};
 
@@ -158,6 +159,18 @@ fn literal_address(url: &Url) -> Option<IpAddr> {
     }
 }
 
+/// The one thing a tenant is told when its endpoint's name leads nowhere msgproxy may connect.
+const NOT_PUBLIC: &str = "the endpoint's host name does not resolve to a public address";
+
+/// Where an endpoint lives, without its path or query (which may carry a token): for audit
+/// records and logs.
+pub fn origin_of(url: &str) -> String {
+    Url::parse(url).map_or_else(
+        |_| "invalid URL".to_owned(),
+        |u| u.origin().ascii_serialization(),
+    )
+}
+
 /// Resolves names with the system resolver and keeps only public addresses, so the address
 /// filter applies to the very addresses the connection will use.
 struct PublicOnlyResolver;
@@ -166,10 +179,14 @@ impl Resolve for PublicOnlyResolver {
     fn resolve(&self, name: Name) -> Resolving {
         Box::pin(async move {
             let host = name.as_str().to_owned();
-            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let public: Vec<SocketAddr> = resolved.filter(|a| is_public(a.ip())).collect();
+            // One answer for "no such name" and "an internal name": the error is shown to the
+            // tenant, and must not tell which names exist inside the operator's network.
+            let public: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), 0)).await {
+                Ok(resolved) => resolved.filter(|a| is_public(a.ip())).collect(),
+                Err(_) => Vec::new(),
+            };
             if public.is_empty() {
-                return Err(format!("{host} does not resolve to a public address").into());
+                return Err(NOT_PUBLIC.into());
             }
             Ok(Box::new(public.into_iter()) as Addrs)
         })
@@ -296,6 +313,14 @@ async fn deliver(state: &AppState, event: ClaimedEvent) -> anyhow::Result<()> {
     let sent = send(state, &event, started_at).await;
     let finished_at = OffsetDateTime::now_utc();
 
+    let result = match &sent {
+        Sent::Ok(_) => "delivered",
+        Sent::Failed { .. } => "failed",
+        Sent::Refused(_) => "refused",
+    };
+    state
+        .metrics
+        .inc(Counter::WebhookDeliveries, &[("result", result)]);
     let (http_status, error, after) = match &sent {
         Sent::Ok(status) => (Some(*status), None, AfterDelivery::Delivered),
         Sent::Failed { status, error } => {
@@ -570,11 +595,34 @@ mod tests {
     async fn the_resolver_drops_names_that_resolve_to_private_addresses() {
         use std::str::FromStr;
         let resolver = PublicOnlyResolver;
-        let err = match resolver.resolve(Name::from_str("localhost").unwrap()).await {
-            Ok(_) => panic!("localhost must not resolve to anything usable"),
-            Err(e) => e.to_string(),
+        let refused = |name: &'static str| {
+            let resolving = resolver.resolve(Name::from_str(name).unwrap());
+            async move {
+                match resolving.await {
+                    Ok(_) => panic!("{name} must not resolve to anything usable"),
+                    Err(e) => e.to_string(),
+                }
+            }
         };
-        assert!(err.contains("public address"), "{err}");
+        let internal = refused("localhost").await;
+        assert_eq!(internal, NOT_PUBLIC);
+        // A name that does not exist gets the very same answer, so the error cannot be used to
+        // find out which names exist inside the network.
+        let missing = refused("no-such-host.invalid").await;
+        assert_eq!(missing, internal);
+    }
+
+    #[test]
+    fn an_endpoints_origin_leaves_out_path_and_query() {
+        assert_eq!(
+            origin_of("https://hooks.example.com:8443/t/SECRET?token=abc"),
+            "https://hooks.example.com:8443"
+        );
+        assert_eq!(
+            origin_of("https://hooks.example.com/x"),
+            "https://hooks.example.com"
+        );
+        assert_eq!(origin_of("not a url"), "invalid URL");
     }
 
     #[test]

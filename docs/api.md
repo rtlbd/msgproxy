@@ -51,6 +51,7 @@ where a tenant stands.
 |---|---|---|
 | `401` | `unauthorized` | No valid API key |
 | `404` | `not_found` | Unknown message, event, route or node; no webhook endpoint configured |
+| `413` | `payload_too_large` | A request body over 64 KiB |
 | `409` | `webhook_not_configured`, `webhook_disabled` | A replay was asked for, but there is no enabled endpoint to send to |
 | `409` | `event_in_delivery` | The event is being delivered right now; try again in a moment |
 | `429` | `rate_limited` | More requests than the plan's rate ([Limits](#limits)) |
@@ -163,6 +164,7 @@ The tenant's sessions with their health, every pool:
       "score": 97,
       "reasons": [],
       "recovering": false,
+      "webhook_registered": true,
       "consecutive_failures": 0,
       "sent_last_minute": 2,
       "sent_last_day": 113,
@@ -183,6 +185,10 @@ score are in [architecture.md](architecture.md#session-health).
 
 `recovering` is `true` while msgproxy is starting the session again after its node restarted
 ([architecture.md](architecture.md#session-recovery)).
+
+`webhook_registered` is `true` when msgproxy has registered its webhook on the gateway for this
+session, so that receipts and inbound messages arrive. It is `false` when the operator registers
+webhooks by hand, or when the registration has not succeeded yet.
 
 ## `GET /v1/usage`
 
@@ -213,6 +219,7 @@ msgproxy can tell your server when a message changes, instead of you polling
 | `message.read` | The recipient read it |
 | `message.failed` | It was refused, expired, ran out of attempts, or WhatsApp reported a failure |
 | `message.unknown` | It may have been sent: the gateway could not tell |
+| `message.received` | Somebody wrote to one of the tenant's numbers ([below](#inbound-messages)) |
 
 ### What your endpoint receives
 
@@ -265,6 +272,50 @@ different messages, and sometimes of one message, can arrive out of order; the m
 
 While an endpoint keeps failing, msgproxy leaves it alone for a growing pause (10 s up to
 5 min) instead of trying every event; the events wait and lose no attempt during the pause.
+
+### Inbound messages
+
+When somebody writes to one of your numbers, your endpoint gets a `message.received` event:
+
+```json
+{
+  "id": "0f4d2a0e-6d0b-4d1c-9b7e-3c1f5a2b9e10",
+  "type": "message.received",
+  "created_at": "2026-11-28T10:00:01.250Z",
+  "data": {
+    "session": { "id": "96082fc6-af35-476a-90db-74b977eb66d3", "phone": "8801700000001" },
+    "message": {
+      "id": "false_8801712345678@c.us_3EB0A1B2C3",
+      "from": "8801712345678",
+      "chat_id": "8801712345678@c.us",
+      "sender_name": "Karim",
+      "type": "chat",
+      "text": "Is my order ready?",
+      "sent_at": "2026-11-28T10:00:00Z",
+      "forwarded": false,
+      "media": null,
+      "quoted": null
+    }
+  }
+}
+```
+
+| Field | |
+|---|---|
+| `session` | The number that received it: its `id` (as in `GET /v1/sessions`) and phone. To answer from the same number, send with `"session": <id>`. |
+| `message.id` | WhatsApp's id of the message. One message is passed on once, however often the gateway reports it. |
+| `message.from` | The sender's phone number in digits, or `null` when WhatsApp hides it (a privacy id, `…@lid`; `chat_id` then identifies the chat). |
+| `message.text` | The text; the caption of a media message; may be empty. |
+| `message.type` | WhatsApp's type: `chat`, `image`, `video`, `audio`, `document`, `location`, … |
+| `message.media` | For media: `{mimetype, filename, size_bytes}`. The content itself is **not** passed on. |
+| `message.quoted` | `{id, text}` of the message this one replies to, if any. |
+| `message.sent_at` | When the sender sent it, by WhatsApp's clock. |
+
+Only messages from other people in one-to-one chats are passed on. Group, channel, status and
+broadcast messages, and messages the account sent itself, are not. Inbound messages are stored
+like every event (`webhooks.retention_days`) and can be listed and replayed; nothing is recorded
+for a tenant without an endpoint. They need msgproxy's webhook on the session with the
+`message.received` event: `GET /v1/sessions` shows `webhook_registered`.
 
 ### `PUT /v1/webhook`
 
@@ -425,20 +476,28 @@ Actions a tenant sees: `message.create`, `webhook.set`, `webhook.rotate_secret`,
 `webhook.delete`, `event.replay`, `events.replay` (clients and operators); `tenant.create`,
 `tenant.set_plan`, `key.create`, `key.revoke`, `session.assign`, `session.unassign` (operators);
 `session.recovery_started`, `session.recovery_start`, `session.recovered`,
-`session.recovery_abandoned` (system). Only requests that changed something are recorded: a
+`session.recovery_abandoned`, `session.webhook_registered` (system). Only requests that changed something are recorded: a
 refused request, a read, or a retry that returned an existing message leaves no record. Message
-text, API keys and webhook secrets are never written to the log.
+text, API keys and webhook secrets are never written to the log; of a webhook URL only the
+origin (`https://host`) is, because a path or query may carry a token.
 
 ## `POST /v1/hooks/openwa/{node}`
 
-Not for clients: wa-gateway posts its webhooks here. Configure it on every session msgproxy
-uses, with that node's `webhook_secret`:
+Not for clients: wa-gateway posts its webhooks here, up to 1 MiB each.
+
+With `public_url` set in the configuration, msgproxy registers this webhook itself on every
+session a tenant uses, repairs it when it was changed, and removes it when the session is
+unassigned ([architecture.md](architecture.md#node-webhook-registration)). Nothing needs doing
+by hand.
+
+Without `public_url`, configure it on every session msgproxy uses, with that node's
+`webhook_secret`:
 
 ```bash
 curl -sS -X POST "$WA/api/sessions/$SID/webhooks" -H "X-API-Key: $WA_KEY" \
   -H 'Content-Type: application/json' -d '{
     "url": "https://msgproxy.internal/v1/hooks/openwa/node-1",
-    "events": ["message.ack", "message.failed", "session.status", "session.disconnected"],
+    "events": ["message.ack", "message.failed", "message.received", "session.status", "session.disconnected"],
     "secret": "<the node webhook_secret>",
     "retryCount": 3
   }'
@@ -454,4 +513,5 @@ host name, because OpenWA refuses private webhook targets by default.
 | Route | Answers |
 |---|---|
 | `GET /healthz` | `200 ok` while the process runs |
+| `GET /metrics` | Prometheus metrics, for the bearer of `metrics.token`; `404` when no token is configured ([operations.md](operations.md#metrics)) |
 | `GET /readyz` | `200 ok` when PostgreSQL answers; `503` otherwise, and `503 draining` from the moment the instance is asked to stop |

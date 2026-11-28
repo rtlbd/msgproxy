@@ -75,9 +75,9 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
       keys, event ids.
 - [x] Audit log: API, CLI and system actions.
 - [x] Graceful shutdown: in-flight sends finish, unstarted work is released.
-- Inbound messages (`message.received`) forwarded to the owning tenant.
-- Automatic registration of msgproxy's webhook on every assigned session.
-- Prometheus metrics (`/metrics`): queue depth, send outcomes, session health.
+- [x] Inbound messages (`message.received`) forwarded to the owning tenant.
+- [x] Automatic registration of msgproxy's webhook on every assigned session.
+- [x] Prometheus metrics (`/metrics`): queue depth, send outcomes, session health.
 
 ### M3: many nodes
 
