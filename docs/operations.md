@@ -572,13 +572,19 @@ and `0014`):
   node is added with `node add`.
 - `0014` adds a small table (`session_provisions`) and one column on `sessions`; nothing to do.
 
-Upgrading to the release with providers (migration `0015`):
+Upgrading to the release with providers (migrations `0015`–`0017`):
 
-- `0015` adds columns to `nodes`, `sessions` and `messages` (no rewrite, a moment's lock).
+- They add columns to `nodes`, `sessions` and `messages`, one table each (no rewrite, a
+  moment's lock).
 - Nothing changes for gateways. `GET /v1/sessions` and messages have new fields (`provider`,
   `quality`, `template`).
 - Configure a `meta-cloud` node only **after every instance runs this release**: an instance of
   an earlier release does not know the provider, and could take a template for a text.
+
+If a start during an upgrade stops with `deadlock detected`, start again. A migration that
+changes more than one table (`0013` does) takes its locks while the instances still running
+take theirs, and PostgreSQL may end the migration to let them pass; nothing was changed, and
+the next start applies it.
 
 ## Development
 

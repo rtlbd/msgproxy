@@ -27,6 +27,9 @@ use crate::{audit, store};
 const WEBHOOK_DEDUPE_WINDOW: time::Duration = time::Duration::days(7);
 /// Duplicate-window entries are kept this long: a little over the longest window allowed.
 const REQUEST_DEDUPE_KEEP: time::Duration = time::Duration::hours(25);
+/// After a failed reading of a business account, the next one is due this soon (or after the
+/// usual interval, if that is shorter).
+const FAILED_POLL_RETRY_SECS: u64 = 15;
 /// Events deleted per statement, and statements per hourly pass.
 const PRUNE_SLICE: i64 = 5_000;
 const PRUNE_SLICES: usize = 20;
@@ -123,9 +126,10 @@ async fn poll_and_record(
     report: &mut PollReport,
 ) -> anyhow::Result<()> {
     store::ensure_node(&state.db, name, node.provider.as_str(), now).await?;
-    if let Some(row) = store::node_row(&state.db, name).await?
-        && let Circuit::Open(until) = Circuit::of(&row, now)
-    {
+    let circuit = store::node_row(&state.db, name)
+        .await?
+        .map_or(Circuit::Closed, |row| Circuit::of(&row, now));
+    if let Circuit::Open(until) = circuit {
         tracing::debug!(node = %name, %until, "node circuit open: not polled");
         report.nodes_skipped += 1;
         state
@@ -134,13 +138,16 @@ async fn poll_and_record(
         return Ok(());
     }
     // A business account's phone numbers are read at their own, slower pace, once for all
-    // instances: Meta limits how often an account may be asked.
-    if node.provider == Provider::MetaCloud {
-        let every = crate::health::secs(state.config.meta_cloud.poll_interval_secs);
-        if !store::claim_node_poll(&state.db, name, now, now - every).await? {
-            report.nodes_not_due += 1;
-            return Ok(());
-        }
+    // instances: Meta limits how often an account may be asked. The probe of an open circuit
+    // is not held back by that: it is the breaker that paces it, and until it succeeds none
+    // of the account's numbers is used.
+    let every = crate::health::secs(state.config.meta_cloud.poll_interval_secs);
+    if node.provider == Provider::MetaCloud
+        && circuit == Circuit::Closed
+        && !store::claim_node_poll(&state.db, name, now, now - every).await?
+    {
+        report.nodes_not_due += 1;
+        return Ok(());
     }
     // Only the node's own answer says anything about the node.
     let sessions = match node.list_sessions().await {
@@ -150,6 +157,12 @@ async fn poll_and_record(
         Err(e @ NodeError::Throttled { .. }) => {
             tracing::warn!(node = %name, error = %e, "node poll put off: asked too often");
             store::touch_node_sessions(&state.db, name, now).await?;
+            // It answered, and knew the token: whatever opened its circuit is over.
+            if circuit != Circuit::Closed {
+                let finished = OffsetDateTime::now_utc().max(now);
+                store::node_poll_succeeded(&state.db, name, now, finished).await?;
+                tracing::info!(node = %name, "node answers again: circuit closed");
+            }
             report.nodes_not_due += 1;
             return Ok(());
         }
@@ -164,6 +177,13 @@ async fn poll_and_record(
             tracing::warn!(node = %name, error, "node poll failed");
             let finished = OffsetDateTime::now_utc().max(now);
             breaker::record_failure(state, name, &error, true, finished).await?;
+            if node.provider == Provider::MetaCloud {
+                // Not a whole interval until the next try: a failing account should be
+                // noticed (its circuit opens after a few failures) and found well again
+                // about as fast as a gateway.
+                let again = finished + crate::health::secs(FAILED_POLL_RETRY_SECS);
+                store::retry_node_poll(&state.db, name, again, every).await?;
+            }
             return Ok(());
         }
     };

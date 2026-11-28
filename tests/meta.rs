@@ -577,6 +577,32 @@ async fn a_refusal_about_the_sender_moves_the_message_to_another_number(db: PgPo
 }
 
 #[sqlx::test]
+async fn a_number_that_is_gone_at_meta_does_not_fail_the_message(db: PgPool) {
+    let (h, graph, _server) = harness(db).await;
+    let ids = ready(&h, &graph, &[N1, N2]).await;
+    let first = if ids[0] < ids[1] { N1 } else { N2 };
+    let second = if first == N1 { N2 } else { N1 };
+    // The number was removed at Meta a moment ago; msgproxy has not read the account since.
+    // The Graph API answers "invalid parameter" (100), with the subcode for an object that
+    // does not exist. That is about the number, not about the message.
+    let mut gone = refusal(
+        400,
+        100,
+        "Unsupported post request. Object with ID does not exist",
+    );
+    gone.body["error"]["error_subcode"] = json!(33);
+    graph.answers(first, vec![gone]);
+    let id = accepted(&h, json!({ "to": TO, "text": "hello" })).await;
+    h.dispatch().await;
+    assert_eq!(status_of(&h, &id).await, "sent");
+    assert_eq!(
+        graph.sends(second).len(),
+        1,
+        "sent through the number that is there"
+    );
+}
+
+#[sqlx::test]
 async fn a_refusal_about_the_message_is_final(db: PgPool) {
     let (h, graph, _server) = harness(db).await;
     ready(&h, &graph, &[N1, N2]).await;
@@ -621,6 +647,11 @@ fn uncertain_answers() -> Vec<(&'static str, Answer)> {
         ),
         ("a proxy's error page", html),
         ("no answer in time", slow),
+        // Whatever its HTTP status: a code that says nothing yet proves nothing.
+        (
+            "an error code this version does not know",
+            refusal(400, 987_654, "(#987654) Something new"),
+        ),
     ]
 }
 
@@ -644,6 +675,13 @@ async fn an_attempt_whose_outcome_is_not_known_is_never_repeated(db: PgPool) {
         assert_eq!(sent_once(), 1, "{what}");
         let view = h.message(&id).await;
         assert_eq!(view["status"], "queued", "{what}: {view}");
+        assert!(
+            view["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("the last attempt may have been sent: waiting for the provider"),
+            "{what}: {view}"
+        );
 
         // It waits for Meta's webhook, for `confirm_secs`, and is not sent again meanwhile.
         let (pinned, wait): (bool, f64) = sqlx::query_as(
@@ -763,6 +801,23 @@ async fn metas_webhook_settles_an_attempt_whose_answer_was_lost(db: PgPool) {
         StatusCode::OK
     );
     assert_eq!(status_of(&h, &refused).await, "failed");
+    // Nor is one that Meta refused for now and that waits to be tried again: it was not
+    // sent, whatever a webhook with its id may claim, and it is still to be sent once.
+    graph.answers(N1, vec![refusal(429, 130429, "rate limit")]);
+    let waiting = accepted(&h, json!({ "to": TO, "text": "five" })).await;
+    h.fast_forward().await;
+    h.dispatch().await;
+    assert_eq!(status_of(&h, &waiting).await, "queued");
+    assert_eq!(
+        hook(&h, &with_id("wamid.EARLY", "sent", &waiting)).await,
+        StatusCode::OK
+    );
+    assert_eq!(status_of(&h, &waiting).await, "queued");
+    h.fast_forward().await;
+    h.dispatch().await;
+    let view = h.message(&waiting).await;
+    assert_eq!(view["status"], "sent");
+    assert_ne!(view["provider_message_id"], "wamid.EARLY");
 
     // The tenant heard of each change once.
     h.deliver().await;
@@ -784,9 +839,90 @@ async fn metas_webhook_settles_an_attempt_whose_answer_was_lost(db: PgPool) {
         (second, "message.delivered".to_owned()),
         (third, "message.failed".to_owned()),
         (refused, "message.failed".to_owned()),
+        (waiting, "message.sent".to_owned()),
     ];
     expected.sort();
     assert_eq!(told, expected);
+}
+
+#[sqlx::test]
+async fn an_attempt_is_only_settled_by_a_status_for_the_number_it_went_through(db: PgPool) {
+    let (h, graph, _server) = harness(db).await;
+    ready(&h, &graph, &[N1, N2]).await;
+    // The second number is another tenant's, which has an unsettled attempt of its own.
+    let (other, other_key) = h.tenant("other").await;
+    store::assign_session(
+        &h.state.db,
+        META,
+        N2,
+        other,
+        "default",
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let lost = || refusal(500, 131016, "Service unavailable");
+    graph.answers(N1, vec![lost()]);
+    graph.answers(N2, vec![lost()]);
+    let mine = accepted(&h, json!({ "to": TO, "text": "mine" })).await;
+    let (accepted_as, theirs) = h
+        .call(
+            "POST",
+            "/v1/messages",
+            Some(&other_key),
+            &[],
+            Some(json!({ "to": TO, "text": "theirs" })),
+        )
+        .await;
+    assert_eq!(accepted_as, StatusCode::ACCEPTED, "{theirs}");
+    let theirs = theirs["id"].as_str().unwrap().to_owned();
+    h.dispatch().await;
+    let status_in_db = |id: &str| {
+        let (db, id) = (h.state.db.clone(), Uuid::parse_str(id).unwrap());
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status FROM messages WHERE id = $1")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let claim = |number: &str, id: &str, wamid: &str| {
+        let mut s = status(wamid, "sent");
+        s["biz_opaque_callback_data"] = json!(id);
+        statuses(number, vec![s])
+    };
+    // A status that names this tenant's message but arrives for the other number (the other
+    // tenant's) settles nothing, and neither does the reverse.
+    assert_eq!(hook(&h, &claim(N2, &mine, "wamid.X")).await, StatusCode::OK);
+    assert_eq!(
+        hook(&h, &claim(N1, &theirs, "wamid.Y")).await,
+        StatusCode::OK
+    );
+    assert_eq!(status_in_db(&mine).await, "queued");
+    assert_eq!(status_in_db(&theirs).await, "queued");
+    // An id that is no message's, and one that is no id at all, are nothing either.
+    assert_eq!(
+        hook(&h, &claim(N1, &Uuid::new_v4().to_string(), "wamid.Z")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        hook(&h, &claim(N1, "not-a-uuid", "wamid.Z")).await,
+        StatusCode::OK
+    );
+    assert_eq!(status_in_db(&mine).await, "queued");
+    // For the number each went through, it does.
+    assert_eq!(
+        hook(&h, &claim(N1, &mine, "wamid.MINE")).await,
+        StatusCode::OK
+    );
+    assert_eq!(status_in_db(&mine).await, "sent");
+    assert_eq!(status_in_db(&theirs).await, "queued");
+    assert_eq!(
+        hook(&h, &claim(N2, &theirs, "wamid.THEIRS")).await,
+        StatusCode::OK
+    );
+    assert_eq!(status_in_db(&theirs).await, "sent");
 }
 
 #[sqlx::test]
@@ -893,8 +1029,10 @@ async fn a_template_goes_through_the_official_api_and_nowhere_else(db: PgPool) {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
     // With a number of the official API in the pool, the template goes through it, although
-    // the linked device is as good a session for a text.
-    graph.set_numbers(vec![number(N1, "+880 1700-000001")]);
+    // the linked device is the better session for a text (the number's rating is lower).
+    let mut rated_lower = number(N1, "+880 1700-000001");
+    rated_lower["quality_rating"] = json!("YELLOW");
+    graph.set_numbers(vec![rated_lower]);
     poll(&h).await;
     assign(&h, META, N1, "default").await;
     let id = accepted(&h, json!({ "to": TO, "template": order_update() })).await;
@@ -1478,7 +1616,7 @@ async fn being_asked_too_often_is_not_held_against_the_account_but_a_dead_token_
     // Meta's limit on management calls: the account is there, and so are its numbers.
     for code in [4, 80007, 80008] {
         graph.inner.lock().unwrap().list_answer = Some(refusal(400, code, "too many calls"));
-        sqlx::query("UPDATE sessions SET last_seen_at = now() - interval '4 minutes'")
+        sqlx::query("UPDATE sessions SET last_seen_at = now() - interval '6 minutes'")
             .execute(&h.state.db)
             .await
             .unwrap();
@@ -1511,6 +1649,81 @@ async fn being_asked_too_often_is_not_held_against_the_account_but_a_dead_token_
         .await
         .unwrap();
     assert!(error.contains("190") && !error.contains(TOKEN), "{error}");
+}
+
+/// The account's circuit has been open for its whole open period; its numbers were read (or
+/// tried) just now, so by the interval alone they would not be due.
+async fn end_open_period(h: &Harness) {
+    sqlx::query(
+        "UPDATE nodes SET circuit_open_until = now() - interval '1 second', \
+                          poll_claimed_at = now() WHERE name = $1",
+    )
+    .bind(META)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test]
+async fn a_failing_account_is_asked_again_soon_and_its_circuit_is_probed_on_time(db: PgPool) {
+    let (h, graph, _server) = harness(db).await;
+    ready(&h, &graph, &[N1]).await;
+    let row = || async {
+        sqlx::query_as::<_, (i32, bool)>(
+            "SELECT consecutive_failures, circuit_opened_at IS NOT NULL FROM nodes WHERE name = $1",
+        )
+        .bind(META)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap()
+    };
+    let at = |secs: i64| OffsetDateTime::now_utc() + time::Duration::seconds(secs);
+    let poll_at = |secs: i64| {
+        let state = h.state.clone();
+        async move { msgproxy::poller::poll_once(&state, at(secs)).await }
+    };
+    // The account was read a moment ago (by `ready`), so it is not due for a minute. Then
+    // its token stops working.
+    graph.inner.lock().unwrap().list_answer = Some(refusal(401, 190, "Invalid OAuth access token"));
+    assert_eq!(poll_at(5).await.nodes_not_due, 1);
+    assert_eq!(poll_at(61).await.nodes_failed, 1);
+    assert_eq!(row().await, (1, false));
+    // A failed reading is tried again after a quarter of a minute, not after a whole one...
+    assert_eq!(poll_at(66).await.nodes_not_due, 1);
+    assert_eq!(poll_at(77).await.nodes_failed, 1);
+    assert_eq!(poll_at(93).await.nodes_failed, 1);
+    // ...so the circuit opens (three failures) within the minute after the first.
+    assert_eq!(row().await, (3, true));
+    let lists = graph.lists();
+    assert_eq!(poll_at(95).await.nodes_skipped, 1, "open: not asked");
+    assert_eq!(graph.lists(), lists);
+
+    // The open period ends. The probe is the breaker's to pace: it is made at once, although
+    // the account's interval is not over.
+    end_open_period(&h).await;
+    assert_eq!(h.poll().await.nodes_failed, 1, "probed, and still failing");
+    assert_eq!(graph.lists(), lists + 1);
+    // A new token is in place. The next probe finds the account well and closes the circuit.
+    end_open_period(&h).await;
+    graph.inner.lock().unwrap().list_answer = None;
+    assert_eq!(h.poll().await.nodes_ok, 2);
+    assert_eq!(row().await, (0, false));
+    assert_eq!(session(&h, N1).await["eligible"], true);
+
+    // A probe that is told "asked too often" was answered by an account that is there: the
+    // circuit closes on that, too.
+    sqlx::query(
+        "UPDATE nodes SET circuit_opened_at = now(), circuit_open_until = now() - interval '1 second', \
+                          consecutive_failures = 3 WHERE name = $1",
+    )
+    .bind(META)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    graph.inner.lock().unwrap().list_answer = Some(refusal(400, 80007, "too many calls"));
+    assert_eq!(h.poll().await.nodes_failed, 0);
+    assert_eq!(row().await, (0, false));
+    assert_eq!(session(&h, N1).await["eligible"], true);
 }
 
 #[sqlx::test]

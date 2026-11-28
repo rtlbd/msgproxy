@@ -414,14 +414,18 @@ async fn send_message(
     }
 
     // What makes two requests "the same" for the Idempotency-Key and the duplicate window.
-    let canonical = json!({
+    let mut canonical = json!({
         "to": recipient,
         "text": req.text,
-        "template": template,
         "session": req.session,
         "pool": pool,
         "ttl_seconds": ttl,
     });
+    // Only for a template: a text request must hash as it always did, or a client retrying
+    // across an upgrade would find its Idempotency-Key "used for a different request".
+    if let Some(template) = &template {
+        canonical["template"] = template.clone();
+    }
     let request_hash = Sha256::digest(serde_json::to_vec(&canonical).map_err(anyhow::Error::from)?);
 
     let id = Uuid::new_v4();
