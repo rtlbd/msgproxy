@@ -25,7 +25,7 @@ curl -sS -X POST https://msgproxy.example.com/v1/messages \
 # -> 202 {"id": "…", "status": "queued", …}
 ```
 
-Status: milestones 1 to 3 of [the plan](docs/plan.md).
+Status: milestones 1 to 3 and 5 of [the plan](docs/plan.md).
 
 | | |
 |---|---|
@@ -37,8 +37,26 @@ Status: milestones 1 to 3 of [the plan](docs/plan.md).
 | Operations | Webhook registration on the nodes, Prometheus metrics, nodes added and drained at runtime |
 | Self-service | Tenants create sessions (placed on the least-loaded node) and link them by QR or pairing code |
 | Accountability | Audit log of API, CLI and system actions |
+| Providers | wa-gateway (linked devices) and Meta's official Cloud API (templates), chosen by pool |
 
-The SaaS layer (signup, billing, dashboard) and a second provider come next.
+The SaaS layer (signup, billing, dashboard) comes next.
+
+## Run it with Docker
+
+```bash
+cp .env.example .env                  # set POSTGRES_PASSWORD
+cp config.minimal.toml config.toml    # the node's address, key and webhook secret
+chmod 644 config.toml
+docker compose -f compose.prod.yaml up -d
+
+MP="docker compose -f compose.prod.yaml exec msgproxy msgproxy"
+$MP tenant create acme
+$MP key create --tenant acme          # prints the API key once
+$MP session list                      # the node's sessions; assign one with `session assign`
+```
+
+The image is `ghcr.io/rtlbd/msgproxy`, published for every release tag. Details, TLS, upgrades
+and every setting: [docs/operations.md](docs/operations.md).
 
 ## Documentation
 

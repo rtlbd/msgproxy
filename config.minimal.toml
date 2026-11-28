@@ -1,0 +1,14 @@
+# msgproxy: the least it needs to run. Copy it to config.toml and fill in the node.
+# Every other setting has a default; config.example.toml lists them all.
+#
+# The database address comes from the environment (MSGPROXY_DATABASE_URL, which
+# compose.prod.yaml sets). Without Docker, name it here instead:
+# database_url = "postgres://msgproxy:password@127.0.0.1:5432/msgproxy"
+
+# One wa-gateway node. Its sessions appear in `msgproxy session list` after the first poll;
+# assign them to a tenant with `msgproxy session assign`.
+[[nodes]]
+name = "node-1"                            # a name of your choice; never rename a node in use
+base_url = "http://wa-gateway:2785"        # where the node is, without /api
+api_key = "change-me"                      # an OpenWA API key of role operator
+webhook_secret = "change-me-0123456789"    # at least 16 characters: openssl rand -hex 16
