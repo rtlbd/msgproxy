@@ -1,1 +1,49 @@
 # msgproxy
+
+An API layer in front of [wa-gateway](https://github.com/rtlbd/wa-gateway) (OpenWA). Clients send
+a WhatsApp message **without choosing a number**; msgproxy picks a healthy session (linked device
+connected, recently seen, not cooling down, within its send budget), sends it, follows delivery,
+and fails over to another number only when the gateway proves nothing was sent, so a message is
+never delivered twice.
+
+```
+client ──▶ msgproxy ──▶ wa-gateway node 1 (sessions…)
+           health        wa-gateway node 2
+           routing       wa-gateway node N
+           queue (PostgreSQL)
+```
+
+```bash
+curl -sS -X POST https://msgproxy.example.com/v1/messages \
+  -H "Authorization: Bearer $MP_KEY" -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: order-1042' \
+  -d '{"to": "+8801712345678", "text": "Your order #1042 is confirmed."}'
+# -> 202 {"id": "…", "status": "queued", …}
+```
+
+Status: **MVP, milestone 1** of [the plan](docs/plan.md): send path, health, routing, sticky
+recipients, idempotency, safe failover, OpenWA receipts. Tenant callbacks, metrics and multi-node
+management come next.
+
+## Documentation
+
+| | |
+|---|---|
+| [docs/plan.md](docs/plan.md) | Goals, decisions, milestones, risks |
+| [docs/architecture.md](docs/architecture.md) | Data model, health score, routing, **delivery semantics** |
+| [docs/api.md](docs/api.md) | HTTP API reference |
+| [docs/operations.md](docs/operations.md) | Deploy, configure, CLI, sizing, development |
+
+## Quick start (development)
+
+```bash
+docker compose up -d --wait                                   # PostgreSQL for tests
+export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres
+cargo test                                                    # unit + integration tests
+cp config.example.toml config.toml                            # point a node at your wa-gateway
+cargo run -- --config config.toml serve
+```
+
+Built with the Rust version in [`rust-toolchain.toml`](rust-toolchain.toml) (rustup installs it).
+CI runs rustfmt, clippy with warnings denied, the tests against PostgreSQL 17, cargo-deny and the
+Docker build ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).

@@ -1,0 +1,48 @@
+[package]
+name = "msgproxy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Routes WhatsApp messages to healthy wa-gateway (OpenWA) sessions"
+repository = "https://github.com/rtlbd/msgproxy"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+hex = "0.4.3"
+hmac = "0.13.0"
+rand = "0.10.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "macros", "migrate", "uuid", "time", "json"] }
+subtle = "2.6.1"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
+tokio-util = "0.7.20"
+toml = "1.2.3"
+tower-http = { version = "0.7.1", features = ["trace", "limit", "timeout"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = "0.5.3"
+wiremock = "0.6.5"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
