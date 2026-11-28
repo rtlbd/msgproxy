@@ -1,10 +1,14 @@
 # msgproxy
 
-An API layer in front of [wa-gateway](https://github.com/rtlbd/wa-gateway) (OpenWA). Clients send
-a WhatsApp message **without choosing a number**; msgproxy picks a healthy session (linked device
-connected, recently seen, not cooling down, within its send budget), sends it, follows delivery,
-and fails over to another number only when the gateway proves nothing was sent, so a message is
-never delivered twice.
+An API layer in front of [wa-gateway](https://github.com/rtlbd/wa-gateway) (OpenWA) and of
+Meta's official WhatsApp Cloud API. Clients send a WhatsApp message **without choosing a
+number**; msgproxy picks a healthy session (linked device connected, recently seen, not cooling
+down, within its send budget), sends it, follows delivery, and fails over to another number only
+when the gateway proves nothing was sent, so a message is never delivered twice.
+
+Numbers of the official API are sessions like linked devices: put them in a pool of their own
+and send marketing, large volumes and templates to that pool
+([operations.md](docs/operations.md#the-official-cloud-api)).
 
 ```
 client ──▶ msgproxy ──▶ wa-gateway node 1 (sessions…)

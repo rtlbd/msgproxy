@@ -53,7 +53,8 @@ where a tenant stands.
 | `404` | `not_found` | Unknown message, event, route or node; no webhook endpoint configured |
 | `413` | `payload_too_large` | A request body over 64 KiB |
 | `409` | `webhook_not_configured`, `webhook_disabled` | A replay was asked for, but there is no enabled endpoint to send to |
-| `403` | `not_self_service` | The session was assigned by the operator: the tenant may send through it, not manage it |
+| `422` | `invalid_content`, `invalid_template`, `template_not_supported` | Neither or both of `text` and `template`; a template that is not well formed; a template for a pool or session without a number of the official API |
+| `403` | `not_self_service` | The session was assigned by the operator, or is a number of the official API: the tenant may send through it, not manage it |
 | `409` | `qr_not_available`, `pairing_not_available`, `session_not_startable`, `session_busy` | The session is not in a state for what was asked ([Sessions](#sessions)) |
 | `429` | `session_limit` | The plan allows no more sessions |
 | `503` | `no_node_available` | No gateway node can take another session right now |
@@ -80,7 +81,8 @@ where a tenant stands.
 
 ## `POST /v1/messages`
 
-Queues a text message. msgproxy chooses the session, unless you name one.
+Queues a message: a text, or a message template of the official API. msgproxy chooses the
+session, unless you name one.
 
 ```bash
 curl -sS -X POST "$MP/v1/messages" \
@@ -92,14 +94,15 @@ curl -sS -X POST "$MP/v1/messages" \
 | Field | Type | |
 |---|---|---|
 | `to` | string, required | Phone number in international format. `+`, spaces, `-`, `.`, `(`, `)` are ignored: `+880 1712-345678` → `8801712345678`. 8–15 digits, not starting with `0`. |
-| `text` | string, required | 1–4096 characters, not only whitespace. |
+| `text` | string | 1–4096 characters, not only whitespace. Exactly one of `text` and `template` is given. |
+| `template` | object | A message template instead of a text ([below](#templates)). |
 | `session` | uuid | Send only through this session (an `id` from `GET /v1/sessions`). The message waits for it; it never moves to another number. |
 | `pool` | string | Choose among the tenant's sessions in this pool. Default `default`. Not with `session`. |
 | `ttl_seconds` | integer | Give up after this long. 30–43200, default from the server (`limits.message_ttl_secs`, 3600). |
 
 `Idempotency-Key` (optional header): retrying with the same key and the same request returns the
 same message with `200` instead of queueing another. "The same request" compares the normalised
-`to`, `text`, `session`, `pool` and `ttl_seconds`. A different request with a used key answers
+`to`, `text`, `template`, `session`, `pool` and `ttl_seconds`. A different request with a used key answers
 `422 idempotency_key_reused`. Keys are scoped to the tenant and never expire. Several requests
 with the same key at the same moment still queue exactly one message.
 
@@ -124,12 +127,47 @@ message:
   "provider_message_id": null,
   "error": null,
   "idempotency_key": "order-1042-confirmation",
+  "template": null,
   "created_at": "2026-11-28T10:00:00.123Z",
   "updated_at": "2026-11-28T10:00:00.123Z",
   "sent_at": null,
   "expires_at": "2026-11-28T11:00:00.123Z"
 }
 ```
+
+`template` is the template's name for a template message, `null` for a text. The text of a
+message and a template's parameters are not returned.
+
+### Templates
+
+A message template is one that was created and approved for the WhatsApp Business Account at
+Meta. It exists only on the official API, so a template needs a session of provider
+`meta-cloud` (`GET /v1/sessions` → `provider`) in the pool it is sent to:
+
+```bash
+curl -sS -X POST "$MP/v1/messages" \
+  -H "Authorization: Bearer $MP_KEY" -H 'Content-Type: application/json' \
+  -d '{"to": "+8801712345678", "pool": "official",
+       "template": {"name": "order_update", "language": "en_US",
+         "components": [{"type": "body", "parameters": [{"type": "text", "text": "A-17"}]}]}}'
+```
+
+| Field | Type | |
+|---|---|---|
+| `template.name` | string, required | The template's name: letters, digits and `_`. |
+| `template.language` | string, required | The language it was created in: `en`, `en_US`, `bn`, … |
+| `template.components` | array of objects | The parameters, in the Cloud API's own form (`header`, `body` and `button` components with their `parameters`). msgproxy passes them on unchanged; a template without parameters needs none. |
+
+`422 template_not_supported` when the pool (or the `session` named) has no number of the
+official API. A template Meta does not know, or parameters that do not fit it, are refused by
+Meta when the message is sent: the message ends `failed`, with Meta's reason in `error`.
+
+**When a template is needed.** Through the official API, a free-form `text` is only delivered
+within 24 hours of the recipient's last message to that number (the customer-service window).
+Outside it Meta accepts the text and then reports it as failed: the message goes `sent`, then
+`failed` with `error` `meta 131047: Re-engagement message …`. To write first, or after a day
+of silence, send a template. Linked devices (provider `openwa`) have no such window and no
+templates.
 
 ## `GET /v1/messages/{id}`
 
@@ -143,10 +181,16 @@ The message as above, current state. `404` for another tenant's message.
 | `delivered` | WhatsApp delivered it to the phone. | no |
 | `read` | The recipient read it. | yes |
 | `failed` | Not sent: refused (`error` has the gateway's reason), `expired`, or `too_many_attempts`. Also when WhatsApp reported a failure after `sent`. | yes |
-| `unknown` | It **may** have been sent: the gateway could not tell. Check the chat before sending it again with a new key. | yes |
+| `unknown` | It **may** have been sent: the gateway could not tell. Check the chat before sending it again with a new key. | yes, with one exception: through the official API, a status Meta reports later still corrects it (to `sent`, `delivered`, `read` or `failed`) |
 
-`delivered` and `read` need the OpenWA webhook (see below). A message that stays `sent` was
+`delivered` and `read` need the provider's webhook (see below). A message that stays `sent` was
 accepted by the gateway; receipts may simply not have arrived.
+
+Through the official API a message is **never sent a second time** once it may have gone out:
+there is nothing like an idempotency key there. If the answer to a send is lost, the message
+stays `queued` (`error`: `the last attempt may have been sent: waiting for the provider to
+confirm it`) until Meta's webhook says what became of it, and ends `unknown` after about two
+minutes without one.
 
 `session.phone` is the WhatsApp number that sent (or will retry) the message.
 
@@ -160,11 +204,13 @@ The tenant's sessions with their health, every pool:
     {
       "id": "96082fc6-af35-476a-90db-74b977eb66d3",
       "node": "node-1",
+      "provider": "openwa",
       "remote_id": "f0aa6102-6781-45c8-a637-5879a893b288",
       "pool": "default",
       "name": "sales-01",
       "phone": "8801712345678",
       "status": "ready",
+      "quality": null,
       "engine_loaded": true,
       "eligible": true,
       "score": 97,
@@ -188,6 +234,16 @@ The tenant's sessions with their health, every pool:
 `day_budget_exhausted`, `idle`, `node_not_configured`, `node_disabled` (the operator took the
 node out of use), `node_circuit_open` (the session's node does not answer; see [architecture.md](architecture.md#node-circuit-breaker)). The rules and the
 score are in [architecture.md](architecture.md#session-health).
+
+`provider` is `openwa` for a WhatsApp account linked as a device on a gateway, `meta-cloud` for
+a phone number of the official Cloud API (`null` while the session's node is not configured).
+For a `meta-cloud` session, `remote_id` is the phone number id, `name` the verified business
+name, `status` is `ready` or the number's status at Meta (`pending`, `banned`, `restricted`,
+`not_on_cloud_api`, …), `quality` is Meta's quality rating (`green`, `yellow`, `red`; better
+rated numbers are used first), a number Meta blocks from sending shows `restricted_blocked`,
+`sent_last_day` is always 0 (no daily budget is kept; Meta's messaging limits apply), and
+`engine_loaded`, `recovering` and `webhook_registered` do not apply. Only a `meta-cloud`
+session sends templates.
 
 `recovering` is `true` while msgproxy is starting the session again after its node restarted
 ([architecture.md](architecture.md#session-recovery)).
@@ -389,9 +445,10 @@ When somebody writes to one of your numbers, your endpoint gets a `message.recei
 |---|---|
 | `session` | The number that received it: its `id` (as in `GET /v1/sessions`) and phone. To answer from the same number, send with `"session": <id>`. |
 | `message.id` | WhatsApp's id of the message. One message is passed on once, however often the gateway reports it. |
-| `message.from` | The sender's phone number in digits, or `null` when WhatsApp hides it (a privacy id, `…@lid`; `chat_id` then identifies the chat). |
+| `message.from` | The sender's phone number in digits, or `null` when WhatsApp hides it (a privacy id, `…@lid`, or on the official API a user known by an id only; `chat_id` then identifies the chat). |
+| `message.chat_id` | The provider's id of the chat: `<digits>@c.us` or `…@lid` on a gateway; the sender's number or user id on the official API. |
 | `message.text` | The text; the caption of a media message; may be empty or `null`. Characters that cannot be stored or are not valid Unicode are removed (NUL) or replaced by U+FFFD (half of a surrogate pair, from text cut in the middle of an emoji). |
-| `message.type` | WhatsApp's type: `chat`, `image`, `video`, `audio`, `document`, `location`, … |
+| `message.type` | The message's type: `chat` for a text; otherwise the provider's name for it (`image`, `video`, `audio`, `document`, `location`, `sticker`, …; on the official API also `button`, `interactive`, `reaction`, `unsupported`). For a button or list reply `text` is what was chosen, for a reaction the emoji. |
 | `message.media` | For media: `{mimetype, filename, size_bytes}`. The content itself is **not** passed on. `size_bytes` is set when the gateway reported it (it does for media too large to put in its webhook). |
 | `message.quoted` | `{id, text}` of the message this one replies to, if any. |
 | `message.sent_at` | When the sender sent it, by WhatsApp's clock. |
@@ -569,6 +626,14 @@ Actions a tenant sees: `message.create`, `webhook.set`, `webhook.rotate_secret`,
 refused request, a read, or a retry that returned an existing message leaves no record. Message
 text, API keys and webhook secrets are never written to the log; of a webhook URL only the
 origin (`https://host`) is, because a path or query may carry a token.
+
+## `GET` and `POST /v1/hooks/meta/{node}`
+
+Not for clients: Meta posts the webhooks of a `meta-cloud` node here, and verifies the URL
+with a `GET` when it is entered in the Meta app
+([operations.md](operations.md#the-official-cloud-api)). msgproxy answers the verification
+only for the node's verify token, accepts only notifications signed with the app's secret
+(`X-Hub-Signature-256`), and answers `200` to every valid one.
 
 ## `POST /v1/hooks/openwa/{node}`
 

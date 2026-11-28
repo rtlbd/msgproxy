@@ -1443,13 +1443,16 @@ pub struct NodeRow {
     /// Defined in the database (`msgproxy node add`).
     pub managed: bool,
     pub max_sessions: Option<i32>,
+    /// `openwa` or `meta-cloud`.
+    pub provider: String,
 }
 
 macro_rules! node_columns {
     () => {
         "name, consecutive_failures, failing_since, circuit_opened_at, \
                             circuit_open_until, circuit_trips, circuit_closed_at, \
-                            last_success_at, last_failure_at, last_error, enabled, managed, max_sessions"
+                            last_success_at, last_failure_at, last_error, enabled, managed, \
+                            max_sessions, provider"
     };
 }
 

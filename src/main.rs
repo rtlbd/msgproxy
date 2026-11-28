@@ -828,7 +828,7 @@ async fn session(
             let state = AppState::new(db, config).map_err(anyhow::Error::msg)?;
             state.nodes.reload(&state.db).await?;
             println!(
-                "ID\tNODE\tSESSION\tTENANT\tPOOL\tPHONE\tSTATUS\tELIGIBLE\tSCORE\tREASONS\tWEBHOOK"
+                "ID\tNODE\tSESSION\tTENANT\tPOOL\tPHONE\tSTATUS\tELIGIBLE\tSCORE\tREASONS\tWEBHOOK\tPROVIDER\tQUALITY"
             );
             for row in store::all_sessions(&state.db, now).await? {
                 let a = dispatcher::assess_session(&state, &row, now);
@@ -842,8 +842,12 @@ async fn session(
                     (None, Some(_)) => "registered".to_owned(),
                     (None, None) => "-".to_owned(),
                 };
+                let provider = state
+                    .nodes
+                    .get(&row.node)
+                    .map_or("-", |node| node.provider.as_str());
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     row.id,
                     row.node,
                     row.remote_id,
@@ -856,6 +860,8 @@ async fn session(
                     a.score,
                     reasons.join(","),
                     webhook,
+                    provider,
+                    row.quality.as_deref().unwrap_or("-"),
                 );
             }
         }
@@ -926,7 +932,7 @@ async fn node(
             let rows = store::all_nodes(db).await?;
             let counts = store::node_session_counts(db).await?;
             println!(
-                "NODE\tSOURCE\tIN USE\tSESSIONS\tCIRCUIT\tFAILURES\tOPEN UNTIL\tLAST SUCCESS\tLAST ERROR"
+                "NODE\tSOURCE\tIN USE\tSESSIONS\tCIRCUIT\tFAILURES\tOPEN UNTIL\tLAST SUCCESS\tLAST ERROR\tPROVIDER"
             );
             let nodes = registry.snapshot();
             let mut names: Vec<&String> = nodes.keys().collect();
@@ -961,8 +967,12 @@ async fn node(
                     Some(_) => "disabled",
                     None => "no",
                 };
+                let provider = known.map_or_else(
+                    || row.map_or("-", |r| r.provider.as_str()),
+                    |node| node.provider.as_str(),
+                );
                 println!(
-                    "{name}\t{source}\t{in_use}\t{sessions}/{}\t{}\t{}\t{}\t{}\t{}",
+                    "{name}\t{source}\t{in_use}\t{sessions}/{}\t{}\t{}\t{}\t{}\t{}\t{provider}",
                     max.map_or_else(|| "-".to_owned(), |m| m.to_string()),
                     row.map_or("closed", |r| Circuit::of(r, now).as_str()),
                     row.map_or(0, |r| r.consecutive_failures),

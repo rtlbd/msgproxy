@@ -1005,6 +1005,42 @@ mod tests {
     }
 
     #[test]
+    fn the_cloud_api_part_of_the_example_is_valid_once_it_is_filled_in() {
+        // The example shows a `meta-cloud` node and its settings as comments. Taken out of
+        // their comments, with the placeholders filled in, they are a valid configuration
+        // that says what the defaults are.
+        let example = include_str!("../config.example.toml");
+        let (before, after) = example
+            .split_once("# A WhatsApp Business Account")
+            .expect("the example has a Cloud API part");
+        let setting = |line: &str| {
+            let text = line.strip_prefix("# ")?;
+            let is_setting = text.starts_with('[')
+                || text.split_once(" = ").is_some_and(|(key, _)| {
+                    key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                });
+            is_setting.then(|| text.replace('…', "0123456789abcdef"))
+        };
+        let filled: Vec<String> = after.lines().filter_map(setting).collect();
+        assert!(filled.len() >= 12, "{filled:?}");
+        let config = Config::parse(&format!("{before}\n{}\n", filled.join("\n"))).unwrap();
+        config.validate().unwrap();
+        let meta = config
+            .nodes
+            .iter()
+            .find(|n| n.provider == Provider::MetaCloud)
+            .expect("a meta-cloud node");
+        assert_eq!(meta.name, "meta-1");
+        assert_eq!(meta.base_url, META_BASE_URL);
+        assert_eq!(
+            format!("{:?}", config.meta_cloud),
+            format!("{:?}", MetaCloudConfig::default()),
+            "the example documents the defaults"
+        );
+        assert_eq!(meta.api_version.as_deref(), Some(DEFAULT_META_API_VERSION));
+    }
+
+    #[test]
     fn the_example_config_is_valid() {
         let c = Config::parse(include_str!("../config.example.toml")).unwrap();
         c.validate().unwrap();

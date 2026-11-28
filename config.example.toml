@@ -107,3 +107,29 @@ api_key = "change-me"                    # OpenWA operator (or admin) key
 webhook_secret = "change-me-to-32-random-hex-chars"  # same secret as the node's webhooks
 timeout_secs = 30
 # max_sessions = 40                      # sessions it should hold; new ones go elsewhere when full
+
+# A WhatsApp Business Account on Meta's official Cloud API is a node too: its phone numbers are
+# its sessions (docs/operations.md#the-official-cloud-api). Assign them with `session assign`.
+#
+# [[nodes]]
+# name = "meta-1"
+# provider = "meta-cloud"
+# account_id = "102290129340398"         # the WhatsApp Business Account id
+# api_key = "EAAG…"                      # an access token for it (a system user's)
+# webhook_secret = "…"                   # the App Secret of the Meta app (signs its webhooks)
+# verify_token = "…"                     # your choice; entered in the app's webhook settings
+# api_version = "v25.0"                  # default: meta_cloud.api_version
+#
+# In the Meta app, the webhook's callback URL is <public address>/v1/hooks/meta/meta-1, with
+# the `messages` field subscribed.
+
+# Settings for `meta-cloud` nodes.
+# [meta_cloud]
+# api_version = "v25.0"                  # Graph API version for nodes that name none
+# poll_interval_secs = 60                # how often an account's numbers are read (Meta allows
+#                                        # about 200 such calls an hour per account)
+# stale_after_secs = 300                 # a number not seen for this long is not used
+# confirm_secs = 120                     # how long an attempt whose answer was lost waits for
+#                                        # Meta's webhook before the message ends `unknown`
+# per_number_per_minute = 600            # sends per number in any 60 s (Meta's own limit is
+#                                        # 80 per second by default)

@@ -92,6 +92,7 @@ Other commands:
 | `session unassign --node … --session …` | Stops using a session and drops its sticky contacts |
 | `node list` | Nodes with their source, load (`sessions/max`), circuit state, failures and last error |
 | `node add <name> --base-url … --api-key … [--max-sessions n]` | Adds a node while msgproxy runs ([Nodes at runtime](#nodes-at-runtime)) |
+| `node add <name> --provider meta-cloud --account-id … --api-key … --webhook-secret …` | Adds a WhatsApp Business Account of the official Cloud API ([below](#the-official-cloud-api)) |
 | `node disable <name>` / `node enable <name>` | Takes a node out of use (drains it) and back |
 | `node remove <name> [--force]` | Removes a node that was added with `node add` |
 | `node reset <name>` | Closes a node's circuit by hand |
@@ -207,13 +208,23 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `secret_key` | none | 64 hexadecimal characters; seals the secrets of nodes added with `node add`. `MSGPROXY_SECRET_KEY` overrides it. Needed only for such nodes. |
 | `public_url` | none | Where the nodes reach msgproxy: `http(s)://host[:port]`, no path. Set: msgproxy registers its webhook on every session a tenant uses. |
 | `trusted_proxy_hops` | `0` | Reverse proxies in front of msgproxy that append the client address to `X-Forwarded-For` (1 for one nginx). 0 records the connection's address in the audit log. Setting it without such a proxy lets clients forge the recorded address. |
-| **`[[nodes]]`** | | one block per wa-gateway node |
+| **`[[nodes]]`** | | one block per node: a wa-gateway host, or a business account of the Cloud API |
 | `name` | none | Stable id, `[a-z0-9-]`. Sessions are stored by it: never rename a node in use. |
-| `base_url` | none | e.g. `https://wa-node-1.internal`, without `/api` |
-| `api_key` | none | OpenWA key (`operator` or `admin`) |
-| `webhook_secret` | none | The `secret` of this node's webhooks to msgproxy, ≥ 16 characters |
+| `provider` | `openwa` | `openwa` (a wa-gateway host) or `meta-cloud` ([the official Cloud API](#the-official-cloud-api)) |
+| `base_url` | none | `openwa`: e.g. `https://wa-node-1.internal`, without `/api`. `meta-cloud`: not needed (`https://graph.facebook.com`) |
+| `api_key` | none | `openwa`: an OpenWA key (`operator` or `admin`). `meta-cloud`: an access token for the business account |
+| `webhook_secret` | none | The key this node's webhooks to msgproxy are signed with, ≥ 16 characters. `openwa`: the `secret` of the node's webhooks. `meta-cloud`: the App Secret of the Meta app |
 | `timeout_secs` | `30` | Per-request timeout towards the node |
-| `max_sessions` | none | Sessions the node should hold at most; new sessions are placed elsewhere once it is full |
+| `max_sessions` | none | `openwa` only: sessions the node should hold at most; new sessions are placed elsewhere once it is full |
+| `account_id` | none | `meta-cloud`: the WhatsApp Business Account id |
+| `verify_token` | none | `meta-cloud`: what Meta must present when it verifies the webhook URL, ≥ 16 characters; your choice |
+| `api_version` | `meta_cloud.api_version` | `meta-cloud`: the Graph API version for this account |
+| **`[meta_cloud]`** | | for `meta-cloud` nodes |
+| `api_version` | `v25.0` | The Graph API version. Meta keeps a version for about two years; move to a newer one before it is removed |
+| `poll_interval_secs` | `60` | How often an account's phone numbers are read (30–3600). Meta allows about 200 such calls per hour and account; all instances share one reading |
+| `stale_after_secs` | `300` | A number not seen for this long is not used (> `poll_interval_secs`) |
+| `confirm_secs` | `120` | How long an attempt whose answer was lost waits for Meta's webhook before the message ends `unknown` (10–3600) |
+| `per_number_per_minute` | `600` | Sends through one number in any 60 s (1–10000). Meta's own limit is 80 per second by default |
 
 Logging: `MSGPROXY_LOG` (an `EnvFilter`, default `info`, e.g. `msgproxy=debug,info`) and
 `MSGPROXY_LOG_FORMAT=json` (the image's default). Logs go to stderr. Secrets are never logged
@@ -273,6 +284,85 @@ $MP node list
 the same number, as the hard limit.
 
 Private addressing between msgproxy and the nodes: [networking.md](networking.md).
+
+## The official Cloud API
+
+A WhatsApp Business Account on Meta's Cloud API is a node of provider `meta-cloud`; its phone
+numbers are its sessions. Use it for traffic that should not go through linked devices:
+marketing, large volumes, anything that needs templates.
+
+**At Meta** (business.facebook.com and developers.facebook.com):
+
+1. A Meta app with the WhatsApp product, and a WhatsApp Business Account with at least one
+   phone number that is registered for the Cloud API and has an approved display name.
+2. A **system user** with access to the account and an **access token** with the permissions
+   `whatsapp_business_messaging` and `whatsapp_business_management`. Tokens can expire: renew
+   it before it does (below).
+3. Note the **WhatsApp Business Account id**, and the app's **App Secret** (App settings,
+   Basic).
+
+**In msgproxy**, in `config.toml` (see `config.example.toml`) or at runtime:
+
+```bash
+MSGPROXY_NODE_API_KEY='EAAG…' MSGPROXY_NODE_WEBHOOK_SECRET='<app secret>' \
+  $MP node add meta-1 --provider meta-cloud --account-id 102290129340398
+# node meta-1 answers: 2 phone number(s)
+# verify token: 5b0c…            ← printed once; Meta is given it in the next step
+```
+
+**Back at Meta**, in the app's WhatsApp configuration:
+
+4. Callback URL: `https://<public address of msgproxy>/v1/hooks/meta/meta-1`. Verify token:
+   the one from above (or the `verify_token` you put in the file). Meta calls the URL at once;
+   msgproxy must be running and reachable from the internet over HTTPS with a valid
+   certificate.
+5. Subscribe the **`messages`** field. Nothing else is needed.
+6. The app must be subscribed to the business account (it is, when the number was added
+   through the app's own setup; otherwise `POST /<account id>/subscribed_apps` with the token).
+
+**Then** assign the numbers, as any session, by their phone number id:
+
+```bash
+$MP session list                                   # the account's numbers, PROVIDER meta-cloud
+$MP session assign --node meta-1 --session 106540352242922 --tenant acme --pool official
+```
+
+A tenant chooses the official API by the pool it sends to (`"pool": "official"`); a tenant
+whose only numbers are official ones uses nothing else. Keep official numbers and linked
+devices in **separate pools** unless you mean a text to go through either.
+
+What to know when running it:
+
+- **Never twice.** The Cloud API cannot be asked "did you get this?", and has no idempotency
+  key. When the answer to a send is lost, msgproxy does not send again: it waits
+  `meta_cloud.confirm_secs` for Meta's webhook to report the message, and otherwise ends it
+  `unknown`. That is why the webhook (steps 4 and 5) is not optional: without it every lost
+  answer becomes an `unknown` message, and no message ever becomes `delivered`.
+- **The 24-hour window.** A free-form text is only delivered within 24 hours of the recipient's
+  last message to that number. Outside it Meta accepts the text and then fails it
+  (`meta 131047`); send a template instead ([api.md](api.md#templates)). Templates are created
+  and approved at Meta, not through msgproxy.
+- **A number's standing.** `session list` shows each number's status and quality rating as Meta
+  reports them, once a minute. A number that is not `CONNECTED` (or `FLAGGED`), not registered
+  for the Cloud API, or blocked by Meta is not used; a lower rating puts a number behind the
+  tenant's others.
+- **Limits are Meta's.** msgproxy sends at most `meta_cloud.per_number_per_minute` through a
+  number and keeps no daily count. When Meta refuses for a rate or messaging limit, the number
+  is cooled down and another one is tried.
+- **Renewing the token.** In `config.toml`: change `api_key` and restart. For a node added with
+  `node add`: `MSGPROXY_NODE_API_KEY='<new token>' $MP node add meta-1 --provider meta-cloud
+  --account-id … --replace`; the App Secret and the verify token stay as they are. A token
+  that stopped working shows as the node failing (`node list`: `HTTP 401 190 …`), and its
+  circuit opens until a good token is in place.
+- **Several accounts of one app.** A Meta app has one callback URL. Point it at any one of the
+  nodes of that app: msgproxy applies each notification to the node of the account it is
+  about. Accounts of different apps need their own URL (their own node name in it).
+- **What is not there for these nodes:** `max_sessions`, tenant-created sessions, QR codes,
+  restarts and webhook registration. They are things a gateway's sessions need.
+- **Not verified against Meta's live service.** This provider was built from Meta's published
+  API description and documentation and tested against a stand-in for the Graph API. Try it
+  with a test number first, and watch `session list`, `node list` and a first message end to
+  end.
 
 ## Letting tenants add numbers
 
@@ -481,6 +571,14 @@ and `0014`):
 - Nodes in `config.toml` keep working unchanged. `MSGPROXY_SECRET_KEY` is needed only once a
   node is added with `node add`.
 - `0014` adds a small table (`session_provisions`) and one column on `sessions`; nothing to do.
+
+Upgrading to the release with providers (migration `0015`):
+
+- `0015` adds columns to `nodes`, `sessions` and `messages` (no rewrite, a moment's lock).
+- Nothing changes for gateways. `GET /v1/sessions` and messages have new fields (`provider`,
+  `quality`, `template`).
+- Configure a `meta-cloud` node only **after every instance runs this release**: an instance of
+  an earlier release does not know the provider, and could take a template for a text.
 
 ## Development
 

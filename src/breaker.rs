@@ -169,6 +169,7 @@ mod tests {
             enabled: true,
             managed: false,
             max_sessions: None,
+            provider: "openwa".into(),
         }
     }
 

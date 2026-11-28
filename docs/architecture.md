@@ -42,8 +42,11 @@ are in the database. Only the request-rate buckets are per instance.
 | `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
 | `session_provisions` | One row per session creation in flight, written before the node is asked; `abandoned_at` marks one nobody will finish. |
 
-`nodes` also defines the nodes added at runtime (`managed`, `base_url`, the sealed key and
-secret, `timeout_secs`, `max_sessions`) and holds `enabled` for every node. `plans.max_sessions`
+`nodes` also defines the nodes added at runtime (`managed`, `provider`, `base_url`, the sealed
+key and secret, `timeout_secs`, `max_sessions`, and for a Cloud API account `account_id`,
+`api_version` and the sealed verify token) and holds `enabled` for every node. `messages.template`
+holds a message template instead of a text; `sessions.quality` the provider's rating of a
+number. `plans.max_sessions`
 limits a tenant's sessions; `sessions.self_service` marks the ones a tenant created.
 
 `sessions` also carries `last_ready_at`, the recovery state (`recovery_started_at`,
@@ -67,6 +70,51 @@ the database.
 | **Removed** | Its sessions keep their rows and become `node_not_configured`. |
 | **Capacity** | `max_sessions` is how many sessions a node should hold: the sessions on it (whoever made them) and those being created. Placement respects it, and takes a node's place under a lock, so simultaneous creations cannot overshoot it. Sessions made on the node directly are only known at the next poll; the gateway's own `MAX_CONCURRENT_SESSIONS` stays the hard limit. |
 | **Webhooks from a new node** | The receiver looks a node up again (at most every 5 s) when a webhook names one it does not know, so an instance that has not polled yet does not refuse a node another instance just added. |
+
+## Providers
+
+A node is one of two things (`provider`, `src/config.rs`):
+
+| | `openwa` | `meta-cloud` |
+|---|---|---|
+| The node | a wa-gateway host | a WhatsApp Business Account on Meta's official Cloud API |
+| Its sessions | WhatsApp accounts linked as devices | the account's phone numbers |
+| msgproxy talks to | the gateway's API (`src/openwa.rs`) | the Graph API (`src/meta.rs`) |
+| Sends | text | text, and message templates |
+| Retrying a send that may have gone out | safe on the same session (the gateway keeps an idempotency key) | **never**: the API has no such key |
+| Sessions are created, linked, started, deleted | through msgproxy | at Meta; msgproxy only reads them |
+| Webhooks to msgproxy | registered per session, by msgproxy | configured once, in the Meta app |
+| Health comes from | the gateway's session list, every poll | the account's number list, once a minute |
+| Send budget of a session | `limits.per_session_per_minute` / `per_day` | `meta_cloud.per_number_per_minute`; no daily budget (Meta's messaging limits apply) |
+
+Everything else is the same for both: a session is assigned to a tenant and a pool, has a
+health and a score, is chosen by the router, cools down after a failure, and sits behind its
+node's circuit breaker. **Which provider a message goes through is decided by the pool it is
+sent to**: a pool of Cloud API numbers is how a tenant's traffic (marketing, large volumes) is
+put on the official API, and a tenant with only such numbers uses nothing else. A pool may mix
+both; a template in a mixed pool only ever goes through a Cloud API number.
+
+A number of the Cloud API as a session (`meta::session_of`):
+
+| At Meta | In msgproxy |
+|---|---|
+| `status` `CONNECTED`, or `FLAGGED` (a quality warning; it still sends) | `ready` |
+| any other `status` (`PENDING`, `BANNED`, `RESTRICTED`, …) | that status in lower case: not eligible (`status_pending`, …) |
+| `platform_type` other than `CLOUD_API` (not registered for it) | `not_on_cloud_api`: not eligible |
+| `health_status.can_send_message` `BLOCKED` | restriction `blocked`: not eligible. `LIMITED` still sends. |
+| `quality_rating` `GREEN` / `YELLOW` / `RED` | `quality`; yellow and red lower the score (−15, −40), so better-rated numbers are used first |
+
+An account's numbers are read with one call (`GET /{account}/phone_numbers`) every
+`meta_cloud.poll_interval_secs` (60 s), and **once for all msgproxy instances together**
+(`nodes.poll_claimed_at`): Meta allows about 200 such calls per hour and account. A number
+therefore counts as stale only after `meta_cloud.stale_after_secs` (300 s). When Meta answers
+that the account is being asked too often (error codes 4, 80007, 80008), that is not counted
+against the node and its numbers keep their state; a token that no longer works (190) is a
+failing node like any other, and its circuit opens.
+
+What is known about Meta's API was taken from Meta's published OpenAPI description
+(`business-messaging-api`), Meta's sample code and its documentation pages; where those leave
+something open, the code takes the reading that cannot send twice.
 
 ## Tenant-created sessions
 
@@ -172,6 +220,11 @@ score = 100
 
 clamped to `[1, 100]`. Ties go to the session with fewer sends in the last minute, then the one
 used least recently, then the lowest id, so the choice is deterministic.
+
+The rules are the same for a phone number of the Cloud API, with its own measures
+([Providers](#providers)): it is stale after `meta_cloud.stale_after_secs`, its minute budget is
+`meta_cloud.per_number_per_minute`, it has no daily budget and no idle rule, and a yellow or
+red quality rating lowers its score.
 
 **Cooldown (the per-session breaker).** Every send outcome that blames the session (not sent, or
 ambiguous with the session at fault) increments `consecutive_failures` and cools the session down
@@ -349,7 +402,9 @@ about any one of them.
 For each message, in order:
 
 1. **Pinned** (an earlier attempt had an ambiguous outcome): only the pinned session. If it is
-   not eligible, wait and retry later; never move the message.
+   not eligible, wait and retry later; never move the message. (Pinned to a number of the
+   Cloud API, it is not retried at all: it waits for Meta's webhook, see
+   [Through the Cloud API](#through-the-cloud-api).)
 2. **Requested session** (`session` in the request): only that one, if it belongs to the tenant.
 3. **Sticky**: the session that last sent to this recipient for this tenant, if it is eligible
    and in the requested pool.
@@ -359,6 +414,12 @@ No eligible session: the message waits (`queued`, error `no_healthy_session`, or
 `waiting for the session of an uncertain attempt` when pinned) and is looked at again every
 `health.poll_interval_secs` (at most `dispatcher.retry_max_secs`), when new health information
 has arrived, until its deadline.
+
+A **template** is only routed to sessions whose provider has templates (the Cloud API). The
+API refuses one when the pool, or the requested session, has no such session
+(`template_not_supported`); if the last one is taken away while a template waits, the message
+fails (`no_template_session`) instead of waiting for its deadline. It is never sent as
+something else through a linked device.
 
 After a successful send the contact is (re)bound to the session that sent it.
 
@@ -400,6 +461,47 @@ cooldown.
 Unpinned messages fail after `dispatcher.max_attempts` attempts (`too_many_attempts`); pinned
 messages keep retrying their session until the deadline.
 
+### Through the Cloud API
+
+The Cloud API has **no idempotency key**: the same request sent twice is two messages. So the
+rule changes where it has to: an attempt whose outcome is not known is **never repeated**, on
+that number or any other.
+
+Meta answers a send with the message's id or with an error object, and says to go by the
+error's `code`, not by the HTTP status (`src/meta.rs`, `classify`):
+
+| Meta's answer | Class | msgproxy does |
+|---|---|---|
+| `2xx` with a message id | **sent** | `sent`, store the id (`wamid…`) |
+| connection refused / DNS / TLS failure | **not sent** | cool the number down, route again |
+| an error about **who is sending**, checked before anything is sent: the token (0, 190), permissions (3, 10, 200–299), policy (368), rate limits (4, 80007, 130429, 131048, 131056), the account or the number (131005, 131031, 131042, 131045, 131057, 131064, 133000–133999 such as *not registered*) | **not sent** | cool the number down, route again: another number may send it |
+| an error about **the message**: a parameter (100, 131008, 131009, 135000), the recipient (131021, 131026, 131030, 130472, 131050), the customer-service window (131047), the per-recipient marketing limit (131049), the type or media (131051–131053), a template (132000–132999) | **rejected** | `failed`: it would be refused through any number |
+| an error of **Meta's own** (1, 2, 131000, 131016, 133004) | **uncertain** | see below |
+| an unknown code | `4xx`: **not sent**; anything else: **uncertain** | |
+| no error object: a `2xx` without a message id, a proxy's page, a timeout, a broken connection after the request left | **uncertain** | see below |
+
+**Uncertain** is settled by Meta, not by a retry. Every send carries msgproxy's id of the
+message as `biz_opaque_callback_data`, and Meta returns it in the message's status webhooks:
+
+1. The message is pinned to the number and waits `meta_cloud.confirm_secs` (120 s). It is not
+   sent again, and not through another number.
+2. A status webhook with that id settles it: the message becomes `sent` (or `delivered`,
+   `read`, `failed`) and gets Meta's id (`store::apply_provider_status`).
+3. Without one, the message ends `unknown`: it was sent once at most, and the tenant decides.
+   If the webhook comes later after all, `unknown` is corrected to what happened.
+
+The same holds for a message taken over from a worker that stopped after choosing a number:
+nobody knows whether its request reached Meta, so it waits for the webhook and is not sent.
+The webhook also covers the opposite race: a status that arrives before msgproxy has recorded
+the answer to its own send finds the message by that id, and the late answer changes nothing
+back.
+
+A free-form text outside the 24-hour customer-service window is not refused when it is sent:
+Meta accepts it and reports the failure afterwards (131047), so the message goes
+`sent → failed` with that reason. Outside the window only a template is delivered. msgproxy
+does not track the window itself: it cannot know of conversations it did not see, and a wrong
+guess would refuse messages Meta would have delivered.
+
 **Deadline.** Every message has `expires_at = created_at + ttl` (default
 `limits.message_ttl_secs`, at most 12 h so pinned retries always fall inside OpenWA's 24 h key
 window). At the deadline a waiting message becomes `failed` (`expired`), or `unknown` if it was
@@ -424,8 +526,9 @@ guard:
 | Where | Guard |
 |---|---|
 | A client retries a request | `Idempotency-Key`: unique per tenant, so concurrent retries queue one message. Without a key: the optional duplicate window (`limits.dedupe_window_secs`). |
-| msgproxy retries a send | The rules above: only the same session, with the same `mp-<message id>` key. |
+| msgproxy retries a send | The rules above: only the same session, with the same `mp-<message id>` key; through the Cloud API, never. |
 | The gateway redelivers a webhook | `webhook_events`: each `X-OpenWA-Idempotency-Key` is applied once. |
+| Meta redelivers a webhook | A status only moves a message forward, so applying it again changes nothing; an inbound message is recorded once per number (`inbound_seen`). |
 | msgproxy redelivers an event to a tenant | Delivery is at least once by design; every delivery of an event carries the same `X-Msgproxy-Event-Id` for the receiver to drop repeats. |
 
 ## Queue
@@ -589,12 +692,42 @@ the node's `webhook_secret`:
    `session.status` / `session.disconnected`: update the session's status.
    Other events: acknowledged and ignored.
 
+## Webhooks from Meta
+
+`GET` and `POST /v1/hooks/meta/{node}` (`src/meta_hooks.rs`), for nodes of provider
+`meta-cloud`.
+
+- **Verification.** When the callback URL is entered in the Meta app, Meta asks for it with
+  `hub.mode=subscribe`, the verify token the operator chose and a challenge; msgproxy answers
+  the challenge (as plain text) if the token is the node's, and `403` otherwise.
+- **Signature.** Every notification is signed with the app's secret (the node's
+  `webhook_secret`): `X-Hub-Signature-256: sha256=<HMAC-SHA256 of the raw body>`. Anything
+  else is refused (`401`).
+- **What is read.** The `messages` field: `statuses` (what became of sent messages) and
+  `messages` (what arrived on a number). Template reviews, quality changes and account alerts
+  are acknowledged and ignored; a number's standing is read by the poller.
+- **Always `200`.** Meta treats everything else as not received and delivers again for up to
+  seven days, possibly more than once and out of order, up to a thousand updates in a request
+  of up to 3 MB. So statuses are applied forward only, inbound messages once per number, a
+  whole notification in one transaction, and nothing in a notification's content can turn the
+  answer into an error.
+- **Several accounts, one URL.** A Meta app has one callback URL. An entry for another
+  business account is applied to the node of that account if it belongs to the same app (the
+  same secret signed the request), and ignored otherwise.
+- **Inbound.** Messages from people to a number become `message.received` events in the same
+  shape as from a gateway. A group's message and a notice of the system are not passed on. A
+  user who is known to the business only by an id (Meta's user names) has no `from`; the id is
+  the `chat_id`.
+
 ## Security
 
 - Client keys: `mpk_` + 32 random bytes (hex). Only the SHA-256 is stored.
 - Node API keys and webhook secrets live in the config file, or sealed in the database
   ([Nodes](#nodes)); never in the clear in the database, and never in logs or audit records.
-- The webhook endpoint accepts nothing without a valid signature.
+- The webhook endpoints accept nothing without a valid signature (a gateway's secret, or the
+  Meta app's secret).
+- A Cloud API access token is only ever sent to the node's configured address: redirects are
+  not followed, and the paging links in Meta's answers are not requested.
 - Request bodies are capped at 64 KiB.
 - Webhook signing secrets (`whsec_…`) are stored as given, because signing needs them; they are
   shown once, on creation and on rotation, and never appear in the audit log or in logs.

@@ -870,3 +870,314 @@ async fn the_cli_keeps_a_nodes_webhook_secret_and_guards_its_definition(db: PgPo
             .unwrap();
     assert!(managed && !enabled, "defined now, and still drained");
 }
+
+/// A node's definition as it is stored.
+#[derive(sqlx::FromRow)]
+struct StoredNode {
+    provider: String,
+    base_url: String,
+    account_id: Option<String>,
+    api_version: Option<String>,
+    api_key_sealed: Vec<u8>,
+    webhook_secret_sealed: Vec<u8>,
+    verify_token_sealed: Option<Vec<u8>>,
+}
+
+#[sqlx::test]
+async fn the_cli_adds_a_business_account_of_the_cloud_api(db: PgPool) {
+    use msgproxy::nodes::seal_context;
+    use msgproxy::secrets::SecretKey;
+
+    const TOKEN: &str = "EAAG-a-very-distinct-access-token";
+    const APP_SECRET: &str = "0123456789abcdef0123456789abcdef";
+    let mut cli = Cli::new(&db);
+    cli.ok(&["migrate"]);
+    let key_hex = "ab".repeat(32);
+    cli.secret_key = Some(key_hex.clone());
+    let key = SecretKey::from_hex(&key_hex).unwrap();
+
+    // A stand-in for the Graph API: the account lists one phone number to the right token.
+    let graph = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path(
+        "/v25.0/102290129340398/phone_numbers",
+    ))
+    .and(wiremock::matchers::header(
+        "authorization",
+        format!("Bearer {TOKEN}").as_str(),
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+        serde_json::json!({ "data": [{
+            "id": "106540352242922", "display_phone_number": "+880 1700-000001",
+            "status": "CONNECTED", "platform_type": "CLOUD_API"
+        }]}),
+    ))
+    .mount(&graph)
+    .await;
+    let uri = graph.uri();
+    let add = |extra: &[&'static str]| {
+        let mut args = vec![
+            "node",
+            "add",
+            "meta-1",
+            "--provider",
+            "meta-cloud",
+            "--api-key",
+            TOKEN,
+        ];
+        args.extend_from_slice(extra);
+        args.into_iter().map(str::to_owned).collect::<Vec<String>>()
+    };
+    let run = |cli: &Cli, mut args: Vec<String>, base_url: bool| {
+        if base_url {
+            args.extend(["--base-url".to_owned(), uri.clone()]);
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        cli.run(&args)
+    };
+    let account = ["--account-id", "102290129340398"];
+    let secret = ["--webhook-secret", APP_SECRET];
+
+    // What a business account cannot do without is asked for by name.
+    let no_secret = run(&cli, add(&account), true);
+    assert!(
+        !no_secret.ok && no_secret.stderr.contains("App Secret"),
+        "{}",
+        no_secret.stderr
+    );
+    let no_account = run(&cli, add(&secret), true);
+    assert!(
+        !no_account.ok && no_account.stderr.contains("account_id"),
+        "{}",
+        no_account.stderr
+    );
+    let sized = run(
+        &cli,
+        add(&[account, secret, ["--max-sessions", "5"]].concat()),
+        true,
+    );
+    assert!(
+        !sized.ok && sized.stderr.contains("max_sessions"),
+        "{}",
+        sized.stderr
+    );
+    let unknown = cli.fails(&[
+        "node",
+        "add",
+        "x",
+        "--provider",
+        "telegram",
+        "--api-key",
+        "k",
+    ]);
+    assert!(unknown.contains("meta-cloud"), "{unknown}");
+    // The account is read before it is added: a token that does not work is noticed at once.
+    let mut wrong = add(&[account, secret].concat());
+    wrong[6] = "another-token".to_owned();
+    let wrong = run(&cli, wrong, true);
+    assert!(
+        !wrong.ok && wrong.stderr.contains("could not be read"),
+        "{}",
+        wrong.stderr
+    );
+    assert!(!wrong.stderr.contains("another-token"), "{}", wrong.stderr);
+
+    let added = run(&cli, add(&[account, secret].concat()), true);
+    assert!(added.ok, "{}", added.stderr);
+    assert!(
+        added.stderr.contains("answers: 1 phone number(s)"),
+        "{}",
+        added.stderr
+    );
+    assert!(
+        added.stderr.contains("/v1/hooks/meta/meta-1"),
+        "{}",
+        added.stderr
+    );
+    // The verify token is msgproxy's to make up, and is told once: Meta has to be given it.
+    let token = added
+        .stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("verify token: "))
+        .expect("the verify token is printed")
+        .to_owned();
+    assert!(token.len() >= 32);
+
+    let stored = || async {
+        let row: StoredNode = sqlx::query_as(
+            "SELECT provider, base_url, account_id, api_version, api_key_sealed, \
+                    webhook_secret_sealed, verify_token_sealed FROM nodes WHERE name = 'meta-1'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let StoredNode {
+            provider,
+            base_url: url,
+            account_id,
+            api_version: version,
+            api_key_sealed: api_key,
+            webhook_secret_sealed: secret,
+            verify_token_sealed: verify,
+        } = row;
+        let open = |field: &str, sealed: &[u8]| {
+            key.open(&seal_context("meta-1", field, &url), sealed)
+                .unwrap_or_else(|_| panic!("{field} does not open"))
+        };
+        (
+            provider,
+            url.clone(),
+            account_id,
+            version,
+            open("api_key", &api_key),
+            open("webhook_secret", &secret),
+            open("verify_token", &verify.expect("a verify token")),
+        )
+    };
+    assert_eq!(
+        stored().await,
+        (
+            "meta-cloud".to_owned(),
+            uri.clone(),
+            Some("102290129340398".to_owned()),
+            None,
+            TOKEN.to_owned(),
+            APP_SECRET.to_owned(),
+            token.clone(),
+        )
+    );
+    let everything: Vec<String> = sqlx::query_scalar("SELECT n::text FROM nodes n")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(
+        everything
+            .iter()
+            .all(|row| !row.contains(TOKEN) && !row.contains(APP_SECRET) && !row.contains(&token)),
+        "nothing secret is in the database in the clear"
+    );
+    let listed = cli.ok(&["node", "list"]);
+    let line = listed.lines().find(|l| l.starts_with("meta-1\t")).unwrap();
+    assert!(line.starts_with("meta-1\tdatabase\tyes\t0/-"), "{line}");
+    assert!(line.ends_with("\tmeta-cloud"), "{line}");
+    assert!(
+        listed
+            .lines()
+            .any(|l| l.starts_with("node-1\t") && l.ends_with("\topenwa")),
+        "{listed}"
+    );
+
+    // A new access token (they expire) leaves the App Secret and the verify token alone.
+    wiremock::Mock::given(wiremock::matchers::path(
+        "/v27.0/102290129340398/phone_numbers",
+    ))
+    .respond_with(
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": [] })),
+    )
+    .mount(&graph)
+    .await;
+    let mut renewed = add(&[
+        account,
+        ["--api-version", "v27.0"],
+        ["--replace", "--no-check"],
+    ]
+    .concat());
+    renewed[6] = "EAAG-the-next-token".to_owned();
+    let renewed = run(&cli, renewed, true);
+    assert!(renewed.ok, "{}", renewed.stderr);
+    assert!(
+        !renewed.stdout.contains("verify token"),
+        "{}",
+        renewed.stdout
+    );
+    let after = stored().await;
+    assert_eq!(
+        (
+            after.3.as_deref(),
+            after.4.as_str(),
+            after.5.as_str(),
+            after.6.as_str()
+        ),
+        (
+            Some("v27.0"),
+            "EAAG-the-next-token",
+            APP_SECRET,
+            token.as_str()
+        )
+    );
+    // A node does not change what it is: its sessions are numbers of that account.
+    let became = cli.fails(&[
+        "node",
+        "add",
+        "meta-1",
+        "--base-url",
+        "http://127.0.0.1:9",
+        "--api-key",
+        "k",
+        "--replace",
+        "--no-check",
+    ]);
+    assert!(became.contains("cannot become"), "{became}");
+
+    // Without an address, it is Meta's.
+    let default_address = cli.run(&[
+        "node",
+        "add",
+        "meta-2",
+        "--provider",
+        "meta-cloud",
+        "--account-id",
+        "55",
+        "--api-key",
+        "t",
+        "--webhook-secret",
+        APP_SECRET,
+        "--verify-token",
+        "a-chosen-verify-token",
+        "--no-check",
+    ]);
+    assert!(default_address.ok, "{}", default_address.stderr);
+    assert!(
+        !default_address.stdout.contains("verify token"),
+        "a given token is not echoed"
+    );
+    let url: String = sqlx::query_scalar("SELECT base_url FROM nodes WHERE name = 'meta-2'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(url, "https://graph.facebook.com");
+    // A gateway still needs its address.
+    assert!(
+        cli.fails(&["node", "add", "gw", "--api-key", "k", "--no-check"])
+            .contains("--base-url")
+    );
+
+    // Its numbers are assigned like any session, and listed with their provider.
+    cli.ok(&["tenant", "create", "acme"]);
+    cli.ok(&[
+        "session",
+        "assign",
+        "--node",
+        "meta-1",
+        "--session",
+        "106540352242922",
+        "--tenant",
+        "acme",
+    ]);
+    let sessions = cli.ok(&["session", "list"]);
+    let line = sessions
+        .lines()
+        .find(|l| l.contains("106540352242922"))
+        .unwrap();
+    assert!(line.contains("\tmeta-cloud\t"), "{line}");
+    let audited: String = sqlx::query_scalar(
+        "SELECT detail::text FROM audit_log WHERE action = 'node.add' ORDER BY id LIMIT 1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(
+        audited.contains("meta-cloud") && audited.contains("102290129340398"),
+        "{audited}"
+    );
+    assert!(!audited.contains(TOKEN) && !audited.contains(APP_SECRET) && !audited.contains(&token));
+}
