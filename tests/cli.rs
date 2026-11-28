@@ -8,6 +8,8 @@ use sqlx::PgPool;
 struct Cli {
     config: PathBuf,
     database_url: String,
+    /// `MSGPROXY_SECRET_KEY` for the commands, when set.
+    secret_key: Option<String>,
 }
 
 struct Output {
@@ -49,6 +51,7 @@ impl Cli {
         Self {
             config,
             database_url: format!("{root}/{name}{query}"),
+            secret_key: None,
         }
     }
 
@@ -61,6 +64,14 @@ impl Cli {
             .env("MSGPROXY_OPERATOR", "alice")
             .env("MSGPROXY_LOG", "warn")
             .env_remove("MSGPROXY_LOG_FORMAT")
+            .env_remove("MSGPROXY_SECRET_KEY")
+            .env_remove("MSGPROXY_NODE_API_KEY")
+            .env_remove("MSGPROXY_NODE_WEBHOOK_SECRET")
+            .envs(
+                self.secret_key
+                    .as_ref()
+                    .map(|key| ("MSGPROXY_SECRET_KEY", key.as_str())),
+            )
             .output()
             .expect("the msgproxy binary runs");
         Output {
@@ -164,11 +175,11 @@ async fn the_cli_manages_plans_tenants_keys_and_webhooks_and_audits_itself(db: P
     );
     let plans = cli.ok(&["plan", "list"]);
     assert!(
-        plans.contains("default\t3000\t300\tnone\tnone\t10000\t0"),
+        plans.contains("default\t3000\t300\tnone\tnone\t10000\t0\t0"),
         "{plans}"
     );
     assert!(
-        plans.contains("pro\t600\t40\tnone\t100000\tnone\t1"),
+        plans.contains("pro\t600\t40\tnone\t100000\tnone\t0\t1"),
         "{plans}"
     );
     assert!(
@@ -258,7 +269,10 @@ async fn the_cli_manages_plans_tenants_keys_and_webhooks_and_audits_itself(db: P
 
     // Nodes.
     let nodes = cli.ok(&["node", "list"]);
-    assert!(nodes.contains("node-1\tclosed\t0"), "{nodes}");
+    assert!(
+        nodes.contains("node-1\tconfig\tyes\t1/-\tclosed\t0"),
+        "{nodes}"
+    );
     assert!(
         cli.fails(&["node", "reset", "node-1"])
             .contains("nothing to reset")
@@ -272,13 +286,16 @@ async fn the_cli_manages_plans_tenants_keys_and_webhooks_and_audits_itself(db: P
     .await
     .unwrap();
     let nodes = cli.ok(&["node", "list"]);
-    assert!(nodes.contains("node-1\topen\t7"), "{nodes}");
+    assert!(
+        nodes.contains("node-1\tconfig\tyes\t1/-\topen\t7"),
+        "{nodes}"
+    );
     assert!(nodes.contains("connection refused"), "{nodes}");
     assert!(
         cli.ok(&["node", "reset", "node-1"])
             .contains("circuit of node-1 closed")
     );
-    assert!(cli.ok(&["node", "list"]).contains("node-1\tclosed\t0"));
+    assert!(cli.ok(&["node", "list"]).contains("\tclosed\t0\t"));
     assert!(
         cli.fails(&["node", "reset", "other"])
             .contains("not in the configuration")
@@ -450,4 +467,219 @@ async fn the_cli_refuses_a_configuration_with_unknown_or_invalid_settings(db: Pg
         let err = cli.fails(&["tenant", "list"]);
         assert!(err.contains(complaint), "{extra}: {err}");
     }
+}
+
+#[sqlx::test]
+async fn the_cli_adds_changes_and_removes_nodes_while_msgproxy_runs(db: PgPool) {
+    let mut cli = Cli::new(&db);
+    cli.ok(&["migrate"]);
+    const API_KEY: &str = "owa_a_very_distinct_node_key";
+    let add = |url: &str| {
+        vec![
+            "node".to_owned(),
+            "add".to_owned(),
+            "node-2".to_owned(),
+            "--base-url".to_owned(),
+            url.to_owned(),
+            "--api-key".to_owned(),
+            API_KEY.to_owned(),
+        ]
+    };
+    let run = |cli: &Cli, mut args: Vec<String>, extra: &[&str], ok: bool| {
+        args.extend(extra.iter().map(|a| (*a).to_owned()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if ok { cli.ok(&args) } else { cli.fails(&args) }
+    };
+
+    // Without the key that seals a node's secrets, nothing is stored.
+    let refused = run(&cli, add("http://127.0.0.1:9"), &["--no-check"], false);
+    assert!(
+        refused.contains("MSGPROXY_SECRET_KEY is not set"),
+        "{refused}"
+    );
+    cli.secret_key = Some("not a key".to_owned());
+    assert!(
+        cli.fails(&["node", "list"])
+            .contains("64 hexadecimal characters")
+    );
+    cli.secret_key = Some("ab".repeat(32));
+
+    // A node is called before it is added: a wrong address is noticed at once.
+    let unreachable = run(&cli, add("http://127.0.0.1:9"), &[], false);
+    assert!(unreachable.contains("did not answer"), "{unreachable}");
+    let node = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/api/sessions"))
+        .and(wiremock::matchers::header("x-api-key", API_KEY))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&node)
+        .await;
+    let added = run(&cli, add(&node.uri()), &[], true);
+    assert!(added.contains("node node-2 added"), "{added}");
+
+    // What is stored opens only with the key: the API key is not in the database in the clear.
+    let (managed, sealed, base_url): (bool, Vec<u8>, String) =
+        sqlx::query_as("SELECT managed, api_key_sealed, base_url FROM nodes WHERE name = 'node-2'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(managed);
+    assert_eq!(base_url, node.uri());
+    assert!(
+        !sealed
+            .windows(API_KEY.len())
+            .any(|w| w == API_KEY.as_bytes())
+    );
+    let everything: Vec<String> = sqlx::query_scalar("SELECT n::text FROM nodes n")
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert!(
+        everything.iter().all(|row| !row.contains(API_KEY)),
+        "{everything:?}"
+    );
+
+    let listed = cli.ok(&["node", "list"]);
+    assert!(listed.contains("node-1\tconfig\tyes\t0/-"), "{listed}");
+    assert!(listed.contains("node-2\tdatabase\tyes\t0/-"), "{listed}");
+
+    // Changing it needs saying so; names, sizes and timeouts are checked as in the file.
+    assert!(run(&cli, add(&node.uri()), &[], false).contains("--replace"));
+    let updated = run(
+        &cli,
+        add(&node.uri()),
+        &[
+            "--replace",
+            "--max-sessions",
+            "5",
+            "--webhook-secret",
+            "0123456789abcdef",
+        ],
+        true,
+    );
+    assert!(updated.contains("node node-2 updated"), "{updated}");
+    assert!(
+        cli.ok(&["node", "list"])
+            .contains("node-2\tdatabase\tyes\t0/5")
+    );
+    for (bad, complaint) in [
+        (vec!["--replace", "--max-sessions", "0"], "max_sessions"),
+        (vec!["--replace", "--timeout-secs", "58"], "timeout_secs"),
+        (
+            vec!["--replace", "--webhook-secret", "short"],
+            "webhook_secret",
+        ),
+    ] {
+        let err = run(&cli, add(&node.uri()), &bad, false);
+        assert!(err.contains(complaint), "{bad:?}: {err}");
+    }
+    let api_suffix = run(
+        &cli,
+        add("http://127.0.0.1:9/api"),
+        &["--replace", "--no-check"],
+        false,
+    );
+    assert!(api_suffix.contains("/api"), "{api_suffix}");
+    // A node of the configuration file is changed in the file.
+    let fixed = cli.fails(&[
+        "node",
+        "add",
+        "node-1",
+        "--base-url",
+        "http://127.0.0.1:9",
+        "--api-key",
+        "k",
+        "--no-check",
+    ]);
+    assert!(fixed.contains("configuration file"), "{fixed}");
+    assert!(
+        cli.fails(&["node", "remove", "node-1"])
+            .contains("configuration file")
+    );
+
+    // Draining and back: for either kind of node.
+    for name in ["node-1", "node-2"] {
+        assert!(cli.ok(&["node", "disable", name]).contains("disabled"));
+        assert!(cli.ok(&["node", "list"]).contains(&format!("{name}\t")));
+    }
+    let listed = cli.ok(&["node", "list"]);
+    assert!(listed.contains("node-1\tconfig\tdisabled"), "{listed}");
+    assert!(listed.contains("node-2\tdatabase\tdisabled"), "{listed}");
+    assert!(cli.ok(&["node", "enable", "node-2"]).contains("enabled"));
+    assert!(cli.ok(&["node", "list"]).contains("node-2\tdatabase\tyes"));
+    assert!(
+        cli.fails(&["node", "disable", "nowhere"])
+            .contains("was not added")
+    );
+
+    // A node with assigned sessions is not removed by accident.
+    cli.ok(&["tenant", "create", "acme"]);
+    cli.ok(&[
+        "session",
+        "assign",
+        "--node",
+        "node-2",
+        "--session",
+        "wa-9",
+        "--tenant",
+        "acme",
+    ]);
+    assert!(
+        cli.ok(&["node", "list"])
+            .contains("node-2\tdatabase\tyes\t1/5")
+    );
+    assert!(cli.fails(&["node", "remove", "node-2"]).contains("--force"));
+    cli.ok(&[
+        "session",
+        "unassign",
+        "--node",
+        "node-2",
+        "--session",
+        "wa-9",
+    ]);
+    assert!(cli.ok(&["node", "remove", "node-2"]).contains("removed"));
+    assert!(cli.fails(&["node", "remove", "node-2"]).contains("no node"));
+    assert!(!cli.ok(&["node", "list"]).contains("node-2"));
+
+    // Each change is on record, without the key or the secret.
+    let log: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, detail::text FROM audit_log WHERE action LIKE 'node.%' ORDER BY id",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    let actions: Vec<&str> = log.iter().map(|(action, _)| action.as_str()).collect();
+    assert_eq!(
+        actions,
+        [
+            "node.add",
+            "node.update",
+            "node.disable",
+            "node.disable",
+            "node.enable",
+            "node.remove",
+        ]
+    );
+    assert!(
+        log[0].1.contains(&node.uri()),
+        "where the node is: {}",
+        log[0].1
+    );
+    assert!(
+        log.iter()
+            .all(|(_, detail)| !detail.contains(API_KEY) && !detail.contains("0123456789abcdef")),
+        "{log:?}"
+    );
+
+    // A plan says how many sessions its tenants may have: none unless it says so.
+    let plan = cli.ok(&["plan", "set", "team", "--max-sessions", "3"]);
+    assert!(plan.contains("max sessions 3"), "{plan}");
+    assert!(cli.ok(&["plan", "set", "solo"]).contains("max sessions 0"));
+    assert!(
+        cli.ok(&["plan", "set", "team", "--max-sessions", "none"])
+            .contains("max sessions none")
+    );
+    assert!(
+        cli.ok(&["tenant", "usage", "acme"])
+            .contains("sessions\t0 of 0")
+    );
 }

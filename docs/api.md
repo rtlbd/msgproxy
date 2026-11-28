@@ -53,6 +53,11 @@ where a tenant stands.
 | `404` | `not_found` | Unknown message, event, route or node; no webhook endpoint configured |
 | `413` | `payload_too_large` | A request body over 64 KiB |
 | `409` | `webhook_not_configured`, `webhook_disabled` | A replay was asked for, but there is no enabled endpoint to send to |
+| `403` | `not_self_service` | The session was assigned by the operator: the tenant may send through it, not manage it |
+| `409` | `qr_not_available`, `pairing_not_available`, `session_not_startable`, `session_busy` | The session is not in a state for what was asked ([Sessions](#sessions)) |
+| `429` | `session_limit` | The plan allows no more sessions |
+| `503` | `no_node_available` | No gateway node can take another session right now |
+| `503` | `node_unavailable` | The session's gateway node did not answer, or answered an error |
 | `409` | `event_in_delivery` | The event is being delivered right now; try again in a moment |
 | `429` | `rate_limited` | More requests than the plan's rate ([Limits](#limits)) |
 | `429` | `quota_exceeded` | The plan's daily or monthly message quota is used up |
@@ -66,6 +71,7 @@ where a tenant stands.
 | `422` | `invalid_ttl` | `ttl_seconds` outside 30–43200 |
 | `422` | `invalid_idempotency_key` | Not 1–255 printable ASCII characters |
 | `422` | `idempotency_key_reused` | The key was used for a different request |
+| `422` | `invalid_phone` | Not an international phone number (pairing code) |
 | `422` | `invalid_url` | A webhook URL that is not allowed (see [`PUT /v1/webhook`](#put-v1webhook)) |
 | `422` | `invalid_events` | An unknown event type |
 | `422` | `invalid_statuses`, `invalid_range`, `invalid_limit`, `invalid_after` | A bad bulk-replay request |
@@ -179,8 +185,8 @@ The tenant's sessions with their health, every pool:
 
 `reasons` lists why a session is not `eligible`: `status_<status>`, `engine_not_loaded`,
 `stale`, `restricted_<kind>`, `cooling_down`, `minute_budget_exhausted`,
-`day_budget_exhausted`, `idle`, `node_not_configured`, `node_circuit_open` (the session's node
-does not answer; see [architecture.md](architecture.md#node-circuit-breaker)). The rules and the
+`day_budget_exhausted`, `idle`, `node_not_configured`, `node_disabled` (the operator took the
+node out of use), `node_circuit_open` (the session's node does not answer; see [architecture.md](architecture.md#node-circuit-breaker)). The rules and the
 score are in [architecture.md](architecture.md#session-health).
 
 `recovering` is `true` while msgproxy is starting the session again after its node restarted
@@ -189,6 +195,74 @@ score are in [architecture.md](architecture.md#session-health).
 `webhook_registered` is `true` when msgproxy has registered its webhook on the gateway for this
 session, so that receipts and inbound messages arrive. It is `false` when the operator registers
 webhooks by hand, or when the registration has not succeeded yet.
+
+`self_service` is `true` for a session the tenant created itself (below), `false` for one the
+operator assigned. `GET /v1/sessions/{id}` returns one session in the same shape.
+
+## Sessions
+
+A tenant whose plan allows it (`GET /v1/usage` → `sessions.limit`; 0 by default) can add WhatsApp
+numbers itself: create a session, link a phone to it, and send through it.
+
+```
+POST /v1/sessions              → 201, status "qr_ready"   (created on a node and started)
+GET  /v1/sessions/{id}/qr      → the QR code to scan      (or POST …/pairing-code)
+        … the phone scans it: WhatsApp → Linked devices → Link a device …
+GET  /v1/sessions/{id}         → status "ready", eligible true: messages can go through it
+```
+
+Only sessions the tenant created can be linked, restarted or deleted by it
+(`403 not_self_service` otherwise).
+
+### `POST /v1/sessions`
+
+| Field | Type | |
+|---|---|---|
+| `pool` | string | The pool the session sends for. Default `default`. |
+
+Creates a session on the gateway node with the fewest sessions that is in use, answering and
+below its capacity, and starts it. **`201 Created`** with the session; `429 session_limit` when
+the plan allows no more (sessions the operator assigned count too); `503 no_node_available` when
+no node can take one.
+
+### `GET /v1/sessions/{id}/qr`
+
+```json
+{ "qr_code": "data:image/png;base64,iVBORw0KGgo…", "status": "qr_ready" }
+```
+
+The QR code as the gateway shows it at this moment, a PNG in a `data:` URL: put it in an
+`<img src>`. WhatsApp replaces the code every 20 seconds or so: fetch it again while the
+session is not `ready`. `409 qr_not_available` while there is none: the session is not started,
+not ready for one yet (ask again in a moment), or already linked.
+
+### `POST /v1/sessions/{id}/pairing-code`
+
+```json
+{ "phone": "+8801712345678" }      →      { "pairing_code": "ABCD1234", "status": "qr_ready" }
+```
+
+For linking without a camera: on the phone, WhatsApp → Linked devices → Link a device → *Link
+with phone number instead*, and type the code. `phone` is the number of the phone being linked.
+`409 pairing_not_available` when the session is not waiting to be linked, or the number already
+belongs to another session.
+
+> Ask for a code only for a number that is **not** linked to another gateway session. With the
+> gateway's default engine, WhatsApp has been seen to unlink a number's existing linked device
+> when a pairing code is requested for it.
+
+### `POST /v1/sessions/{id}/start`
+
+Starts the session again: for a fresh QR code after one was not scanned in time, or after the
+session stopped. Answers the session. `409 session_not_startable` when it is already started
+or starting, or its node is at capacity.
+
+### `DELETE /v1/sessions/{id}`
+
+Deletes the session on its gateway node, which unlinks the phone, and gives it up (`204`).
+Messages waiting for exactly that session are not moved to another number: they wait, and end
+`failed` (or `unknown`, if an attempt through it was uncertain) at their deadline.
+`409 session_busy` while the gateway is starting or stopping the session: try again in a moment.
 
 ## `GET /v1/usage`
 
@@ -203,7 +277,8 @@ The tenant's plan and where it stands against it. `limit: null` and `rate_limit:
     "day":   { "used": 113,  "limit": 5000,   "resets_at": "2026-11-29T00:00:00Z" },
     "month": { "used": 8214, "limit": 100000, "resets_at": "2026-12-01T00:00:00Z" }
   },
-  "queue": { "waiting": 4, "limit": 10000 }
+  "queue": { "waiting": 4, "limit": 10000 },
+  "sessions": { "used": 2, "limit": 5 }
 }
 ```
 
@@ -474,6 +549,7 @@ What was done with the tenant's account, newest first: who (`actor`), what (`act
 
 Actions a tenant sees: `message.create`, `webhook.set`, `webhook.rotate_secret`,
 `webhook.delete`, `event.replay`, `events.replay` (clients and operators); `tenant.create`,
+`session.create`, `session.start`, `session.pairing_code`, `session.delete` (clients);
 `tenant.set_plan`, `key.create`, `key.revoke`, `session.assign`, `session.unassign` (operators);
 `session.recovery_started`, `session.recovery_start`, `session.recovered`,
 `session.recovery_abandoned`, `session.webhook_registered` (system). Only requests that changed something are recorded: a

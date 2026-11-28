@@ -32,10 +32,19 @@ pub fn assess_session(state: &AppState, row: &SessionRow, now: OffsetDateTime) -
         sent_last_day: row.sent_last_day,
     };
     let mut assessment = health::assess(&inputs, &state.policy, now);
-    if !state.nodes.contains_key(&row.node) {
-        assessment.eligible = false;
-        assessment.score = 0;
-        assessment.reasons.push("node_not_configured".to_owned());
+    match state.nodes.get(&row.node) {
+        None => {
+            assessment.eligible = false;
+            assessment.score = 0;
+            assessment.reasons.push("node_not_configured".to_owned());
+        }
+        // Draining: an operator took the node out of use.
+        Some(node) if !node.enabled => {
+            assessment.eligible = false;
+            assessment.score = 0;
+            assessment.reasons.push("node_disabled".to_owned());
+        }
+        Some(_) => {}
     }
     // The node does not answer: nothing is sent to it until a probe succeeds.
     if row.node_circuit_open {
@@ -68,6 +77,9 @@ fn wait_for_session(config: &Config) -> Duration {
 fn after(now: OffsetDateTime, d: Duration) -> OffsetDateTime {
     now + time::Duration::try_from(d).unwrap_or(time::Duration::MAX)
 }
+
+/// A message's `error` while no session can take it.
+const NO_SESSION: &str = "no_healthy_session";
 
 /// Claims one batch and processes it concurrently. Returns how many messages were claimed.
 pub async fn dispatch_once(state: &AppState) -> anyhow::Result<usize> {
@@ -152,6 +164,21 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // A pinned message without its session cannot be retried where it may have gone, and must
+    // not go anywhere else. (Rows of `sessions` are never deleted by msgproxy, but the schema
+    // lets one be deleted by hand, which empties this column.)
+    if pinned && m.session_id.is_none() {
+        finish(
+            state,
+            &m,
+            FinalStatus::Unknown,
+            "the session of an uncertain attempt no longer exists",
+            now,
+        )
+        .await?;
+        return Ok(());
+    }
+
     // Candidates, in the order of docs/architecture.md#routing.
     let fixed = if pinned {
         m.session_id
@@ -182,7 +209,7 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         let error = if pinned {
             "waiting for the session of an uncertain attempt"
         } else {
-            "no_healthy_session"
+            NO_SESSION
         };
         let next = after(now, wait_for_session(config));
         store::requeue(db, &m, next, pinned, error, now).await?;
@@ -192,10 +219,14 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         .into_iter()
         .find(|r| r.id == choice.session_id())
         .expect("router chose one of the candidates");
-    let client = state
-        .nodes
-        .get(&session.node)
-        .expect("eligible sessions have a configured node");
+    // The node may have been removed between the assessment and here (nodes change at
+    // runtime): then the session is simply not usable right now.
+    let Some(node) = state.nodes.get(&session.node).filter(|node| node.enabled) else {
+        let next = after(now, wait_for_session(config));
+        store::requeue(db, &m, next, pinned, NO_SESSION, now).await?;
+        return Ok(());
+    };
+    let client = &node.client;
 
     if state.shutdown.is_cancelled() {
         // Shutting down and nothing has been sent for this claim: hand the message back

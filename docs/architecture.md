@@ -41,10 +41,57 @@ are in the database. Only the request-rate buckets are per instance.
 
 | `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
 
+`nodes` also defines the nodes added at runtime (`managed`, `base_url`, the sealed key and
+secret, `timeout_secs`, `max_sessions`) and holds `enabled` for every node. `plans.max_sessions`
+limits a tenant's sessions; `sessions.self_service` marks the ones a tenant created.
+
 `sessions` also carries `last_ready_at`, the recovery state (`recovery_started_at`,
 `recovery_attempts`, `recovery_next_at`) and the state of msgproxy's webhook on the node
 (`hook_id`, `hook_fingerprint`, `hook_checked_at`, `hook_next_at`, `hook_error`). `nodes` carries
 `last_polled_at`, the instant of the last good poll.
+
+## Nodes
+
+A node comes from the configuration file (`[[nodes]]`) or from the database (`msgproxy node
+add`). `src/nodes.rs` holds both in one registry, reloaded from the database before every poll:
+a node added, changed, disabled or removed on one instance is used by all of them within
+`health.poll_interval_secs`, without a restart. A name in the file wins over the same name in
+the database.
+
+| | |
+|---|---|
+| **Secrets** | A database node's API key and webhook secret are stored sealed: AES-256-GCM under `MSGPROXY_SECRET_KEY`, a fresh nonce per value, and the node's name and the field authenticated with it, so a sealed value copied to another row does not open. A database dump alone opens nothing; an instance without the key (or with another) logs why it cannot use those nodes and goes on with the file's. |
+| **Disabled** | `enabled = false` drains a node of either kind: nothing is sent through it (`node_disabled`) and no session is placed on it. It is still polled, so its state stays known. |
+| **Removed** | Its sessions keep their rows and become `node_not_configured`. |
+| **Capacity** | `max_sessions` is how many sessions a node should hold. Placement respects it. It is a target msgproxy keeps to, not a lock: simultaneous creations can overshoot by their number, and the gateway's own `MAX_CONCURRENT_SESSIONS` is the hard limit. |
+| **Webhooks from a new node** | The receiver looks a node up again (at most every 5 s) when a webhook names one it does not know, so an instance that has not polled yet does not refuse a node another instance just added. |
+
+## Tenant-created sessions
+
+`src/provisioning.rs`, `src/placement.rs`. A tenant whose plan allows it creates sessions itself:
+
+1. **Limit.** The plan's `max_sessions` counts every session assigned to the tenant, its own
+   and the operator's. The count is taken with the tenant's row locked, so concurrent requests
+   cannot both pass it. 0 (the default, and what every plan that existed before has) means none.
+2. **Placement.** The node with the fewest sessions among those that are enabled, have a closed
+   circuit and are below their capacity; ties go to the name that sorts first, so every
+   instance chooses the same.
+3. **Create, record, start.** The session is created on the node under a name derived from
+   msgproxy's id for it, recorded (with the audit record, in one transaction), then started so
+   that it can be linked. If it cannot be recorded it is deleted on the node again: no engine
+   is left that nobody owns.
+4. **Link.** The QR code and the pairing code are passed through from the node as they are at
+   that moment; msgproxy stores neither.
+5. **Delete.** On the node first; only a session that is really gone there is given up. Its row
+   is **kept**, unassigned and `gone`: messages refer to it, and a message pinned to it after an
+   uncertain attempt must find its session unusable, not find nothing. (A pinned message that
+   does find nothing, because a row was deleted by hand, ends `unknown` at once rather than be
+   routed afresh.)
+
+A tenant manages only sessions it created (`sessions.self_service`). A session the operator
+assigned is somebody's existing number: the tenant sends through it and nothing else. Errors
+from a node reach the client as a summary (`the node answered HTTP 500`), never with the node's
+address or its own words.
 
 ## Tenant isolation
 
@@ -498,7 +545,8 @@ the node's `webhook_secret`:
 ## Security
 
 - Client keys: `mpk_` + 32 random bytes (hex). Only the SHA-256 is stored.
-- Node API keys and webhook secrets live in the config file, never in the database or logs.
+- Node API keys and webhook secrets live in the config file, or sealed in the database
+  ([Nodes](#nodes)); never in the clear in the database, and never in logs or audit records.
 - The webhook endpoint accepts nothing without a valid signature.
 - Request bodies are capped at 64 KiB.
 - Webhook signing secrets (`whsec_…`) are stored as given, because signing needs them; they are

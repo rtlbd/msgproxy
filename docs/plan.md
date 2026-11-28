@@ -35,7 +35,7 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 | Gateway client | reqwest (rustls) | HTTPS to nodes without OpenSSL |
 | Health input | Polling `GET /api/sessions` on every node, plus signed OpenWA webhooks | Polling needs no inbound reachability from the nodes and catches missed events; webhooks bring delivery receipts and status changes immediately |
 | Idempotency towards OpenWA | `Idempotency-Key: mp-<message id>` on every send | OpenWA keys idempotency per session and key for 24 h; a retry on the same session can never double-send |
-| Secrets | Config file (nodes) + environment (`MSGPROXY_DATABASE_URL`); API keys stored as SHA-256 | Node keys never enter the database; client keys cannot be recovered from a dump |
+| Secrets | Config file (nodes) + environment (`MSGPROXY_DATABASE_URL`); nodes added at runtime have their keys sealed in the database (AES-256-GCM under `MSGPROXY_SECRET_KEY`); API keys stored as SHA-256 | A database dump alone opens no node key; client keys cannot be recovered from it |
 | Config | TOML file | Readable, typed, validated at start |
 
 ## Milestones
@@ -81,9 +81,11 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 
 ### M3: many nodes
 
-- Nodes in the database (add/remove at runtime), per-node health and capacity.
-- Placement: create new sessions on the least-loaded node; QR / pairing-code passthrough.
-- Private networking guide (WireGuard) between msgproxy and nodes.
+- [x] Nodes in the database (add, change, disable, remove at runtime), per-node health and
+      capacity.
+- [x] Placement: create new sessions on the least-loaded node; QR / pairing-code passthrough.
+- [x] Private networking guide (WireGuard) between msgproxy and nodes
+      ([networking.md](networking.md)).
 
 ### M4: SaaS
 

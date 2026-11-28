@@ -90,7 +90,10 @@ Other commands:
 | `plan delete <name>` | Deletes a plan no tenant is on |
 | `key revoke <prefix>` | Revokes a key by its first 12 characters (`mpk_` + 8) |
 | `session unassign --node … --session …` | Stops using a session and drops its sticky contacts |
-| `node list` | Nodes with their circuit state, failures and last error |
+| `node list` | Nodes with their source, load (`sessions/max`), circuit state, failures and last error |
+| `node add <name> --base-url … --api-key … [--max-sessions n]` | Adds a node while msgproxy runs ([Nodes at runtime](#nodes-at-runtime)) |
+| `node disable <name>` / `node enable <name>` | Takes a node out of use (drains it) and back |
+| `node remove <name> [--force]` | Removes a node that was added with `node add` |
 | `node reset <name>` | Closes a node's circuit by hand |
 | `webhook set --tenant … --url … [--events a,b] [--disabled]` | Sets a tenant's webhook endpoint; prints the signing secret when it creates it |
 | `webhook show` / `rotate-secret` / `remove --tenant …` | Shows, re-keys or removes it |
@@ -113,6 +116,7 @@ A plan is a named set of limits; every tenant is on one. `none` means "no limit"
 | Daily quota | `--messages-per-day` | Messages accepted per UTC day |
 | Monthly quota | `--messages-per-month` | Messages accepted per UTC calendar month |
 | Queue cap | `--max-queued` | Messages of the tenant waiting (queued or sending) at once |
+| Sessions | `--max-sessions` | Sessions the tenant may have, its own and those assigned to it. **0 (the default for a new plan, and for every plan made before this existed): the tenant cannot create sessions itself.** |
 
 ```bash
 $MP plan set starter --requests-per-minute 300 --messages-per-day 1000 --messages-per-month 20000 --max-queued 2000
@@ -200,6 +204,7 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | **`[metrics]`** | | |
 | `token` | none | The bearer token for `GET /metrics`, at least 16 characters. Not set: the route answers 404. |
 | **top level** | | |
+| `secret_key` | none | 64 hexadecimal characters; seals the secrets of nodes added with `node add`. `MSGPROXY_SECRET_KEY` overrides it. Needed only for such nodes. |
 | `public_url` | none | Where the nodes reach msgproxy: `http(s)://host[:port]`, no path. Set: msgproxy registers its webhook on every session a tenant uses. |
 | `trusted_proxy_hops` | `0` | Reverse proxies in front of msgproxy that append the client address to `X-Forwarded-For` (1 for one nginx). 0 records the connection's address in the audit log. Setting it without such a proxy lets clients forge the recorded address. |
 | **`[[nodes]]`** | | one block per wa-gateway node |
@@ -208,6 +213,7 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `api_key` | none | OpenWA key (`operator` or `admin`) |
 | `webhook_secret` | none | The `secret` of this node's webhooks to msgproxy, ≥ 16 characters |
 | `timeout_secs` | `30` | Per-request timeout towards the node |
+| `max_sessions` | none | Sessions the node should hold at most; new sessions are placed elsewhere once it is full |
 
 Logging: `MSGPROXY_LOG` (an `EnvFilter`, default `info`, e.g. `msgproxy=debug,info`) and
 `MSGPROXY_LOG_FORMAT=json` (the image's default). Logs go to stderr. Secrets are never logged
@@ -215,6 +221,55 @@ Logging: `MSGPROXY_LOG` (an `EnvFilter`, default `info`, e.g. `msgproxy=debug,in
 
 Webhook deliveries connect directly: `HTTP_PROXY` / `HTTPS_PROXY` are ignored for them, because a
 proxy would resolve names itself and defeat the private-address filter.
+
+## Nodes at runtime
+
+Nodes in `config.toml` need a restart to change. A node can also be added while msgproxy runs:
+
+```bash
+export MSGPROXY_SECRET_KEY=$(openssl rand -hex 32)      # once; give it to every instance
+
+MSGPROXY_NODE_API_KEY=… $MP node add node-3 --base-url http://10.77.0.13:2785 --max-sessions 40
+$MP node list
+# NODE    SOURCE    IN USE  SESSIONS  CIRCUIT  …
+# node-1  config    yes     38/40     closed
+# node-3  database  yes     0/40      closed
+```
+
+- `node add` calls the node first (`GET /api/sessions`) and refuses one that does not answer
+  (`--no-check` skips that). Running instances use the node within one poll interval.
+- The key must be an OpenWA key of role `operator` that is **not restricted to certain
+  sessions**: creating a session needs that.
+- The node's API key and webhook secret are stored in the database **sealed** with
+  `MSGPROXY_SECRET_KEY`. Keep that key out of the database's backups and give the same one to
+  every instance; an instance without it logs `node from the database unusable` and carries on
+  with the nodes of its file. There is no re-keying command yet: to change the key, remove the
+  nodes and add them again.
+- Without `--webhook-secret`, msgproxy makes one up, which is all that is needed when it
+  registers the webhooks itself (`public_url`).
+- `node disable` drains a node before maintenance: nothing is sent through it and no session is
+  placed on it, while its state stays visible. `node enable` puts it back.
+- `node remove` refuses while tenants have sessions on the node (`--force` overrides; they
+  become `node_not_configured`).
+- Passing a key in an environment variable keeps it out of the shell history and the process
+  list; `--api-key` works too.
+
+`max_sessions` is what placement keeps to; set the gateway's own `MAX_CONCURRENT_SESSIONS` to
+the same number, as the hard limit.
+
+Private addressing between msgproxy and the nodes: [networking.md](networking.md).
+
+## Letting tenants add numbers
+
+```bash
+$MP plan set team --max-sessions 5
+$MP tenant set-plan acme team
+```
+
+The tenant then creates and links sessions itself ([api.md](api.md#sessions)); each one is
+placed on the node with the fewest sessions. `$MP tenant usage acme` shows how many it has.
+Sessions you assign with `session assign` count towards the same limit and stay yours to manage:
+the tenant cannot link, restart or delete them.
 
 ## Metrics
 
@@ -257,6 +312,8 @@ reports the same value: use `max` (or one instance).
 | `msgproxy_sessions_recovering{node}` | gauge | Sessions being started again |
 | `msgproxy_node_circuit_open{node}` | gauge | 1 while nothing is sent to the node |
 | `msgproxy_node_consecutive_failures{node}` | gauge | Failures in a row |
+| `msgproxy_node_enabled{node}` | gauge | 0 while the node is disabled |
+| `msgproxy_node_sessions{node}`, `msgproxy_node_max_sessions{node}` | gauge | Sessions on the node, and its capacity when it has one |
 | `msgproxy_tenant_events{status}` | gauge | Events not yet delivered: `pending`, `delivering` |
 | `msgproxy_webhook_endpoints_paused` | gauge | Tenant endpoints paused after failures |
 | `msgproxy_draining`, `msgproxy_database_up`, `msgproxy_build_info{version}` | gauge | This instance |
@@ -384,6 +441,13 @@ Upgrading to the release with inbound messages, webhook registration and metrics
   hand for the same URL is adopted, not doubled; msgproxy sets its secret to the node's
   `webhook_secret` and adds the `message.received` event.
 - `/metrics` stays off until `metrics.token` is set.
+
+Upgrading to the release with nodes at runtime and tenant-created sessions (migration `0013`):
+
+- Every existing plan gets `max_sessions = 0`: no tenant can create sessions until a plan says
+  how many.
+- Nodes in `config.toml` keep working unchanged. `MSGPROXY_SECRET_KEY` is needed only once a
+  node is added with `node add`.
 
 ## Development
 

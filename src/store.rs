@@ -67,11 +67,14 @@ pub struct PlanRow {
     pub messages_per_day: Option<i64>,
     pub messages_per_month: Option<i64>,
     pub max_queued: Option<i64>,
+    /// Sessions a tenant may have. 0: it cannot create any itself.
+    pub max_sessions: Option<i32>,
 }
 
 macro_rules! plan_columns {
     () => {
-        "name, requests_per_minute, burst, messages_per_day, messages_per_month, max_queued"
+        "name, requests_per_minute, burst, messages_per_day, messages_per_month, max_queued, \
+         max_sessions"
     };
 }
 
@@ -100,7 +103,7 @@ pub async fn plan_by_name(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<O
 pub async fn tenant_plan(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Result<PlanRow> {
     sqlx::query_as(
         "SELECT p.name, p.requests_per_minute, p.burst, p.messages_per_day, \
-                p.messages_per_month, p.max_queued \
+                p.messages_per_month, p.max_queued, p.max_sessions \
          FROM tenants t JOIN plans p ON p.name = t.plan WHERE t.id = $1",
     )
     .bind(tenant_id)
@@ -116,13 +119,14 @@ pub async fn upsert_plan(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO plans (name, requests_per_minute, burst, messages_per_day, \
-                            messages_per_month, max_queued, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
+                            messages_per_month, max_queued, max_sessions, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
          ON CONFLICT (name) DO UPDATE SET \
              requests_per_minute = EXCLUDED.requests_per_minute, burst = EXCLUDED.burst, \
              messages_per_day = EXCLUDED.messages_per_day, \
              messages_per_month = EXCLUDED.messages_per_month, \
-             max_queued = EXCLUDED.max_queued, updated_at = EXCLUDED.updated_at",
+             max_queued = EXCLUDED.max_queued, max_sessions = EXCLUDED.max_sessions, \
+             updated_at = EXCLUDED.updated_at",
     )
     .bind(&plan.name)
     .bind(plan.requests_per_minute)
@@ -130,6 +134,7 @@ pub async fn upsert_plan(
     .bind(plan.messages_per_day)
     .bind(plan.messages_per_month)
     .bind(plan.max_queued)
+    .bind(plan.max_sessions)
     .bind(now)
     .execute(db)
     .await?;
@@ -186,13 +191,14 @@ pub struct AuthRow {
     pub messages_per_day: Option<i64>,
     pub messages_per_month: Option<i64>,
     pub max_queued: Option<i64>,
+    pub max_sessions: Option<i32>,
 }
 
 pub async fn authenticate(db: &PgPool, hash: &[u8]) -> sqlx::Result<Option<AuthRow>> {
     sqlx::query_as(
         "SELECT k.id AS api_key_id, k.prefix AS key_prefix, k.tenant_id, p.name AS plan, \
                 p.requests_per_minute, p.burst, p.messages_per_day, p.messages_per_month, \
-                p.max_queued \
+                p.max_queued, p.max_sessions \
          FROM api_keys k \
          JOIN tenants t ON t.id = k.tenant_id \
          JOIN plans p ON p.name = t.plan \
@@ -243,6 +249,8 @@ pub struct SessionRow {
     pub cooldown_until: Option<OffsetDateTime>,
     /// Set while msgproxy is starting the session again after its node came back.
     pub recovery_started_at: Option<OffsetDateTime>,
+    /// The tenant created it through the API, and may link, restart and delete it.
+    pub self_service: bool,
     /// When msgproxy's webhook was last found in order on the node, and the last error.
     pub hook_checked_at: Option<OffsetDateTime>,
     pub hook_error: Option<String>,
@@ -259,7 +267,8 @@ macro_rules! session_select {
         "SELECT s.id, s.node, s.remote_id, s.tenant_id, s.pool, s.name, s.phone, s.status, \
                 s.engine_loaded, s.restriction_kind, s.restriction_expires_at, s.last_active_at, \
                 s.last_seen_at, s.last_success_at, s.last_used_at, s.consecutive_failures, \
-                s.cooldown_until, s.recovery_started_at, s.hook_checked_at, s.hook_error, \
+                s.cooldown_until, s.recovery_started_at, s.self_service, s.hook_checked_at, \
+                s.hook_error, \
                 (SELECT count(*) FROM message_attempts a \
                   WHERE a.session_id = s.id AND a.outcome IN ('sent', 'ambiguous', 'unknown') \
                     AND a.started_at > $1 - interval '1 minute') AS sent_last_minute, \
@@ -1351,13 +1360,17 @@ pub struct NodeRow {
     pub last_success_at: Option<OffsetDateTime>,
     pub last_failure_at: Option<OffsetDateTime>,
     pub last_error: Option<String>,
+    pub enabled: bool,
+    /// Defined in the database (`msgproxy node add`).
+    pub managed: bool,
+    pub max_sessions: Option<i32>,
 }
 
 macro_rules! node_columns {
     () => {
         "name, consecutive_failures, failing_since, circuit_opened_at, \
                             circuit_open_until, circuit_trips, circuit_closed_at, \
-                            last_success_at, last_failure_at, last_error"
+                            last_success_at, last_failure_at, last_error, enabled, managed, max_sessions"
     };
 }
 
@@ -1520,6 +1533,197 @@ pub async fn reset_node(
     .await?
     .rows_affected()
         == 1)
+}
+
+// ---- nodes: definitions -----------------------------------------------------------------------
+
+/// What the registry needs of every node's row.
+#[derive(Debug, Clone, FromRow)]
+pub struct NodeDefinition {
+    pub name: String,
+    pub managed: bool,
+    pub base_url: Option<String>,
+    pub api_key_sealed: Option<Vec<u8>>,
+    pub webhook_secret_sealed: Option<Vec<u8>>,
+    pub timeout_secs: Option<i32>,
+    pub max_sessions: Option<i32>,
+    pub enabled: bool,
+}
+
+pub async fn node_definitions(db: &PgPool) -> sqlx::Result<Vec<NodeDefinition>> {
+    sqlx::query_as(
+        "SELECT name, managed, base_url, api_key_sealed, webhook_secret_sealed, timeout_secs, \
+                max_sessions, enabled \
+           FROM nodes ORDER BY name",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// A node to define in the database. The secrets are already sealed.
+pub struct ManagedNode<'a> {
+    pub name: &'a str,
+    pub base_url: &'a str,
+    pub api_key_sealed: &'a [u8],
+    pub webhook_secret_sealed: &'a [u8],
+    pub timeout_secs: i32,
+    pub max_sessions: Option<i32>,
+}
+
+/// Defines a node in the database, or replaces its definition. Its health record (failures,
+/// circuit) and its `enabled` flag are kept. Returns whether the node is new.
+pub async fn put_managed_node(
+    db: impl PgExecutor<'_>,
+    node: &ManagedNode<'_>,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    // `xmax = 0` holds for a row this statement inserted, not for one it updated.
+    sqlx::query_scalar(
+        "INSERT INTO nodes (name, managed, base_url, api_key_sealed, webhook_secret_sealed, \
+                            timeout_secs, max_sessions, updated_at) \
+         VALUES ($1, true, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (name) DO UPDATE SET \
+             managed = true, base_url = EXCLUDED.base_url, \
+             api_key_sealed = EXCLUDED.api_key_sealed, \
+             webhook_secret_sealed = EXCLUDED.webhook_secret_sealed, \
+             timeout_secs = EXCLUDED.timeout_secs, max_sessions = EXCLUDED.max_sessions, \
+             updated_at = EXCLUDED.updated_at \
+         RETURNING (xmax = 0) AND true",
+    )
+    .bind(node.name)
+    .bind(node.base_url)
+    .bind(node.api_key_sealed)
+    .bind(node.webhook_secret_sealed)
+    .bind(node.timeout_secs)
+    .bind(node.max_sessions)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+/// Removes a node defined in the database, with its health record. `false`: no such node (a
+/// node of the configuration file is not one).
+pub async fn remove_managed_node(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<bool> {
+    Ok(sqlx::query("DELETE FROM nodes WHERE name = $1 AND managed")
+        .bind(name)
+        .execute(db)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+/// Takes a node out of use, or back into it. Works for a node of the configuration file too
+/// (its row is created if it was never polled).
+pub async fn set_node_enabled(
+    db: impl PgExecutor<'_>,
+    name: &str,
+    enabled: bool,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO nodes (name, enabled, updated_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (name) DO UPDATE SET enabled = EXCLUDED.enabled, \
+                                          updated_at = EXCLUDED.updated_at",
+    )
+    .bind(name)
+    .bind(enabled)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Sessions per node that still exist on it: `(node, all, assigned to a tenant)`.
+pub async fn node_session_counts(db: impl PgExecutor<'_>) -> sqlx::Result<Vec<(String, i64, i64)>> {
+    sqlx::query_as(
+        "SELECT node, count(*), count(tenant_id) FROM sessions \
+          WHERE status <> 'gone' GROUP BY node ORDER BY node",
+    )
+    .fetch_all(db)
+    .await
+}
+
+// ---- sessions: created by tenants -------------------------------------------------------------
+
+/// Makes the tenant's session changes take turns for the rest of the transaction, so that two
+/// requests cannot both pass the plan's limit. (`NO KEY`: inserts that reference the tenant,
+/// such as messages, are not held up.)
+pub async fn lock_tenant(conn: &mut PgConnection, tenant_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("SELECT 1 FROM tenants WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(tenant_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Sessions assigned to the tenant that still exist on their node.
+pub async fn tenant_session_count(conn: &mut PgConnection, tenant_id: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM sessions WHERE tenant_id = $1 AND status <> 'gone'")
+        .bind(tenant_id)
+        .fetch_one(conn)
+        .await
+}
+
+/// Records a session the tenant just created on a node.
+pub async fn insert_self_service_session(
+    conn: &mut PgConnection,
+    id: Uuid,
+    node: &str,
+    remote: &RemoteSession,
+    tenant_id: Uuid,
+    pool: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO sessions (id, node, remote_id, tenant_id, pool, name, phone, status, \
+                               engine_loaded, self_service, last_seen_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10, $10, $10)",
+    )
+    .bind(id)
+    .bind(node)
+    .bind(&remote.id)
+    .bind(tenant_id)
+    .bind(pool)
+    .bind(remote.name.as_deref())
+    .bind(remote.phone.as_deref())
+    .bind(&remote.status)
+    .bind(remote.engine_loaded)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Takes a session the tenant created out of its hands after it was deleted on the node. The
+/// row stays (messages refer to it, and a message pinned to it must find it gone, not find
+/// nothing); it is marked `gone` and belongs to nobody. `false`: not such a session.
+pub async fn retire_session(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    session_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    let retired = sqlx::query(
+        "UPDATE sessions SET tenant_id = NULL, status = 'gone', engine_loaded = false, \
+                             recovery_started_at = NULL, recovery_next_at = NULL, \
+                             hook_id = NULL, hook_fingerprint = NULL, hook_checked_at = NULL, \
+                             hook_next_at = NULL, hook_error = NULL, updated_at = $3 \
+         WHERE id = $2 AND tenant_id = $1 AND self_service",
+    )
+    .bind(tenant_id)
+    .bind(session_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        == 1;
+    if retired {
+        sqlx::query("DELETE FROM contacts WHERE session_id = $1")
+            .bind(session_id)
+            .execute(conn)
+            .await?;
+    }
+    Ok(retired)
 }
 
 // ---- sessions: recovery after a node outage ---------------------------------------------------

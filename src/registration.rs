@@ -25,6 +25,7 @@ use time::OffsetDateTime;
 use crate::config::Config;
 use crate::health::secs;
 use crate::metrics::Counter;
+use crate::nodes::Node;
 use crate::openwa::{NodeClient, NodeError, RemoteWebhook, WebhookSpec};
 use crate::state::AppState;
 use crate::store::{self, HookSession};
@@ -44,15 +45,14 @@ const RETRY_COUNT: i64 = 3;
 /// Longest error text kept on a session.
 const ERROR_MAX: usize = 300;
 
-/// What msgproxy wants registered on the sessions of `node`, or `None` when registration is
-/// off (`public_url` not set) or the node is not configured.
-pub fn spec(config: &Config, node: &str) -> Option<WebhookSpec> {
+/// What msgproxy wants registered on the sessions of a node, or `None` when registration is
+/// off (`public_url` not set).
+pub fn spec(config: &Config, node: &str, webhook_secret: &str) -> Option<WebhookSpec> {
     let public_url = config.public_url.as_deref()?;
-    let node_config = config.node(node)?;
     Some(WebhookSpec {
         url: format!("{public_url}/v1/hooks/openwa/{node}"),
         events: EVENTS.iter().map(|e| (*e).to_owned()).collect(),
-        secret: node_config.webhook_secret.clone(),
+        secret: webhook_secret.to_owned(),
         retry_count: RETRY_COUNT,
     })
 }
@@ -184,14 +184,15 @@ async fn sync_one(
 /// on a few of its sessions.
 pub async fn after_poll(
     state: &AppState,
-    node: &str,
-    client: &NodeClient,
+    node: &Node,
     now: OffsetDateTime,
 ) -> anyhow::Result<RegistrationReport> {
     let mut report = RegistrationReport::default();
-    let Some(spec) = spec(&state.config, node) else {
+    let Some(spec) = spec(&state.config, &node.name, &node.webhook_secret) else {
         return Ok(report);
     };
+    let client = &node.client;
+    let node = node.name.as_str();
     let config = &state.config.registration;
     let wanted = fingerprint(&spec);
     let retry_at = now + secs(config.retry_secs);
@@ -327,15 +328,10 @@ mod tests {
             webhook_secret = "0123456789abcdef"
         "#;
         let config = Config::parse(text).unwrap();
-        assert_eq!(spec(&config, "node-1"), Some(wanted()));
-        assert_eq!(
-            spec(&config, "other"),
-            None,
-            "an unknown node has no secret"
-        );
+        assert_eq!(spec(&config, "node-1", "0123456789abcdef"), Some(wanted()));
         let off = Config::parse(&text.replace("public_url", "# public_url")).unwrap();
         assert_eq!(
-            spec(&off, "node-1"),
+            spec(&off, "node-1", "0123456789abcdef"),
             None,
             "no public_url: registration is off"
         );

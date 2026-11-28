@@ -137,6 +137,7 @@ pub async fn authenticate(
             messages_per_day: row.messages_per_day,
             messages_per_month: row.messages_per_month,
             max_queued: row.max_queued,
+            max_sessions: row.max_sessions,
         },
     };
 

@@ -399,7 +399,8 @@ async fn shared_gauges(state: &AppState, out: &mut String) -> sqlx::Result<()> {
     let mut by_status: BTreeMap<(String, String), u64> = BTreeMap::new();
     let mut eligible: BTreeMap<String, u64> = BTreeMap::new();
     let mut recovering: BTreeMap<String, u64> = BTreeMap::new();
-    for name in state.nodes.keys() {
+    let nodes = state.nodes.snapshot();
+    for name in nodes.keys() {
         eligible.insert(name.clone(), 0);
         recovering.insert(name.clone(), 0);
     }
@@ -453,7 +454,7 @@ async fn shared_gauges(state: &AppState, out: &mut String) -> sqlx::Result<()> {
 
     // ---- nodes --------------------------------------------------------------------------------
     let rows = store::all_nodes(&state.db).await?;
-    let mut names: Vec<&String> = state.nodes.keys().collect();
+    let mut names: Vec<&String> = nodes.keys().collect();
     names.sort();
     header(
         out,
@@ -490,6 +491,47 @@ async fn shared_gauges(state: &AppState, out: &mut String) -> sqlx::Result<()> {
             &[("node", name)],
             failures,
         );
+    }
+
+    let counts = store::node_session_counts(&state.db).await?;
+    header(
+        out,
+        "msgproxy_node_enabled",
+        "gauge",
+        "0 while a node is disabled (draining): nothing is sent through it or placed on it.",
+    );
+    for name in &names {
+        let enabled = nodes.get(*name).is_some_and(|n| n.enabled);
+        gauge(
+            out,
+            "msgproxy_node_enabled",
+            &[("node", name)],
+            u8::from(enabled),
+        );
+    }
+    header(
+        out,
+        "msgproxy_node_sessions",
+        "gauge",
+        "Sessions that exist on a node, whoever uses them: what placement balances.",
+    );
+    for name in &names {
+        let sessions = counts
+            .iter()
+            .find(|(node, ..)| &node == name)
+            .map_or(0, |(_, all, _)| *all);
+        gauge(out, "msgproxy_node_sessions", &[("node", name)], sessions);
+    }
+    header(
+        out,
+        "msgproxy_node_max_sessions",
+        "gauge",
+        "Sessions a node should hold at most, for the nodes that have a limit.",
+    );
+    for name in &names {
+        if let Some(max) = nodes.get(*name).and_then(|n| n.max_sessions) {
+            gauge(out, "msgproxy_node_max_sessions", &[("node", name)], max);
+        }
     }
 
     // ---- tenant webhooks ----------------------------------------------------------------------

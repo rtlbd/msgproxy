@@ -166,6 +166,9 @@ mod tests {
             last_success_at: None,
             last_failure_at: None,
             last_error: None,
+            enabled: true,
+            managed: false,
+            max_sessions: None,
         }
     }
 

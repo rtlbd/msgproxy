@@ -96,6 +96,25 @@ fn yes() -> bool {
     true
 }
 
+/// A session's QR code for linking, as `GET …/qr` returns it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteQr {
+    /// A PNG as a `data:` URL.
+    pub qr_code: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// A pairing code for linking by phone number, as `POST …/pairing-code` returns it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePairing {
+    pub pairing_code: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
 /// What msgproxy wants registered on a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookSpec {
@@ -164,6 +183,14 @@ impl NodeError {
     /// No connection to the node could be opened.
     pub fn is_connect(&self) -> bool {
         matches!(self, NodeError::Transport { source, .. } if source.is_connect())
+    }
+
+    /// The HTTP status the node answered with, if it answered.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            NodeError::Status { status, .. } => Some(*status),
+            _ => None,
+        }
     }
 
     /// What went wrong, without the node's address or its answer's text: for anything a tenant
@@ -310,6 +337,62 @@ impl NodeClient {
             http_status: Some(status.as_u16()),
             connect_failed: false,
         }
+    }
+
+    /// `POST /api/sessions`: creates a session. The name must be unique on the node (3–50
+    /// characters of `[a-zA-Z0-9-]`); a duplicate answers `409`. The session is `created`, not
+    /// started. Needs a key that is not restricted to certain sessions.
+    pub async fn create_session(&self, name: &str) -> Result<RemoteSession, NodeError> {
+        let body = serde_json::json!({ "name": name });
+        let response = self
+            .send(reqwest::Method::POST, self.url(&["sessions"]), Some(&body))
+            .await?;
+        serde_json::from_slice(&response).map_err(|e| NodeError::Invalid {
+            node: self.name.clone(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// `DELETE /api/sessions/{id}`. Already gone counts as done.
+    pub async fn delete_session(&self, remote_id: &str) -> Result<(), NodeError> {
+        match self
+            .send(
+                reqwest::Method::DELETE,
+                self.url(&["sessions", remote_id]),
+                None,
+            )
+            .await
+        {
+            Ok(_) | Err(NodeError::Status { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `GET /api/sessions/{id}/qr`. Answers `400` while there is no QR code to show: the
+    /// session is not started, not ready for one yet, or already linked.
+    pub async fn qr_code(&self, remote_id: &str) -> Result<RemoteQr, NodeError> {
+        self.get_json(self.url(&["sessions", remote_id, "qr"]))
+            .await
+    }
+
+    /// `POST /api/sessions/{id}/pairing-code`. `phone` is digits in international format.
+    pub async fn pairing_code(
+        &self,
+        remote_id: &str,
+        phone: &str,
+    ) -> Result<RemotePairing, NodeError> {
+        let body = serde_json::json!({ "phoneNumber": phone });
+        let response = self
+            .send(
+                reqwest::Method::POST,
+                self.url(&["sessions", remote_id, "pairing-code"]),
+                Some(&body),
+            )
+            .await?;
+        serde_json::from_slice(&response).map_err(|e| NodeError::Invalid {
+            node: self.name.clone(),
+            detail: e.to_string(),
+        })
     }
 
     /// `GET /api/sessions/{id}/webhooks`.
@@ -811,6 +894,7 @@ mod tests {
             api_key: "k".into(),
             webhook_secret: "0123456789abcdef".into(),
             timeout_secs: 5,
+            max_sessions: None,
         };
         let client = NodeClient::new(&cfg).unwrap();
         assert_eq!(

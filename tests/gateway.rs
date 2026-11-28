@@ -1043,6 +1043,17 @@ async fn metrics_follow_what_the_service_does(db: PgPool) {
         value("msgproxy_node_consecutive_failures{node=\"node-1\"}"),
         0.0
     );
+    assert_eq!(value("msgproxy_node_enabled{node=\"node-1\"}"), 1.0);
+    assert_eq!(
+        value("msgproxy_node_sessions{node=\"node-1\"}"),
+        3.0,
+        "every session on the node, used or not"
+    );
+    assert_eq!(
+        series(&text, "msgproxy_node_max_sessions{node=\"node-1\"}"),
+        None,
+        "no limit, no series"
+    );
     assert_eq!(value("msgproxy_tenant_events{status=\"pending\"}"), 0.0);
     assert_eq!(value("msgproxy_draining"), 0.0);
     assert_eq!(value("msgproxy_database_up"), 1.0);

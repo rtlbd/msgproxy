@@ -1208,6 +1208,7 @@ name = "msgproxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "clap",
  "hex",

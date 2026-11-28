@@ -14,6 +14,11 @@ trusted_proxy_hops = 0
 # (docs/api.md). A private address must be allowed on the node (SSRF_ALLOWED_HOSTS).
 # public_url = "https://msgproxy.internal"
 
+# Seals the API keys of nodes added while msgproxy runs (`msgproxy node add`): 64 hexadecimal
+# characters from `openssl rand -hex 32`. Better given as MSGPROXY_SECRET_KEY than written here.
+# Not needed for the [[nodes]] of this file.
+# secret_key = "…"
+
 # REQUIRED, or set MSGPROXY_DATABASE_URL (which wins).
 database_url = "postgres://msgproxy:change-me@localhost:5432/msgproxy"
 
@@ -101,3 +106,4 @@ base_url = "https://wa-node-1.internal"  # without /api
 api_key = "change-me"                    # OpenWA operator (or admin) key
 webhook_secret = "change-me-to-32-random-hex-chars"  # same secret as the node's webhooks
 timeout_secs = 30
+# max_sessions = 40                      # sessions it should hold; new ones go elsewhere when full

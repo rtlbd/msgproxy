@@ -15,6 +15,8 @@ use crate::metrics::Counter;
 use crate::state::AppState;
 use crate::{events, phone, store};
 
+/// How often an unknown node name in the URL may cause the nodes to be read again.
+const NODE_RELOAD: std::time::Duration = std::time::Duration::from_secs(5);
 const SIGNATURE_HEADER: &str = "x-openwa-signature";
 const IDEMPOTENCY_HEADER: &str = "x-openwa-idempotency-key";
 
@@ -200,7 +202,16 @@ pub async fn openwa_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let Some(node_config) = state.config.node(&node) else {
+    let known = match state.nodes.get(&node) {
+        Some(known) => Some(known),
+        // Perhaps a node another instance added a moment ago: look once more, but not on
+        // every stray request.
+        None => {
+            state.nodes.reload_if_older(&state.db, NODE_RELOAD).await?;
+            state.nodes.get(&node)
+        }
+    };
+    let Some(node_config) = known else {
         return Err(ApiError::NotFound("unknown node"));
     };
     let signature = headers

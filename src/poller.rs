@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::breaker::{self, Circuit};
 use crate::metrics::Counter;
-use crate::openwa::NodeClient;
+use crate::nodes::Node;
 use crate::recovery::{self, RecoveryReport};
 use crate::registration::{self, RegistrationReport};
 use crate::state::AppState;
@@ -37,8 +37,12 @@ pub struct PollReport {
 /// over, this poll is the probe that closes the circuit or keeps it open.
 pub async fn poll_once(state: &AppState, now: OffsetDateTime) -> PollReport {
     let mut report = PollReport::default();
-    for (name, client) in state.nodes.iter() {
-        if let Err(e) = poll_and_record(state, name, client, now, &mut report).await {
+    // Nodes added, changed or removed since the last poll (here or on another instance).
+    if let Err(e) = state.nodes.reload(&state.db).await {
+        tracing::error!(error = %e, "reading the nodes failed; polling the ones already known");
+    }
+    for (name, node) in state.nodes.snapshot().iter() {
+        if let Err(e) = poll_and_record(state, name, node, now, &mut report).await {
             // The database, not the node: nothing can be recorded. The next poll tries again.
             tracing::error!(node = %name, error = %format!("{e:#}"), "recording a poll failed");
         }
@@ -49,10 +53,11 @@ pub async fn poll_once(state: &AppState, now: OffsetDateTime) -> PollReport {
 async fn poll_and_record(
     state: &AppState,
     name: &str,
-    client: &NodeClient,
+    node: &Node,
     now: OffsetDateTime,
     report: &mut PollReport,
 ) -> anyhow::Result<()> {
+    let client = &node.client;
     store::ensure_node(&state.db, name, now).await?;
     if let Some(row) = store::node_row(&state.db, name).await?
         && let Circuit::Open(until) = Circuit::of(&row, now)
@@ -131,7 +136,7 @@ async fn poll_and_record(
     report.recovery.recovered += recovery.recovered;
     report.recovery.abandoned += recovery.abandoned;
 
-    let registration = registration::after_poll(state, name, client, finished).await?;
+    let registration = registration::after_poll(state, node, finished).await?;
     report.registration.created += registration.created;
     report.registration.updated += registration.updated;
     report.registration.unchanged += registration.unchanged;

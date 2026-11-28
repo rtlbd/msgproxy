@@ -34,7 +34,11 @@ make a change pass.
    that could not be opened counts (`SendResult::connect_failed`). An answer or timeout of an
    accepted send is about one session: counting it would let one tenant's broken session stop
    the node for everybody.
-10. **Status change and event are one transaction.** `mark_sent` / `finish` / `apply_receipt`
+10. **A session's row is never deleted.** Deleting a session (`store::retire_session`) keeps
+    the row, unassigned and `gone`: `messages.session_id` is `ON DELETE SET NULL`, and a pinned
+    message whose session became NULL would otherwise look like a message without a pin target.
+    `process` ends such a message `unknown` instead of routing it.
+11. **Status change and event are one transaction.** `mark_sent` / `finish` / `apply_receipt`
     and `events::message_changed` commit together, and only when the lease-fenced update
     applied.
 

@@ -43,6 +43,10 @@ pub struct Config {
     /// msgproxy registers its webhook on every session a tenant uses.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// The key that seals the secrets of nodes defined in the database: 64 hexadecimal
+    /// characters. `MSGPROXY_SECRET_KEY` overrides it. Needed only for `msgproxy node add`.
+    #[serde(default)]
+    pub secret_key: Option<String>,
     /// Reverse proxies in front of msgproxy that append to `X-Forwarded-For`. 0 uses the
     /// connection's address as the client address (audit log).
     #[serde(default)]
@@ -330,6 +334,9 @@ pub struct NodeConfig {
     /// Per-request timeout towards the node, in seconds.
     #[serde(default = "default_node_timeout")]
     pub timeout_secs: u64,
+    /// Sessions the node should hold at most. Not set: no limit known.
+    #[serde(default)]
+    pub max_sessions: Option<i64>,
 }
 
 impl fmt::Debug for NodeConfig {
@@ -340,6 +347,7 @@ impl fmt::Debug for NodeConfig {
             .field("api_key", &"<redacted>")
             .field("webhook_secret", &"<redacted>")
             .field("timeout_secs", &self.timeout_secs)
+            .field("max_sessions", &self.max_sessions)
             .finish()
     }
 }
@@ -363,6 +371,10 @@ impl fmt::Debug for Config {
             .field("metrics", &self.metrics)
             .field("registration", &self.registration)
             .field("public_url", &self.public_url)
+            .field(
+                "secret_key",
+                &self.secret_key.as_ref().map(|_| "<redacted>"),
+            )
             .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field("nodes", &self.nodes)
             .finish()
@@ -411,6 +423,11 @@ impl Config {
             && !url.is_empty()
         {
             config.database_url = Some(url);
+        }
+        if let Ok(key) = std::env::var("MSGPROXY_SECRET_KEY")
+            && !key.is_empty()
+        {
+            config.secret_key = Some(key);
         }
         config.validate()?;
         Ok(config)
@@ -555,48 +572,26 @@ impl Config {
                 );
             }
         }
+        if let Some(key) = &self.secret_key
+            && crate::secrets::SecretKey::from_hex(key).is_err()
+        {
+            return bad(
+                "secret_key (or MSGPROXY_SECRET_KEY) must be 64 hexadecimal characters: \
+                 generate one with `openssl rand -hex 32`"
+                    .into(),
+            );
+        }
         if self.trusted_proxy_hops > 16 {
             return bad("trusted_proxy_hops must be 0..=16".into());
         }
 
         let mut names = HashSet::new();
         for node in &self.nodes {
-            if !is_slug(&node.name) {
-                return bad(format!(
-                    "node name {:?} must match [a-z0-9][a-z0-9-]{{0,62}}",
-                    node.name
-                ));
-            }
             if !names.insert(node.name.as_str()) {
                 return bad(format!("node name {:?} is used twice", node.name));
             }
-            let url = node.base_url.trim_end_matches('/');
-            if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() < 10 {
-                return bad(format!(
-                    "node {:?}: base_url must be an http(s) URL",
-                    node.name
-                ));
-            }
-            if url.ends_with("/api") {
-                return bad(format!(
-                    "node {:?}: base_url must not end with /api",
-                    node.name
-                ));
-            }
-            if node.api_key.trim().is_empty() {
-                return bad(format!("node {:?}: api_key is empty", node.name));
-            }
-            if node.webhook_secret.len() < 16 {
-                return bad(format!(
-                    "node {:?}: webhook_secret must be at least 16 characters",
-                    node.name
-                ));
-            }
-            if node.timeout_secs == 0 || node.timeout_secs + 5 > d.lease_secs {
-                return bad(format!(
-                    "node {:?}: timeout_secs must be > 0 and at least 5 s below dispatcher.lease_secs",
-                    node.name
-                ));
+            if let Err(reason) = check_node(node, d.lease_secs) {
+                return bad(reason);
             }
         }
         Ok(())
@@ -605,6 +600,51 @@ impl Config {
     pub fn node(&self, name: &str) -> Option<&NodeConfig> {
         self.nodes.iter().find(|n| n.name == name)
     }
+}
+
+/// Checks one node's definition, from the configuration file or for the database.
+pub fn check_node(node: &NodeConfig, lease_secs: u64) -> Result<(), String> {
+    if !is_slug(&node.name) {
+        return Err(format!(
+            "node name {:?} must match [a-z0-9][a-z0-9-]{{0,62}}",
+            node.name
+        ));
+    }
+    let url = node.base_url.trim_end_matches('/');
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() < 10 {
+        return Err(format!(
+            "node {:?}: base_url must be an http(s) URL",
+            node.name
+        ));
+    }
+    if url.ends_with("/api") {
+        return Err(format!(
+            "node {:?}: base_url must not end with /api",
+            node.name
+        ));
+    }
+    if node.api_key.trim().is_empty() {
+        return Err(format!("node {:?}: api_key is empty", node.name));
+    }
+    if node.webhook_secret.len() < 16 {
+        return Err(format!(
+            "node {:?}: webhook_secret must be at least 16 characters",
+            node.name
+        ));
+    }
+    if node.max_sessions.is_some_and(|max| max < 1) {
+        return Err(format!(
+            "node {:?}: max_sessions must be at least 1",
+            node.name
+        ));
+    }
+    if node.timeout_secs == 0 || node.timeout_secs + 5 > lease_secs {
+        return Err(format!(
+            "node {:?}: timeout_secs must be > 0 and at least 5 s below dispatcher.lease_secs",
+            node.name
+        ));
+    }
+    Ok(())
 }
 
 /// `[a-z0-9][a-z0-9-]{0,62}`: tenant, pool and node names.
@@ -712,6 +752,11 @@ mod tests {
                 "registration recheck",
                 format!("{MINIMAL}\n[registration]\nrecheck_secs = 5\n"),
             ),
+            ("secret key", format!("secret_key = \"not-hex\"\n{MINIMAL}")),
+            (
+                "node capacity",
+                format!("{MINIMAL}        max_sessions = 0\n"),
+            ),
             (
                 "metrics token",
                 format!("{MINIMAL}\n[metrics]\ntoken = \"short\"\n"),
@@ -795,6 +840,14 @@ mod tests {
         assert_eq!(c.trusted_proxy_hops, d.trusted_proxy_hops);
         assert!(c.metrics.token.is_none(), "metrics are off in the example");
         assert!(c.public_url.is_none(), "so is webhook registration");
+        assert!(c.secret_key.is_none());
+        let keyed =
+            Config::parse(&format!("secret_key = \"{}\"\n{MINIMAL}", "ab".repeat(32))).unwrap();
+        keyed.validate().unwrap();
+        assert!(
+            !format!("{keyed:?}").contains("abab"),
+            "the key is not shown"
+        );
         assert_eq!(
             format!("{:?}", c.registration),
             format!("{:?}", d.registration)

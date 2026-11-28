@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 hex = "0.4.3"

@@ -29,7 +29,7 @@ use crate::store::{
     self, AcceptLimits, Acceptance, Accepted, AuditFilter, AuditRow, DeliveryRow, EndpointRow,
     EventFilter, EventRow, MessageView, NewMessage, QuotaPeriod, ReplayFilter,
 };
-use crate::{events, hooks, phone, quota, webhooks};
+use crate::{events, hooks, phone, provisioning, quota, webhooks};
 
 /// Largest request body accepted.
 pub const BODY_LIMIT: usize = 64 * 1024;
@@ -38,7 +38,7 @@ pub const HOOK_BODY_LIMIT: usize = 1024 * 1024;
 /// Longest text, in characters (OpenWA's limit for `send-text`).
 pub const TEXT_MAX_CHARS: usize = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_POOL: &str = "default";
+pub const DEFAULT_POOL: &str = "default";
 
 /// Most records or events one page returns, and how many when `limit` is not given.
 const PAGE_MAX: i64 = 100;
@@ -51,7 +51,20 @@ pub fn router(state: AppState) -> Router {
     let tenant_routes = Router::new()
         .route("/v1/messages", post(send_message))
         .route("/v1/messages/{id}", get(get_message))
-        .route("/v1/sessions", get(list_sessions))
+        .route(
+            "/v1/sessions",
+            get(list_sessions).post(provisioning::create_session),
+        )
+        .route(
+            "/v1/sessions/{id}",
+            get(provisioning::get_session).delete(provisioning::delete_session),
+        )
+        .route("/v1/sessions/{id}/start", post(provisioning::start_session))
+        .route("/v1/sessions/{id}/qr", get(provisioning::session_qr))
+        .route(
+            "/v1/sessions/{id}/pairing-code",
+            post(provisioning::pairing_code),
+        )
         .route("/v1/usage", get(get_usage))
         .route(
             "/v1/webhook",
@@ -223,7 +236,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
 
 /// The error for a JSON body that could not be taken: too large is `413`, anything else
 /// (not JSON, a missing or unknown field) is `422 invalid_body`.
-fn bad_body(rejection: JsonRejection) -> ApiError {
+pub fn bad_body(rejection: JsonRejection) -> ApiError {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         ApiError::TooLarge { limit: BODY_LIMIT }
     } else {
@@ -432,6 +445,8 @@ pub struct SessionResponse {
     /// msgproxy's webhook is registered on the node for this session: receipts and inbound
     /// messages arrive. `false` when msgproxy does not register it itself, or could not yet.
     pub webhook_registered: bool,
+    /// The tenant created the session through the API and may link, restart and delete it.
+    pub self_service: bool,
     pub consecutive_failures: i32,
     pub sent_last_minute: i64,
     pub sent_last_day: i64,
@@ -445,6 +460,36 @@ pub struct SessionResponse {
     pub last_success_at: Option<OffsetDateTime>,
 }
 
+impl SessionResponse {
+    /// A session as the tenant sees it, with its health as of `now`.
+    pub fn new(state: &AppState, row: store::SessionRow, now: OffsetDateTime) -> Self {
+        let a = assess_session(state, &row, now);
+        Self {
+            id: row.id,
+            node: row.node,
+            remote_id: row.remote_id,
+            pool: row.pool,
+            name: row.name,
+            phone: row.phone,
+            status: row.status,
+            engine_loaded: row.engine_loaded,
+            eligible: a.eligible,
+            score: a.score,
+            reasons: a.reasons,
+            recovering: row.recovery_started_at.is_some(),
+            webhook_registered: row.hook_checked_at.is_some() && row.hook_error.is_none(),
+            self_service: row.self_service,
+            consecutive_failures: row.consecutive_failures,
+            sent_last_minute: row.sent_last_minute,
+            sent_last_day: row.sent_last_day,
+            cooldown_until: row.cooldown_until.filter(|until| *until > now),
+            last_active_at: row.last_active_at,
+            last_seen_at: row.last_seen_at,
+            last_success_at: row.last_success_at,
+        }
+    }
+}
+
 async fn list_sessions(
     State(state): State<AppState>,
     tenant: Tenant,
@@ -453,31 +498,7 @@ async fn list_sessions(
     let rows = store::tenant_sessions(&state.db, now, tenant.tenant_id).await?;
     let sessions: Vec<SessionResponse> = rows
         .into_iter()
-        .map(|row| {
-            let a = assess_session(&state, &row, now);
-            SessionResponse {
-                id: row.id,
-                node: row.node,
-                remote_id: row.remote_id,
-                pool: row.pool,
-                name: row.name,
-                phone: row.phone,
-                status: row.status,
-                engine_loaded: row.engine_loaded,
-                eligible: a.eligible,
-                score: a.score,
-                reasons: a.reasons,
-                recovering: row.recovery_started_at.is_some(),
-                webhook_registered: row.hook_checked_at.is_some() && row.hook_error.is_none(),
-                consecutive_failures: row.consecutive_failures,
-                sent_last_minute: row.sent_last_minute,
-                sent_last_day: row.sent_last_day,
-                cooldown_until: row.cooldown_until.filter(|until| *until > now),
-                last_active_at: row.last_active_at,
-                last_seen_at: row.last_seen_at,
-                last_success_at: row.last_success_at,
-            }
-        })
+        .map(|row| SessionResponse::new(&state, row, now))
         .collect();
     Ok(Json(json!({ "sessions": sessions })))
 }
@@ -506,6 +527,10 @@ async fn get_usage(
     )
     .await?;
     let waiting = store::waiting_count(&state.db, tenant.tenant_id).await?;
+    let sessions = {
+        let mut conn = state.db.acquire().await?;
+        store::tenant_session_count(&mut conn, tenant.tenant_id).await?
+    };
     let plan = &tenant.plan;
     Ok(Json(json!({
         "plan": plan.name,
@@ -526,6 +551,7 @@ async fn get_usage(
             },
         },
         "queue": { "waiting": waiting, "limit": plan.max_queued },
+        "sessions": { "used": sessions, "limit": plan.max_sessions },
     })))
 }
 
