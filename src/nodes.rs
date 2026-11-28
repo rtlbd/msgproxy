@@ -175,7 +175,12 @@ impl NodeRegistry {
         };
         let open = |field: &str, sealed: &[u8]| {
             key.open(&seal_context(&row.name, field, base_url), sealed)
-                .map_err(|_| format!("its {field} does not open with MSGPROXY_SECRET_KEY"))
+                .map_err(|_| {
+                    format!(
+                        "its {field} does not open: MSGPROXY_SECRET_KEY is not the key it was \
+                         sealed with, or its address was changed outside `node add --replace`"
+                    )
+                })
         };
         let timeout_secs = u64::try_from(timeout_secs).unwrap_or(0);
         if timeout_secs == 0 || timeout_secs + 5 > self.lease_secs {
