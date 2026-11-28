@@ -20,9 +20,10 @@ use crate::api::{DEFAULT_POOL, SessionResponse, bad_body};
 use crate::audit::{self, Record};
 use crate::auth::{RequestContext, Tenant};
 use crate::breaker::{self, Circuit};
+use crate::config::Provider;
 use crate::error::ApiError;
 use crate::nodes::Node;
-use crate::openwa::{NodeError, RemoteSession};
+use crate::openwa::{NodeClient, NodeError, RemoteSession};
 use crate::placement::{self, NodeLoad};
 use crate::state::AppState;
 use crate::store::{self, Provision, SessionRow};
@@ -66,6 +67,9 @@ async fn node_loads(state: &AppState, now: OffsetDateTime) -> sqlx::Result<Vec<N
         .nodes
         .snapshot()
         .values()
+        // Sessions are created on gateways. A business account's phone numbers are added at
+        // Meta, not by msgproxy.
+        .filter(|node| node.provider == Provider::OpenWa)
         .map(|node| NodeLoad {
             name: node.name.clone(),
             sessions: counts
@@ -136,6 +140,16 @@ pub async fn create_session(
     }
 }
 
+/// The gateway API of a session's node, for what only a gateway's sessions have: being
+/// created, linked, started and deleted.
+fn gateway(node: &Node) -> Result<&NodeClient, ApiError> {
+    node.openwa().ok_or(ApiError::Forbidden {
+        code: "not_self_service",
+        message: "this session is a phone number of the official API, managed at the provider"
+            .to_owned(),
+    })
+}
+
 /// Chooses a node and records the creation, with the tenant's limit and the node's capacity
 /// checked under locks. Nothing is held once this returns: the node is asked afterwards.
 async fn reserve(
@@ -149,7 +163,7 @@ async fn reserve(
         let Some(name) = placement::place(&loads).map(|load| load.name.clone()) else {
             return Err(no_node());
         };
-        let Some(node) = state.nodes.get(&name) else {
+        let Some(node) = state.nodes.get(&name).filter(|n| n.openwa().is_some()) else {
             return Err(no_node());
         };
         let mut tx = state.db.begin().await?;
@@ -195,9 +209,15 @@ async fn reserve(
 /// The node did not create the session, or what it created is to be thrown away: makes sure of
 /// it and forgets the creation. When the node cannot be made to delete it now, the creation
 /// is left as given up, and the poller deletes the session.
-async fn discard(state: &AppState, node: &Node, provision: &Provision, remote_id: Option<&str>) {
+async fn discard(
+    state: &AppState,
+    node: &Node,
+    client: &NodeClient,
+    provision: &Provision,
+    remote_id: Option<&str>,
+) {
     let deleted = match remote_id {
-        Some(remote_id) => match node.client.delete_session(remote_id).await {
+        Some(remote_id) => match client.delete_session(remote_id).await {
             Ok(()) => true,
             Err(e) => {
                 tracing::error!(node = %node.name, session = %remote_id, error = %e,
@@ -269,8 +289,10 @@ async fn create(
     pool: &str,
 ) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
     let (node, provision) = reserve(state, tenant, pool).await?;
+    // `reserve` only chooses gateways.
+    let client = gateway(&node)?;
 
-    let remote = match node.client.create_session(&provision.remote_name).await {
+    let remote = match client.create_session(&provision.remote_name).await {
         Ok(remote) => remote,
         Err(e) => {
             // Only a connection that was never made, or the node saying no, proves that
@@ -291,7 +313,7 @@ async fn create(
         }
     };
     let Some(remote) = remote.storable() else {
-        discard(state, &node, &provision, Some(&remote.id)).await;
+        discard(state, &node, client, &provision, Some(&remote.id)).await;
         return Err(anyhow::anyhow!("the node returned a session id that cannot be stored").into());
     };
 
@@ -300,7 +322,7 @@ async fn create(
         Ok(None) => {
             // The node took so long that the creation was given up. The session is deleted
             // here if the poller has not done so yet.
-            discard(state, &node, &provision, Some(&remote.id)).await;
+            discard(state, &node, client, &provision, Some(&remote.id)).await;
             return Err(ApiError::Unavailable {
                 code: "node_unavailable",
                 message: "the node did not answer in time".to_owned(),
@@ -309,15 +331,15 @@ async fn create(
         Err(e) => {
             // The session exists on the node but msgproxy has no record of it: take it away
             // again rather than leave an engine nobody owns.
-            discard(state, &node, &provision, Some(&remote.id)).await;
+            discard(state, &node, client, &provision, Some(&remote.id)).await;
             return Err(e);
         }
     };
 
     // Start it, so that a QR or pairing code can be asked for. If that fails the session
     // exists all the same, and `POST …/start` tries again.
-    match node.client.start_session(&remote.id).await {
-        Ok(()) => refresh(state, &node, &remote.id).await,
+    match client.start_session(&remote.id).await {
+        Ok(()) => refresh(state, &node, client, &remote.id).await,
         Err(e) => {
             tracing::warn!(node = %node.name, session = %remote.id, error = %e,
                 "a new session could not be started");
@@ -333,8 +355,8 @@ async fn create(
 }
 
 /// Stores what the node says about one session now, instead of waiting for the next poll.
-async fn refresh(state: &AppState, node: &Node, remote_id: &str) {
-    let Ok(remote) = node.client.get_session(remote_id).await else {
+async fn refresh(state: &AppState, node: &Node, client: &NodeClient, remote_id: &str) {
+    let Ok(remote) = client.get_session(remote_id).await else {
         return;
     };
     let Some(remote) = remote.storable() else {
@@ -407,7 +429,8 @@ pub async fn start_session(
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Result<Json<SessionResponse>, ApiError> {
     let (row, node) = manageable(&state, &tenant, id).await?;
-    match node.client.start_session(&row.remote_id).await {
+    let client = gateway(&node)?;
+    match client.start_session(&row.remote_id).await {
         Ok(()) => {}
         Err(e) if e.status() == Some(400) => {
             return Err(ApiError::conflict(
@@ -429,7 +452,7 @@ pub async fn start_session(
     }
     .write(&state.db)
     .await?;
-    refresh(&state, &node, &row.remote_id).await;
+    refresh(&state, &node, client, &row.remote_id).await;
     let now = OffsetDateTime::now_utc();
     let row = store::tenant_session(&state.db, now, tenant.tenant_id, row.id)
         .await?
@@ -444,7 +467,7 @@ pub async fn session_qr(
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (row, node) = manageable(&state, &tenant, id).await?;
-    match node.client.qr_code(&row.remote_id).await {
+    match gateway(&node)?.qr_code(&row.remote_id).await {
         Ok(qr) => Ok(Json(json!({ "qr_code": qr.qr_code, "status": qr.status }))),
         Err(e) if e.status() == Some(400) => Err(ApiError::conflict(
             "qr_not_available",
@@ -479,7 +502,7 @@ pub async fn pairing_code(
         ));
     };
     let (row, node) = manageable(&state, &tenant, id).await?;
-    match node.client.pairing_code(&row.remote_id, &number).await {
+    match gateway(&node)?.pairing_code(&row.remote_id, &number).await {
         Ok(pairing) => {
             // Who asked to link which number is worth keeping; the code itself is not.
             Record {
@@ -526,7 +549,7 @@ pub async fn delete_session(
     // On the node first: only a session that is really gone there is given up here.
     let deleted_on_node = match state.nodes.get(&row.node) {
         Some(node) => {
-            match node.client.delete_session(&row.remote_id).await {
+            match gateway(&node)?.delete_session(&row.remote_id).await {
                 Ok(()) => {}
                 Err(e) if e.status() == Some(409) => {
                     return Err(ApiError::conflict(
@@ -595,6 +618,7 @@ fn creation_grace(node: &Node) -> time::Duration {
 pub async fn after_poll(
     state: &AppState,
     node: &Node,
+    client: &NodeClient,
     listed: &[RemoteSession],
     now: OffsetDateTime,
 ) -> anyhow::Result<CleanupReport> {
@@ -608,7 +632,7 @@ pub async fn after_poll(
             .iter()
             .find(|s| s.name.as_deref() == Some(provision.remote_name.as_str()));
         match on_node {
-            Some(session) => match node.client.delete_session(&session.id).await {
+            Some(session) => match client.delete_session(&session.id).await {
                 Ok(()) => {
                     store::drop_provision(&state.db, provision.id).await?;
                     report.orphans_removed += 1;
@@ -647,7 +671,7 @@ pub async fn after_poll(
     }
 
     for (id, remote_id) in store::sessions_to_delete(&state.db, name, DELETES_PER_POLL).await? {
-        match node.client.delete_session(&remote_id).await {
+        match client.delete_session(&remote_id).await {
             Ok(()) => {
                 store::session_deleted_on_node(&state.db, id, now).await?;
                 report.deleted += 1;

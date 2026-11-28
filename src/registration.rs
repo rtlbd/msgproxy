@@ -189,13 +189,13 @@ async fn sync_one(
 pub async fn after_poll(
     state: &AppState,
     node: &Node,
+    client: &NodeClient,
     now: OffsetDateTime,
 ) -> anyhow::Result<RegistrationReport> {
     let mut report = RegistrationReport::default();
     let Some(spec) = spec(&state.config, &node.name, &node.webhook_secret) else {
         return Ok(report);
     };
-    let client = &node.client;
     let wanted = fingerprint(&spec, &node.fingerprint_key);
     let node = node.name.as_str();
     let config = &state.config.registration;

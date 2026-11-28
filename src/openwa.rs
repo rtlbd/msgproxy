@@ -44,6 +44,10 @@ pub struct RemoteSession {
     pub last_active: Option<OffsetDateTime>,
     #[serde(default)]
     pub restriction: Option<RemoteRestriction>,
+    /// The provider's rating of the number's standing, where it has one. OpenWA has none; the
+    /// Cloud API's is `green`, `yellow` or `red`.
+    #[serde(skip)]
+    pub quality: Option<String>,
 }
 
 impl RemoteSession {
@@ -66,6 +70,7 @@ impl RemoteSession {
                 kind: clean(&r.kind),
                 expires_at: r.expires_at,
             }),
+            quality: self.quality.as_ref().map(clean),
         })
     }
 }
@@ -141,6 +146,10 @@ pub enum NodeError {
     },
     #[error("node {node}: invalid response: {detail}")]
     Invalid { node: String, detail: String },
+    /// The node was asked too often and refused to answer for now (a rate limit of the Cloud
+    /// API's management calls). It says nothing about the node's health.
+    #[error("node {node}: asked too often: {detail}")]
+    Throttled { node: String, detail: String },
 }
 
 /// The class of a node's answer to a send. Decides what the dispatcher may do next.
@@ -206,6 +215,7 @@ impl NodeError {
             NodeError::Transport { .. } => "the request to the node failed".to_owned(),
             NodeError::Status { status, .. } => format!("the node answered HTTP {status}"),
             NodeError::Invalid { .. } => "the node's answer could not be read".to_owned(),
+            NodeError::Throttled { .. } => "the node is being asked too often".to_owned(),
         }
     }
 }
@@ -890,9 +900,13 @@ mod tests {
     fn urls_are_built_under_base_path_and_encoded() {
         let cfg = NodeConfig {
             name: "n".into(),
+            provider: crate::config::Provider::OpenWa,
             base_url: "https://wa.example.com/gw/".into(),
             api_key: "k".into(),
             webhook_secret: "0123456789abcdef".into(),
+            account_id: None,
+            verify_token: None,
+            api_version: None,
             timeout_secs: 5,
             max_sessions: None,
         };

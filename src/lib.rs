@@ -15,6 +15,8 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod hooks;
+pub mod meta;
+pub mod meta_hooks;
 pub mod metrics;
 pub mod nodes;
 pub mod openwa;

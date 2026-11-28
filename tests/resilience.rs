@@ -889,7 +889,7 @@ async fn an_attempt_is_only_spent_on_a_start_request_that_was_made(db: PgPool) {
     // The node disappears between the poll and the first start request.
     gone.stop().await;
     let node = h.state.nodes.get("node-2").unwrap();
-    let client = &node.client;
+    let client = node.openwa().expect("a gateway node");
     let now = OffsetDateTime::now_utc();
     let report = msgproxy::recovery::after_poll(&h.state, "node-2", client, Vec::new(), now)
         .await

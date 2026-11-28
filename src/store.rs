@@ -254,6 +254,8 @@ pub struct SessionRow {
     /// When msgproxy's webhook was last found in order on the node, and the last error.
     pub hook_checked_at: Option<OffsetDateTime>,
     pub hook_error: Option<String>,
+    /// The provider's rating of the number, where it has one (`green`, `yellow`, `red`).
+    pub quality: Option<String>,
     pub sent_last_minute: i64,
     pub sent_last_day: i64,
     /// The node's circuit breaker is open: nothing may be sent through it.
@@ -261,20 +263,25 @@ pub struct SessionRow {
 }
 
 /// Columns of [`SessionRow`]; `$1` is `now` for the send counts. Attempts that may have reached
-/// WhatsApp (`sent`, `ambiguous`, `unknown`) count against the budget.
+/// WhatsApp (`sent`, `ambiguous`, `unknown`) count against the budget. The day's count is not
+/// taken for a Cloud API number: msgproxy sets no daily budget of its own there (Meta's
+/// messaging limits apply), and counting a day of a high-volume number for every message it
+/// routes would cost more than the sending.
 macro_rules! session_select {
     () => {
         "SELECT s.id, s.node, s.remote_id, s.tenant_id, s.pool, s.name, s.phone, s.status, \
                 s.engine_loaded, s.restriction_kind, s.restriction_expires_at, s.last_active_at, \
                 s.last_seen_at, s.last_success_at, s.last_used_at, s.consecutive_failures, \
                 s.cooldown_until, s.recovery_started_at, s.self_service, s.hook_checked_at, \
-                s.hook_error, \
+                s.hook_error, s.quality, \
                 (SELECT count(*) FROM message_attempts a \
                   WHERE a.session_id = s.id AND a.outcome IN ('sent', 'ambiguous', 'unknown') \
                     AND a.started_at > $1 - interval '1 minute') AS sent_last_minute, \
                 (SELECT count(*) FROM message_attempts a \
                   WHERE a.session_id = s.id AND a.outcome IN ('sent', 'ambiguous', 'unknown') \
-                    AND a.started_at > $1 - interval '1 day') AS sent_last_day, \
+                    AND a.started_at > $1 - interval '1 day' \
+                    AND n.provider IS DISTINCT FROM 'meta-cloud') \
+                    AS sent_last_day, \
                 (n.circuit_opened_at IS NOT NULL) AS node_circuit_open \
          FROM sessions s LEFT JOIN nodes n ON n.name = s.node "
     };
@@ -394,10 +401,11 @@ async fn put_remote_session(
     sqlx::query(
         "INSERT INTO sessions (id, node, remote_id, name, phone, status, engine_loaded, \
                                restriction_kind, restriction_expires_at, last_active_at, \
-                               last_seen_at, created_at, updated_at, last_ready_at) \
+                               last_seen_at, created_at, updated_at, last_ready_at, quality) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $11, \
-                 CASE WHEN $12 AND $6 = 'ready' AND $7 THEN $11 END) \
+                 CASE WHEN $12 AND $6 = 'ready' AND $7 THEN $11 END, $13) \
          ON CONFLICT (node, remote_id) DO UPDATE SET \
+             quality = EXCLUDED.quality, \
              name = EXCLUDED.name, phone = EXCLUDED.phone, status = EXCLUDED.status, \
              engine_loaded = EXCLUDED.engine_loaded, \
              restriction_kind = EXCLUDED.restriction_kind, \
@@ -418,9 +426,28 @@ async fn put_remote_session(
     .bind(s.last_active)
     .bind(now)
     .bind(from_poll)
+    .bind(s.quality.as_deref())
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// The node could not be asked right now for a reason that is not its fault: its sessions
+/// count as seen, with what was last known of them.
+pub async fn touch_node_sessions(
+    db: &PgPool,
+    node: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE sessions SET last_seen_at = GREATEST(last_seen_at, $2) \
+          WHERE node = $1 AND status <> 'gone' AND last_seen_at IS NOT NULL",
+    )
+    .bind(node)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected())
 }
 
 /// Marks the node's sessions that were not in its latest list (seen before `now`) as `gone`.
@@ -628,7 +655,10 @@ pub struct NewMessage<'a> {
     pub idempotency_key: Option<&'a str>,
     pub request_hash: &'a [u8],
     pub recipient: &'a str,
+    /// The text; empty for a template.
     pub body: &'a str,
+    /// The message template (`name`, `language`, `components`), when the message is one.
+    pub template: Option<&'a serde_json::Value>,
     pub pool: &'a str,
     pub requested_session_id: Option<Uuid>,
     pub now: OffsetDateTime,
@@ -709,8 +739,8 @@ pub async fn accept_message(db: &PgPool, a: &Acceptance<'_>) -> sqlx::Result<Acc
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO messages (id, tenant_id, api_key_id, idempotency_key, request_hash, \
                                recipient, body, pool, requested_session_id, status, \
-                               next_attempt_at, created_at, updated_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $10, $10, $11) \
+                               next_attempt_at, created_at, updated_at, expires_at, template) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $10, $10, $11, $12) \
          ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING id",
     )
     .bind(m.id)
@@ -724,6 +754,7 @@ pub async fn accept_message(db: &PgPool, a: &Acceptance<'_>) -> sqlx::Result<Acc
     .bind(m.requested_session_id)
     .bind(m.now)
     .bind(m.expires_at)
+    .bind(m.template.map(sqlx::types::Json))
     .fetch_optional(&mut *tx)
     .await?;
     if inserted.is_none() {
@@ -836,6 +867,8 @@ pub struct MessageView {
     pub provider_message_id: Option<String>,
     pub last_error: Option<String>,
     pub idempotency_key: Option<String>,
+    /// The name of the message template, when the message is one.
+    pub template: Option<String>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub sent_at: Option<OffsetDateTime>,
@@ -850,6 +883,7 @@ pub async fn message_view(
     sqlx::query_as(
         "SELECT m.id, m.status, m.recipient, m.pool, m.session_id, s.phone AS session_phone, \
                 m.attempts, m.provider_message_id, m.last_error, m.idempotency_key, \
+                m.template ->> 'name' AS template, \
                 m.created_at, m.updated_at, m.sent_at, m.expires_at \
          FROM messages m LEFT JOIN sessions s ON s.id = m.session_id \
          WHERE m.tenant_id = $1 AND m.id = $2",
@@ -868,6 +902,8 @@ pub struct Claimed {
     pub tenant_id: Uuid,
     pub recipient: String,
     pub body: String,
+    /// The message template, when the message is one and not a text.
+    pub template: Option<sqlx::types::Json<serde_json::Value>>,
     pub pool: String,
     pub requested_session_id: Option<Uuid>,
     pub session_id: Option<Uuid>,
@@ -914,7 +950,7 @@ pub const CLAIM_MESSAGES_SQL: &str = "WITH candidates AS ( \
             SET status = 'sending', locked_until = $2, lease_id = gen_random_uuid(), \
                 updated_at = $1 \
            FROM due WHERE m.id = due.id \
-         RETURNING m.id, m.lease_id, m.tenant_id, m.recipient, m.body, m.pool, \
+         RETURNING m.id, m.lease_id, m.tenant_id, m.recipient, m.body, m.template, m.pool, \
                    m.requested_session_id, m.session_id, m.pinned, m.attempts, m.expires_at, \
                    due.prev_status";
 
@@ -1417,13 +1453,48 @@ macro_rules! node_columns {
     };
 }
 
-pub async fn ensure_node(db: &PgPool, name: &str, now: OffsetDateTime) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO nodes (name, updated_at) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-        .bind(name)
-        .bind(now)
-        .execute(db)
-        .await?;
+/// Makes sure the node has a row, and that the row names the node's provider. (A node of the
+/// configuration file is defined there; its row is its health record, and the provider is
+/// kept on it for the queries that need it.)
+pub async fn ensure_node(
+    db: &PgPool,
+    name: &str,
+    provider: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO nodes (name, provider, updated_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (name) DO UPDATE SET provider = EXCLUDED.provider \
+          WHERE nodes.provider <> EXCLUDED.provider AND NOT nodes.managed",
+    )
+    .bind(name)
+    .bind(provider)
+    .bind(now)
+    .execute(db)
+    .await?;
     Ok(())
+}
+
+/// Takes the turn to read a node's sessions, for a node that may only be asked every so
+/// often: `true` when nobody set out to read it since `not_since`. All instances share the
+/// one reading.
+pub async fn claim_node_poll(
+    db: &PgPool,
+    name: &str,
+    now: OffsetDateTime,
+    not_since: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE nodes SET poll_claimed_at = $2 \
+          WHERE name = $1 AND (poll_claimed_at IS NULL OR poll_claimed_at <= $3)",
+    )
+    .bind(name)
+    .bind(now)
+    .bind(not_since)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 pub async fn node_row(db: &PgPool, name: &str) -> sqlx::Result<Option<NodeRow>> {
@@ -1586,9 +1657,13 @@ pub async fn reset_node(
 pub struct NodeDefinition {
     pub name: String,
     pub managed: bool,
+    pub provider: String,
     pub base_url: Option<String>,
     pub api_key_sealed: Option<Vec<u8>>,
     pub webhook_secret_sealed: Option<Vec<u8>>,
+    pub account_id: Option<String>,
+    pub api_version: Option<String>,
+    pub verify_token_sealed: Option<Vec<u8>>,
     pub timeout_secs: Option<i32>,
     pub max_sessions: Option<i32>,
     pub enabled: bool,
@@ -1596,8 +1671,8 @@ pub struct NodeDefinition {
 
 pub async fn node_definitions(db: &PgPool) -> sqlx::Result<Vec<NodeDefinition>> {
     sqlx::query_as(
-        "SELECT name, managed, base_url, api_key_sealed, webhook_secret_sealed, timeout_secs, \
-                max_sessions, enabled \
+        "SELECT name, managed, provider, base_url, api_key_sealed, webhook_secret_sealed, \
+                account_id, api_version, verify_token_sealed, timeout_secs, max_sessions, enabled \
            FROM nodes ORDER BY name",
     )
     .fetch_all(db)
@@ -1607,9 +1682,15 @@ pub async fn node_definitions(db: &PgPool) -> sqlx::Result<Vec<NodeDefinition>> 
 /// A node to define in the database. The secrets are already sealed.
 pub struct ManagedNode<'a> {
     pub name: &'a str,
+    /// `openwa` or `meta-cloud` ([`crate::config::Provider::as_str`]).
+    pub provider: &'a str,
     pub base_url: &'a str,
     pub api_key_sealed: &'a [u8],
     pub webhook_secret_sealed: &'a [u8],
+    /// meta-cloud only.
+    pub account_id: Option<&'a str>,
+    pub api_version: Option<&'a str>,
+    pub verify_token_sealed: Option<&'a [u8]>,
     pub timeout_secs: i32,
     pub max_sessions: Option<i32>,
 }
@@ -1624,14 +1705,17 @@ pub async fn put_managed_node(
     // `xmax = 0` holds for a row this statement inserted, not for one it updated.
     sqlx::query_scalar(
         "INSERT INTO nodes (name, managed, base_url, api_key_sealed, webhook_secret_sealed, \
-                            timeout_secs, max_sessions, updated_at) \
-         VALUES ($1, true, $2, $3, $4, $5, $6, $7) \
+                            timeout_secs, max_sessions, updated_at, provider, account_id, \
+                            api_version, verify_token_sealed) \
+         VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
          ON CONFLICT (name) DO UPDATE SET \
              managed = true, base_url = EXCLUDED.base_url, \
              api_key_sealed = EXCLUDED.api_key_sealed, \
              webhook_secret_sealed = EXCLUDED.webhook_secret_sealed, \
              timeout_secs = EXCLUDED.timeout_secs, max_sessions = EXCLUDED.max_sessions, \
-             updated_at = EXCLUDED.updated_at \
+             updated_at = EXCLUDED.updated_at, provider = EXCLUDED.provider, \
+             account_id = EXCLUDED.account_id, api_version = EXCLUDED.api_version, \
+             verify_token_sealed = EXCLUDED.verify_token_sealed \
          RETURNING (xmax = 0) AND true",
     )
     .bind(node.name)
@@ -1641,6 +1725,10 @@ pub async fn put_managed_node(
     .bind(node.timeout_secs)
     .bind(node.max_sessions)
     .bind(now)
+    .bind(node.provider)
+    .bind(node.account_id)
+    .bind(node.api_version)
+    .bind(node.verify_token_sealed)
     .fetch_one(db)
     .await
 }
@@ -2452,6 +2540,74 @@ pub async fn event_deliveries(db: &PgPool, event_id: Uuid) -> sqlx::Result<Vec<D
     )
     .bind(event_id)
     .fetch_all(db)
+    .await
+}
+
+/// What a provider's webhook says became of a message sent through one of its numbers.
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderStatus<'a> {
+    pub node: &'a str,
+    pub remote_session_id: &'a str,
+    /// The provider's id of the message.
+    pub provider_message_id: &'a str,
+    /// msgproxy's own id of the message, when the webhook carries it back (it was sent along
+    /// as `biz_opaque_callback_data`).
+    pub message_id: Option<Uuid>,
+    /// `sent`, `delivered`, `read` or `failed`.
+    pub status: &'a str,
+    /// Why, for `failed`.
+    pub error: Option<&'a str>,
+}
+
+/// Applies a status from a provider's webhook. Returns `(tenant, message)` of what moved.
+///
+/// A message is found in two ways:
+///
+/// - by the provider's id, once msgproxy has it. Then the status only moves the message
+///   forward: `sent → delivered → read`, `failed` only from `sent`.
+/// - by msgproxy's own id, while the provider's id is not known: the answer to the send never
+///   arrived (the message is pinned, or ended `unknown`), or has not been recorded yet (it is
+///   still `sending`). The webhook is then the answer: the message takes the status and the
+///   provider's id. A worker that still holds the message loses its lease, so it records
+///   nothing over this.
+///
+/// Either way the message must have gone through this very session.
+pub async fn apply_provider_status(
+    tx: &mut Transaction<'_, Postgres>,
+    s: &ProviderStatus<'_>,
+    now: OffsetDateTime,
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    let from: &[&str] = match s.status {
+        "delivered" | "failed" => &["sent"],
+        "read" => &["sent", "delivered"],
+        // `sent` is news only for a message whose send was never confirmed.
+        _ => &[],
+    };
+    let from: Vec<String> = from.iter().map(|s| (*s).to_owned()).collect();
+    sqlx::query_as(
+        "UPDATE messages m \
+            SET status = $5, \
+                provider_message_id = COALESCE(m.provider_message_id, $3), \
+                sent_at = CASE WHEN $5 = 'failed' THEN m.sent_at ELSE COALESCE(m.sent_at, $7) END, \
+                last_error = CASE WHEN $5 = 'failed' THEN $6 END, \
+                locked_until = NULL, lease_id = NULL, updated_at = $7 \
+           FROM sessions s \
+          WHERE s.node = $1 AND s.remote_id = $2 AND m.session_id = s.id \
+            AND ((m.provider_message_id = $3 AND m.status = ANY($8)) \
+              OR (m.id = $4 AND m.provider_message_id IS NULL \
+                  AND (m.status IN ('sending', 'unknown') \
+                       OR (m.status = 'queued' AND m.pinned)))) \
+         RETURNING m.tenant_id, m.id",
+    )
+    .bind(s.node)
+    .bind(s.remote_session_id)
+    .bind(s.provider_message_id)
+    .bind(s.message_id)
+    .bind(s.status)
+    .bind(s.error)
+    .bind(now)
+    .bind(from)
+    .fetch_all(&mut **tx)
     .await
 }
 

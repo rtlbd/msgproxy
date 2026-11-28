@@ -16,18 +16,30 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-use crate::config::{Config, NodeConfig};
-use crate::openwa::NodeClient;
+use crate::config::{Config, NodeConfig, Provider};
+use crate::meta::MetaClient;
+use crate::openwa::{NodeClient, NodeError, RemoteSession};
 use crate::secrets::SecretKey;
 use crate::store::{self, NodeDefinition};
 
-/// One wa-gateway node, ready to be called.
+/// The API a node is reached through.
+#[derive(Debug, Clone)]
+pub enum Gateway {
+    OpenWa(NodeClient),
+    MetaCloud(MetaClient),
+}
+
+/// One node, ready to be called: a wa-gateway host, or a WhatsApp Business Account on Meta's
+/// Cloud API.
 #[derive(Debug)]
 pub struct Node {
     pub name: String,
-    pub client: NodeClient,
-    /// Signs the node's webhooks to msgproxy.
+    pub provider: Provider,
+    pub gateway: Gateway,
+    /// Signs the node's webhooks to msgproxy (for `meta-cloud`: the App Secret).
     pub webhook_secret: String,
+    /// `meta-cloud`: what Meta must present when it verifies the webhook URL.
+    pub verify_token: Option<String>,
     /// Sessions the node should hold at most.
     pub max_sessions: Option<i64>,
     /// `false`: draining. Nothing is sent through it and nothing new is placed on it.
@@ -50,6 +62,8 @@ pub struct NodeRegistry {
     /// The nodes of the configuration file.
     fixed: Vec<NodeConfig>,
     lease_secs: u64,
+    /// The Graph API version of `meta-cloud` nodes that name none.
+    meta_version: String,
     key: Option<SecretKey>,
     current: RwLock<Arc<NodeMap>>,
     reloaded: Mutex<Option<Instant>>,
@@ -69,12 +83,42 @@ fn fingerprint_key(api_key: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn definition(config: &NodeConfig) -> String {
+impl Node {
+    /// The OpenWA client, when the node is a wa-gateway host. Creating, linking, starting and
+    /// deleting sessions and registering webhooks exist only there.
+    pub fn openwa(&self) -> Option<&NodeClient> {
+        match &self.gateway {
+            Gateway::OpenWa(client) => Some(client),
+            Gateway::MetaCloud(_) => None,
+        }
+    }
+
+    pub fn meta(&self) -> Option<&MetaClient> {
+        match &self.gateway {
+            Gateway::MetaCloud(client) => Some(client),
+            Gateway::OpenWa(_) => None,
+        }
+    }
+
+    /// The node's sessions as it lists them now: a gateway's sessions, or a business
+    /// account's phone numbers.
+    pub async fn list_sessions(&self) -> Result<Vec<RemoteSession>, NodeError> {
+        match &self.gateway {
+            Gateway::OpenWa(client) => client.list_sessions().await,
+            Gateway::MetaCloud(client) => client.list_sessions().await,
+        }
+    }
+}
+
+fn definition(config: &NodeConfig, meta_version: &str) -> String {
     // Lengths in front, so that no part can run into the next.
     [
+        config.provider.as_str(),
         config.base_url.as_str(),
         config.api_key.as_str(),
         &config.timeout_secs.to_string(),
+        config.account_id.as_deref().unwrap_or_default(),
+        config.api_version.as_deref().unwrap_or(meta_version),
     ]
     .iter()
     .map(|part| format!("{}:{part}", part.len()))
@@ -83,20 +127,26 @@ fn definition(config: &NodeConfig) -> String {
 
 fn build(
     config: &NodeConfig,
+    meta_version: &str,
     enabled: bool,
     managed: bool,
     previous: Option<&Arc<Node>>,
 ) -> Result<Arc<Node>, String> {
-    let definition = definition(config);
+    let definition = definition(config, meta_version);
     // Keep the client (and its open connections) while the node is defined the same way.
-    let client = match previous {
-        Some(node) if node.definition == definition => node.client.clone(),
-        _ => NodeClient::new(config)?,
+    let gateway = match previous {
+        Some(node) if node.definition == definition => node.gateway.clone(),
+        _ => match config.provider {
+            Provider::OpenWa => Gateway::OpenWa(NodeClient::new(config)?),
+            Provider::MetaCloud => Gateway::MetaCloud(MetaClient::new(config, meta_version)?),
+        },
     };
     Ok(Arc::new(Node {
         name: config.name.clone(),
-        client,
+        provider: config.provider,
+        gateway,
         webhook_secret: config.webhook_secret.clone(),
+        verify_token: config.verify_token.clone(),
         max_sessions: config.max_sessions,
         enabled,
         managed,
@@ -116,11 +166,15 @@ impl NodeRegistry {
         };
         let mut map = NodeMap::with_capacity(config.nodes.len());
         for node in &config.nodes {
-            map.insert(node.name.clone(), build(node, true, false, None)?);
+            map.insert(
+                node.name.clone(),
+                build(node, &config.meta_cloud.api_version, true, false, None)?,
+            );
         }
         Ok(Self {
             fixed: config.nodes.clone(),
             lease_secs: config.dispatcher.lease_secs,
+            meta_version: config.meta_cloud.api_version.clone(),
             key,
             current: RwLock::new(Arc::new(map)),
             reloaded: Mutex::new(None),
@@ -190,14 +244,32 @@ impl NodeRegistry {
                 self.lease_secs
             ));
         }
-        Ok(NodeConfig {
+        let Some(provider) = Provider::parse(&row.provider) else {
+            return Err(format!(
+                "its provider {:?} is not known to this version",
+                row.provider
+            ));
+        };
+        let config = NodeConfig {
             name: row.name.clone(),
+            provider,
             base_url: base_url.to_owned(),
             api_key: open("api_key", api_key)?,
             webhook_secret: open("webhook_secret", webhook_secret)?,
+            account_id: row.account_id.clone(),
+            verify_token: row
+                .verify_token_sealed
+                .as_deref()
+                .map(|sealed| open("verify_token", sealed))
+                .transpose()?,
+            api_version: row.api_version.clone(),
             timeout_secs,
             max_sessions: row.max_sessions.map(i64::from),
-        })
+        };
+        // The same rules as for a node of the configuration file: a row is only as good as
+        // what was written to it.
+        crate::config::check_node(&config, self.lease_secs)?;
+        Ok(config)
     }
 
     /// Reads the nodes from the database and replaces the map: the configuration file's nodes
@@ -211,7 +283,14 @@ impl NodeRegistry {
                 .iter()
                 .find(|r| r.name == config.name)
                 .is_none_or(|r| r.enabled);
-            match build(config, enabled, false, previous.get(&config.name)) {
+            let built = build(
+                config,
+                &self.meta_version,
+                enabled,
+                false,
+                previous.get(&config.name),
+            );
+            match built {
                 Ok(node) => {
                     map.insert(config.name.clone(), node);
                 }
@@ -225,9 +304,15 @@ impl NodeRegistry {
                      file wins");
                 continue;
             }
-            let node = self
-                .open(row)
-                .and_then(|config| build(&config, row.enabled, true, previous.get(&row.name)));
+            let node = self.open(row).and_then(|config| {
+                build(
+                    &config,
+                    &self.meta_version,
+                    row.enabled,
+                    true,
+                    previous.get(&row.name),
+                )
+            });
             match node {
                 Ok(node) => {
                     map.insert(row.name.clone(), node);
@@ -271,21 +356,27 @@ mod tests {
     fn node(base_url: &str, api_key: &str, timeout_secs: u64) -> NodeConfig {
         NodeConfig {
             name: "n".into(),
+            provider: Provider::OpenWa,
             base_url: base_url.into(),
             api_key: api_key.into(),
             webhook_secret: "0123456789abcdef".into(),
+            account_id: None,
+            verify_token: None,
+            api_version: None,
             timeout_secs,
             max_sessions: None,
         }
     }
 
+    const V: &str = "v25.0";
+
     #[test]
     fn a_client_is_kept_while_the_node_is_defined_the_same_way() {
         let config = node("https://wa.example.com", "k", 30);
-        let first = build(&config, true, false, None).unwrap();
+        let first = build(&config, V, true, false, None).unwrap();
         assert!(first.enabled && !first.managed);
         // Disabling it, or changing only what is not part of the client, keeps the definition.
-        let disabled = build(&config, false, true, Some(&first)).unwrap();
+        let disabled = build(&config, V, false, true, Some(&first)).unwrap();
         assert_eq!(disabled.definition, first.definition);
         assert!(!disabled.enabled && disabled.managed);
         // Each of these is a different node to talk to.
@@ -294,13 +385,57 @@ mod tests {
             node("https://wa.example.com", "k2", 30),
             node("https://wa.example.com", "k", 10),
         ] {
-            assert_ne!(definition(&changed), first.definition);
+            assert_ne!(definition(&changed, V), first.definition);
         }
         // Parts cannot run into each other.
         assert_ne!(
-            definition(&node("https://a", "bc", 30)),
-            definition(&node("https://ab", "c", 30))
+            definition(&node("https://a", "bc", 30), V),
+            definition(&node("https://ab", "c", 30), V)
         );
+    }
+
+    #[test]
+    fn a_cloud_api_node_is_built_with_its_own_client_and_rebuilt_when_it_changes() {
+        let meta = NodeConfig {
+            provider: Provider::MetaCloud,
+            account_id: Some("1029384756".into()),
+            verify_token: Some("a-verify-token-0123".into()),
+            ..node("https://graph.facebook.com", "token", 30)
+        };
+        let built = build(&meta, V, true, false, None).unwrap();
+        assert_eq!(built.provider, Provider::MetaCloud);
+        assert!(built.meta().is_some() && built.openwa().is_none());
+        assert_eq!(built.verify_token.as_deref(), Some("a-verify-token-0123"));
+        // The same address and key as a gateway is still another node to talk to, and so is
+        // another account or another API version (its own, or the default it falls back to).
+        assert_ne!(
+            built.definition,
+            definition(&node("https://graph.facebook.com", "token", 30), V)
+        );
+        let other_account = NodeConfig {
+            account_id: Some("55".into()),
+            ..meta.clone()
+        };
+        let pinned_version = NodeConfig {
+            api_version: Some("v23.0".into()),
+            ..meta.clone()
+        };
+        assert_ne!(definition(&other_account, V), built.definition);
+        assert_ne!(definition(&pinned_version, V), built.definition);
+        assert_ne!(definition(&meta, "v26.0"), built.definition);
+        assert_eq!(
+            definition(&pinned_version, "v26.0"),
+            definition(&pinned_version, V)
+        );
+        let gateway = build(
+            &node("https://wa.example.com", "k", 30),
+            V,
+            true,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(gateway.openwa().is_some() && gateway.meta().is_none());
     }
 
     #[test]

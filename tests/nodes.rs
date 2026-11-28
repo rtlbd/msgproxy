@@ -47,6 +47,10 @@ async fn add_node(
         db,
         &ManagedNode {
             name,
+            provider: "openwa",
+            account_id: None,
+            api_version: None,
+            verify_token_sealed: None,
             base_url,
             api_key_sealed: &key
                 .seal(&seal_context(name, "api_key", base_url), common::NODE_KEY)

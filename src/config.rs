@@ -39,6 +39,8 @@ pub struct Config {
     pub metrics: MetricsConfig,
     #[serde(default)]
     pub registration: RegistrationConfig,
+    #[serde(default)]
+    pub meta_cloud: MetaCloudConfig,
     /// The URL nodes reach msgproxy at, e.g. `https://msgproxy.internal` (no path). When set,
     /// msgproxy registers its webhook on every session a tenant uses.
     #[serde(default)]
@@ -279,6 +281,100 @@ impl Default for RegistrationConfig {
     }
 }
 
+/// What kind of gateway a node is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+pub enum Provider {
+    /// A wa-gateway (OpenWA) host: WhatsApp accounts linked as devices.
+    #[default]
+    #[serde(rename = "openwa")]
+    OpenWa,
+    /// A WhatsApp Business Account on Meta's official Cloud API: its phone numbers are the
+    /// node's sessions.
+    #[serde(rename = "meta-cloud")]
+    MetaCloud,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 2] = [Provider::OpenWa, Provider::MetaCloud];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::OpenWa => "openwa",
+            Provider::MetaCloud => "meta-cloud",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == text)
+    }
+
+    /// Whether a session of this provider can send a message template. Linked devices cannot:
+    /// templates exist only on the official API.
+    pub fn sends_templates(self) -> bool {
+        matches!(self, Provider::MetaCloud)
+    }
+
+    /// Whether repeating a send on the same session with the same key can never send twice.
+    /// OpenWA keeps an idempotency key per session; the Cloud API has nothing of the kind, so
+    /// an attempt whose answer was lost is never repeated there.
+    pub fn retry_is_idempotent(self) -> bool {
+        matches!(self, Provider::OpenWa)
+    }
+}
+
+impl fmt::Display for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where the Cloud API lives unless a node says otherwise.
+pub const META_BASE_URL: &str = "https://graph.facebook.com";
+
+/// Settings for nodes of the `meta-cloud` provider.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetaCloudConfig {
+    /// The Graph API version used for a node that names none, e.g. `v25.0`.
+    pub api_version: String,
+    /// How often a business account's phone numbers are read, in seconds. Meta limits these
+    /// calls per account and hour, and all msgproxy instances share one reading.
+    pub poll_interval_secs: u64,
+    /// A phone number not seen for this long is not used, in seconds.
+    pub stale_after_secs: u64,
+    /// How long an attempt whose answer was lost waits for Meta's webhook to say what became
+    /// of it, in seconds. Then the message ends `unknown`. It is never sent again.
+    pub confirm_secs: u64,
+    /// Sends through one phone number in any 60 s, before msgproxy uses another number or
+    /// waits. Meta's own throughput limit (80 messages per second by default) stays above it.
+    /// msgproxy sets no daily budget for a phone number: Meta's messaging limits apply.
+    pub per_number_per_minute: i64,
+}
+
+impl Default for MetaCloudConfig {
+    fn default() -> Self {
+        Self {
+            api_version: DEFAULT_META_API_VERSION.to_owned(),
+            poll_interval_secs: 60,
+            stale_after_secs: 300,
+            confirm_secs: 120,
+            per_number_per_minute: 600,
+        }
+    }
+}
+
+/// The Graph API version msgproxy was written against.
+pub const DEFAULT_META_API_VERSION: &str = "v25.0";
+
+/// `v<major>.<minor>`, as Graph API versions are written.
+pub fn is_api_version(text: &str) -> bool {
+    let Some((major, minor)) = text.strip_prefix('v').and_then(|v| v.split_once('.')) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit());
+    digits(major) && digits(minor)
+}
+
 /// Prometheus metrics (`GET /metrics`).
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -319,18 +415,36 @@ impl Default for ShutdownConfig {
     }
 }
 
-/// A wa-gateway (OpenWA) node.
+/// A node: a wa-gateway (OpenWA) host, or a WhatsApp Business Account on Meta's Cloud API.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     /// Stable identifier, `[a-z0-9-]`. Sessions are keyed by it: never rename a node in use.
     pub name: String,
-    /// Base URL, e.g. `https://wa-node-1.internal`. No trailing `/api`.
+    /// What kind of gateway it is. Default `openwa`.
+    #[serde(default)]
+    pub provider: Provider,
+    /// `openwa`: the base URL, e.g. `https://wa-node-1.internal`, no trailing `/api`.
+    /// `meta-cloud`: where the Graph API is; not set, `https://graph.facebook.com`.
+    #[serde(default)]
     pub base_url: String,
-    /// An OpenWA API key with the `operator` role (or `admin`) for the sessions msgproxy uses.
+    /// `openwa`: an API key with the `operator` role (or `admin`) for the sessions msgproxy
+    /// uses. `meta-cloud`: an access token (a system user's) for the business account.
     pub api_key: String,
-    /// The secret configured on this node's webhooks (HMAC-SHA256), at least 16 characters.
+    /// The key the node's webhooks are signed with (HMAC-SHA256), at least 16 characters.
+    /// `openwa`: the secret configured on the node's webhooks. `meta-cloud`: the App Secret
+    /// of the Meta app that delivers the account's webhooks.
     pub webhook_secret: String,
+    /// `meta-cloud`: the id of the WhatsApp Business Account whose phone numbers are used.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// `meta-cloud`: the token Meta sends when it verifies the webhook URL, at least 16
+    /// characters. Chosen by the operator and entered in the Meta app's webhook settings.
+    #[serde(default)]
+    pub verify_token: Option<String>,
+    /// `meta-cloud`: the Graph API version, e.g. `v25.0`. Not set: `meta_cloud.api_version`.
+    #[serde(default)]
+    pub api_version: Option<String>,
     /// Per-request timeout towards the node, in seconds.
     #[serde(default = "default_node_timeout")]
     pub timeout_secs: u64,
@@ -343,9 +457,16 @@ impl fmt::Debug for NodeConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NodeConfig")
             .field("name", &self.name)
+            .field("provider", &self.provider)
             .field("base_url", &self.base_url)
             .field("api_key", &"<redacted>")
             .field("webhook_secret", &"<redacted>")
+            .field("account_id", &self.account_id)
+            .field(
+                "verify_token",
+                &self.verify_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("api_version", &self.api_version)
             .field("timeout_secs", &self.timeout_secs)
             .field("max_sessions", &self.max_sessions)
             .finish()
@@ -370,6 +491,7 @@ impl fmt::Debug for Config {
             .field("shutdown", &self.shutdown)
             .field("metrics", &self.metrics)
             .field("registration", &self.registration)
+            .field("meta_cloud", &self.meta_cloud)
             .field("public_url", &self.public_url)
             .field(
                 "secret_key",
@@ -435,10 +557,17 @@ impl Config {
 
     /// Parses without validating. Use [`Config::load`] or call [`Config::validate`].
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        toml::from_str(text).map_err(|source| ConfigError::Parse {
+        let mut config: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: "<string>".into(),
             source: Box::new(source),
-        })
+        })?;
+        for node in &mut config.nodes {
+            node.base_url = node.base_url.trim_end_matches('/').to_owned();
+            if node.provider == Provider::MetaCloud && node.base_url.is_empty() {
+                node.base_url = META_BASE_URL.to_owned();
+            }
+        }
+        Ok(config)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -584,6 +713,26 @@ impl Config {
         if self.trusted_proxy_hops > 16 {
             return bad("trusted_proxy_hops must be 0..=16".into());
         }
+        let meta = &self.meta_cloud;
+        if !is_api_version(&meta.api_version) {
+            return bad("meta_cloud.api_version must look like v25.0".into());
+        }
+        // Meta allows about 200 of these calls per hour and business account.
+        if !(30..=3600).contains(&meta.poll_interval_secs) {
+            return bad("meta_cloud.poll_interval_secs must be 30..=3600".into());
+        }
+        if meta.stale_after_secs <= meta.poll_interval_secs {
+            return bad(
+                "meta_cloud.stale_after_secs must be greater than meta_cloud.poll_interval_secs"
+                    .into(),
+            );
+        }
+        if !(10..=3600).contains(&meta.confirm_secs) {
+            return bad("meta_cloud.confirm_secs must be 10..=3600".into());
+        }
+        if !(1..=10_000).contains(&meta.per_number_per_minute) {
+            return bad("meta_cloud.per_number_per_minute must be 1..=10000".into());
+        }
 
         let mut names = HashSet::new();
         for node in &self.nodes {
@@ -610,39 +759,75 @@ pub fn check_node(node: &NodeConfig, lease_secs: u64) -> Result<(), String> {
             node.name
         ));
     }
+    let name = &node.name;
     let url = node.base_url.trim_end_matches('/');
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() < 10 {
-        return Err(format!(
-            "node {:?}: base_url must be an http(s) URL",
-            node.name
-        ));
-    }
-    if url.ends_with("/api") {
-        return Err(format!(
-            "node {:?}: base_url must not end with /api",
-            node.name
-        ));
+        return Err(format!("node {name:?}: base_url must be an http(s) URL"));
     }
     if node.api_key.trim().is_empty() {
-        return Err(format!("node {:?}: api_key is empty", node.name));
+        return Err(format!("node {name:?}: api_key is empty"));
     }
     if node.webhook_secret.len() < 16 {
         return Err(format!(
-            "node {:?}: webhook_secret must be at least 16 characters",
-            node.name
-        ));
-    }
-    if node.max_sessions.is_some_and(|max| max < 1) {
-        return Err(format!(
-            "node {:?}: max_sessions must be at least 1",
-            node.name
+            "node {name:?}: webhook_secret must be at least 16 characters"
         ));
     }
     if node.timeout_secs == 0 || node.timeout_secs + 5 > lease_secs {
         return Err(format!(
-            "node {:?}: timeout_secs must be > 0 and at least 5 s below dispatcher.lease_secs",
-            node.name
+            "node {name:?}: timeout_secs must be > 0 and at least 5 s below dispatcher.lease_secs"
         ));
+    }
+    match node.provider {
+        Provider::OpenWa => {
+            if url.ends_with("/api") {
+                return Err(format!("node {name:?}: base_url must not end with /api"));
+            }
+            if node.max_sessions.is_some_and(|max| max < 1) {
+                return Err(format!("node {name:?}: max_sessions must be at least 1"));
+            }
+            for (field, set) in [
+                ("account_id", node.account_id.is_some()),
+                ("verify_token", node.verify_token.is_some()),
+                ("api_version", node.api_version.is_some()),
+            ] {
+                if set {
+                    return Err(format!(
+                        "node {name:?}: {field} belongs to provider \"meta-cloud\""
+                    ));
+                }
+            }
+        }
+        Provider::MetaCloud => {
+            let account = node.account_id.as_deref().unwrap_or_default();
+            if account.is_empty()
+                || account.len() > 32
+                || !account.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(format!(
+                    "node {name:?}: account_id must be the WhatsApp Business Account id (digits)"
+                ));
+            }
+            let token = node.verify_token.as_deref().unwrap_or_default();
+            if token.len() < 16 || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                return Err(format!(
+                    "node {name:?}: verify_token must be at least 16 printable characters \
+                     without spaces"
+                ));
+            }
+            if node
+                .api_version
+                .as_deref()
+                .is_some_and(|v| !is_api_version(v))
+            {
+                return Err(format!("node {name:?}: api_version must look like v25.0"));
+            }
+            // Phone numbers are added in Meta's Business Manager, not placed by msgproxy.
+            if node.max_sessions.is_some() {
+                return Err(format!(
+                    "node {name:?}: max_sessions does not apply to provider \"meta-cloud\""
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -871,5 +1056,116 @@ mod tests {
         assert!(!is_slug("-a"));
         assert!(!is_slug("A"));
         assert!(!is_slug(&"a".repeat(64)));
+    }
+
+    const META_NODE: &str = r#"
+        database_url = "postgres://x"
+        [[nodes]]
+        name = "meta-1"
+        provider = "meta-cloud"
+        account_id = "102290129340398"
+        api_key = "EAAG-token"
+        webhook_secret = "0123456789abcdef0123456789abcdef"
+        verify_token = "a-verify-token-0123"
+    "#;
+
+    #[test]
+    fn a_cloud_api_node_needs_its_account_and_tokens_and_defaults_to_metas_address() {
+        let config = Config::parse(META_NODE).unwrap();
+        config.validate().unwrap();
+        let node = &config.nodes[0];
+        assert_eq!(node.provider, Provider::MetaCloud);
+        assert_eq!(node.base_url, "https://graph.facebook.com");
+        assert_eq!(config.meta_cloud.api_version, DEFAULT_META_API_VERSION);
+        assert!(is_api_version(DEFAULT_META_API_VERSION));
+        // Secrets stay out of anything that prints the configuration.
+        let shown = format!("{config:?}");
+        assert!(
+            !shown.contains("EAAG-token") && !shown.contains("a-verify-token"),
+            "{shown}"
+        );
+
+        let refused = |change: &dyn Fn(&str) -> String, complaint: &str| {
+            let config = Config::parse(&change(META_NODE)).unwrap();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(complaint), "{error}");
+        };
+        refused(
+            &|t| t.replace("account_id = \"102290129340398\"", ""),
+            "account_id",
+        );
+        refused(
+            &|t| t.replace("102290129340398", "not-digits"),
+            "account_id",
+        );
+        refused(
+            &|t| t.replace("verify_token = \"a-verify-token-0123\"", ""),
+            "verify_token",
+        );
+        refused(
+            &|t| t.replace("a-verify-token-0123", "short"),
+            "verify_token",
+        );
+        refused(&|t| format!("{t}\napi_version = \"25\""), "api_version");
+        refused(&|t| format!("{t}\nmax_sessions = 5"), "max_sessions");
+        refused(&|t| format!("{t}\nbase_url = \"ftp://x\""), "base_url");
+        // What belongs to the Cloud API is a mistake on a gateway, and a gateway still needs
+        // its address.
+        refused(
+            &|t| {
+                t.replace(
+                    "provider = \"meta-cloud\"",
+                    "base_url = \"http://10.0.0.1:2785\"",
+                )
+            },
+            "account_id",
+        );
+        refused(&|t| t.replace("provider = \"meta-cloud\"", ""), "base_url");
+        let unknown = Config::parse(&META_NODE.replace("meta-cloud", "telegram"));
+        assert!(
+            unknown.is_err(),
+            "an unknown provider is refused when the file is read"
+        );
+    }
+
+    #[test]
+    fn cloud_api_settings_are_checked() {
+        let with = |section: &str| {
+            let config = Config::parse(&format!("{META_NODE}\n[meta_cloud]\n{section}\n")).unwrap();
+            config.validate().map_err(|e| e.to_string())
+        };
+        assert!(
+            with("api_version = \"v27.0\"\npoll_interval_secs = 30\nstale_after_secs = 31").is_ok()
+        );
+        for (section, complaint) in [
+            ("api_version = \"27\"", "api_version"),
+            // Meta allows about 200 of these calls an hour for each account.
+            ("poll_interval_secs = 10", "poll_interval_secs"),
+            ("stale_after_secs = 60", "stale_after_secs"),
+            ("confirm_secs = 5", "confirm_secs"),
+            ("per_number_per_minute = 0", "per_number_per_minute"),
+        ] {
+            let error = with(section).unwrap_err();
+            assert!(error.contains(complaint), "{section}: {error}");
+        }
+        assert!(Config::parse(&format!("{META_NODE}\n[meta_cloud]\nunknown = 1\n")).is_err());
+        for (text, valid) in [
+            ("v25.0", true),
+            ("v2.12", true),
+            ("25.0", false),
+            ("v25", false),
+            ("v25.", false),
+            ("v.0", false),
+            ("v25.0/../x", false),
+        ] {
+            assert_eq!(is_api_version(text), valid, "{text}");
+        }
+        assert_eq!(Provider::parse("openwa"), Some(Provider::OpenWa));
+        assert_eq!(Provider::parse("meta-cloud"), Some(Provider::MetaCloud));
+        assert_eq!(Provider::parse("Meta-Cloud"), None);
+        assert!(Provider::MetaCloud.sends_templates() && !Provider::OpenWa.sends_templates());
+        assert!(
+            Provider::OpenWa.retry_is_idempotent() && !Provider::MetaCloud.retry_is_idempotent()
+        );
     }
 }

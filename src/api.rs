@@ -29,12 +29,14 @@ use crate::store::{
     self, AcceptLimits, Acceptance, Accepted, AuditFilter, AuditRow, DeliveryRow, EndpointRow,
     EventFilter, EventRow, MessageView, NewMessage, QuotaPeriod, ReplayFilter,
 };
-use crate::{events, hooks, phone, provisioning, quota, webhooks};
+use crate::{events, hooks, meta_hooks, phone, provisioning, quota, webhooks};
 
 /// Largest request body accepted.
 pub const BODY_LIMIT: usize = 64 * 1024;
 /// Largest webhook body accepted from a node.
 pub const HOOK_BODY_LIMIT: usize = 1024 * 1024;
+/// Largest webhook body accepted from Meta: its notifications are up to 3 MB.
+pub const META_HOOK_BODY_LIMIT: usize = 3 * 1024 * 1024;
 /// Longest text, in characters (OpenWA's limit for `send-text`).
 pub const TEXT_MAX_CHARS: usize = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -88,6 +90,12 @@ pub fn router(state: AppState) -> Router {
             "/v1/hooks/openwa/{node}",
             // Inbound messages can be larger than anything a client sends.
             post(hooks::openwa_webhook).layer(DefaultBodyLimit::max(HOOK_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/hooks/meta/{node}",
+            get(meta_hooks::verify)
+                .post(meta_hooks::notify)
+                .layer(DefaultBodyLimit::max(META_HOOK_BODY_LIMIT)),
         )
         .merge(tenant_routes)
         .fallback(|| async { ApiError::NotFound("no such route") })
@@ -157,13 +165,69 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response 
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
     pub to: String,
-    pub text: String,
+    /// The text of the message. Exactly one of `text` and `template` is given.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// A message template of the official API, with its parameters.
+    #[serde(default)]
+    pub template: Option<TemplateRequest>,
     #[serde(default)]
     pub session: Option<Uuid>,
     #[serde(default)]
     pub pool: Option<String>,
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
+}
+
+/// A message template to send: one approved for the business account of the number it goes
+/// through.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateRequest {
+    pub name: String,
+    /// The template's language, as it was created: `en`, `en_US`, `bn`, …
+    pub language: String,
+    /// The parameters, in the Cloud API's own form (`[{"type": "body", "parameters": […]}]`).
+    /// msgproxy passes them on as they are.
+    #[serde(default)]
+    pub components: Option<Vec<serde_json::Value>>,
+}
+
+/// Most components a template message may carry (header, body, and buttons).
+const TEMPLATE_COMPONENTS_MAX: usize = 32;
+
+/// Checks a template request and returns it in the form it is stored and sent in.
+pub fn checked_template(template: &TemplateRequest) -> Result<serde_json::Value, ApiError> {
+    let bad = |message: &str| ApiError::invalid("invalid_template", message);
+    let word = |s: &str, max: usize| {
+        !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if !word(&template.name, 512) {
+        return Err(bad(
+            "`template.name` must be the template's name: letters, digits and _",
+        ));
+    }
+    if !word(&template.language, 16) {
+        return Err(bad(
+            "`template.language` must be a language code such as en or en_US",
+        ));
+    }
+    let components = template.components.as_deref().unwrap_or_default();
+    if components.len() > TEMPLATE_COMPONENTS_MAX || components.iter().any(|c| !c.is_object()) {
+        return Err(bad(
+            "`template.components` must be a list of at most 32 objects",
+        ));
+    }
+    let stored = json!({
+        "name": template.name,
+        "language": template.language,
+        "components": components,
+    });
+    // PostgreSQL cannot store it, and no template parameter needs it.
+    if hooks::without_nul(stored.clone()) != stored {
+        return Err(bad("`template` must not contain the NUL character"));
+    }
+    Ok(stored)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -177,6 +241,8 @@ pub struct MessageResponse {
     pub provider_message_id: Option<String>,
     pub error: Option<String>,
     pub idempotency_key: Option<String>,
+    /// The name of the message template, for a message that is one; `null` for a text.
+    pub template: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -208,6 +274,7 @@ impl From<MessageView> for MessageResponse {
             provider_message_id: v.provider_message_id,
             error: v.last_error,
             idempotency_key: v.idempotency_key,
+            template: v.template,
             created_at: v.created_at,
             updated_at: v.updated_at,
             sent_at: v.sent_at,
@@ -263,14 +330,32 @@ async fn send_message(
             "`to` must be a phone number in international format, e.g. 8801712345678",
         )
     })?;
-    if req.text.trim().is_empty() {
-        return Err(ApiError::invalid("invalid_text", "`text` is empty"));
-    }
-    if req.text.chars().count() > TEXT_MAX_CHARS {
-        return Err(ApiError::invalid(
-            "invalid_text",
-            format!("`text` is longer than {TEXT_MAX_CHARS} characters"),
-        ));
+    let (text, template) = match (&req.text, &req.template) {
+        (Some(text), None) => (text.as_str(), None),
+        (None, Some(template)) => ("", Some(checked_template(template)?)),
+        _ => {
+            return Err(ApiError::invalid(
+                "invalid_content",
+                "give `text` or `template`, exactly one of them",
+            ));
+        }
+    };
+    if template.is_none() {
+        if text.trim().is_empty() {
+            return Err(ApiError::invalid("invalid_text", "`text` is empty"));
+        }
+        if text.chars().count() > TEXT_MAX_CHARS {
+            return Err(ApiError::invalid(
+                "invalid_text",
+                format!("`text` is longer than {TEXT_MAX_CHARS} characters"),
+            ));
+        }
+        if text.contains('\0') {
+            return Err(ApiError::invalid(
+                "invalid_text",
+                "`text` must not contain the NUL character",
+            ));
+        }
     }
     if req.session.is_some() && req.pool.is_some() {
         return Err(ApiError::invalid(
@@ -296,21 +381,43 @@ async fn send_message(
     }
 
     let now = OffsetDateTime::now_utc();
-    if let Some(session) = req.session
-        && store::tenant_session(&state.db, now, tenant.tenant_id, session)
-            .await?
-            .is_none()
-    {
-        return Err(ApiError::invalid(
-            "unknown_session",
-            "no such session for this tenant",
-        ));
+    let requested = match req.session {
+        Some(session) => Some(
+            store::tenant_session(&state.db, now, tenant.tenant_id, session)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::invalid("unknown_session", "no such session for this tenant")
+                })?,
+        ),
+        None => None,
+    };
+    // A template exists only on the official API: say so now, rather than accept a message
+    // that nothing the tenant has could send.
+    if template.is_some() {
+        let rows = match requested {
+            Some(row) => vec![row],
+            None => store::pool_sessions(&state.db, now, tenant.tenant_id, pool).await?,
+        };
+        let sendable = rows.iter().any(|row| {
+            state
+                .nodes
+                .get(&row.node)
+                .is_some_and(|node| node.provider.sends_templates())
+        });
+        if !sendable {
+            return Err(ApiError::invalid(
+                "template_not_supported",
+                "a template needs a number of the official API (provider meta-cloud): this \
+                 pool, or this session, has none",
+            ));
+        }
     }
 
     // What makes two requests "the same" for the Idempotency-Key and the duplicate window.
     let canonical = json!({
         "to": recipient,
         "text": req.text,
+        "template": template,
         "session": req.session,
         "pool": pool,
         "ttl_seconds": ttl,
@@ -331,7 +438,8 @@ async fn send_message(
                 idempotency_key: key.as_deref(),
                 request_hash: &request_hash,
                 recipient: &recipient,
-                body: &req.text,
+                body: text,
+                template: template.as_ref(),
                 pool,
                 requested_session_id: req.session,
                 now,
@@ -354,12 +462,14 @@ async fn send_message(
                 action: "message.create",
                 target_type: Some("message"),
                 target_id: Some(&message_id),
-                // Who it went to and how it was routed; never the text.
+                // Who it went to and how it was routed; never the text, nor a template's
+                // parameters.
                 detail: &json!({
                     "to": recipient,
                     "pool": pool,
                     "session": req.session,
                     "idempotency_key": key,
+                    "template": template.as_ref().map(|t| &t["name"]),
                 }),
                 ip: ip.as_deref(),
                 request_id: Some(&ctx.request_id),
@@ -431,11 +541,16 @@ async fn get_message(
 pub struct SessionResponse {
     pub id: Uuid,
     pub node: String,
+    /// `openwa` (a linked device on a gateway) or `meta-cloud` (a number of the official
+    /// API); `null` while the session's node is not configured here.
+    pub provider: Option<&'static str>,
     pub remote_id: String,
     pub pool: String,
     pub name: Option<String>,
     pub phone: Option<String>,
     pub status: String,
+    /// The provider's rating of the number, where it has one: `green`, `yellow` or `red`.
+    pub quality: Option<String>,
     pub engine_loaded: bool,
     pub eligible: bool,
     pub score: u8,
@@ -466,6 +581,8 @@ impl SessionResponse {
         let a = assess_session(state, &row, now);
         Self {
             id: row.id,
+            provider: state.nodes.get(&row.node).map(|n| n.provider.as_str()),
+            quality: row.quality,
             node: row.node,
             remote_id: row.remote_id,
             pool: row.pool,

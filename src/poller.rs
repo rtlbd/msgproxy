@@ -12,10 +12,10 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::breaker::{self, Circuit};
-use crate::config::Config;
+use crate::config::{Config, Provider};
 use crate::metrics::Counter;
 use crate::nodes::Node;
-use crate::openwa::RemoteSession;
+use crate::openwa::{NodeError, RemoteSession};
 use crate::provisioning::{self, CleanupReport};
 use crate::recovery::{self, RecoveryReport};
 use crate::registration::{self, RegistrationReport};
@@ -37,6 +37,8 @@ pub struct PollReport {
     pub nodes_failed: usize,
     /// Nodes left alone because their circuit is open.
     pub nodes_skipped: usize,
+    /// Nodes that are read less often than every poll, and were not due.
+    pub nodes_not_due: usize,
     pub sessions_seen: usize,
     pub sessions_gone: u64,
     pub recovery: RecoveryReport,
@@ -51,6 +53,7 @@ impl PollReport {
         self.nodes_ok += other.nodes_ok;
         self.nodes_failed += other.nodes_failed;
         self.nodes_skipped += other.nodes_skipped;
+        self.nodes_not_due += other.nodes_not_due;
         self.sessions_seen += other.sessions_seen;
         self.sessions_gone += other.sessions_gone;
         self.recovery.begun += other.recovery.begun;
@@ -119,8 +122,7 @@ async fn poll_and_record(
     now: OffsetDateTime,
     report: &mut PollReport,
 ) -> anyhow::Result<()> {
-    let client = &node.client;
-    store::ensure_node(&state.db, name, now).await?;
+    store::ensure_node(&state.db, name, node.provider.as_str(), now).await?;
     if let Some(row) = store::node_row(&state.db, name).await?
         && let Circuit::Open(until) = Circuit::of(&row, now)
     {
@@ -131,9 +133,26 @@ async fn poll_and_record(
             .inc(Counter::NodePolls, &[("node", name), ("result", "skipped")]);
         return Ok(());
     }
+    // A business account's phone numbers are read at their own, slower pace, once for all
+    // instances: Meta limits how often an account may be asked.
+    if node.provider == Provider::MetaCloud {
+        let every = crate::health::secs(state.config.meta_cloud.poll_interval_secs);
+        if !store::claim_node_poll(&state.db, name, now, now - every).await? {
+            report.nodes_not_due += 1;
+            return Ok(());
+        }
+    }
     // Only the node's own answer says anything about the node.
-    let sessions = match client.list_sessions().await {
+    let sessions = match node.list_sessions().await {
         Ok(sessions) => sessions,
+        // Asked too often: no evidence against the node, and no news about its sessions. They
+        // stay as they were last seen, and are not let go stale for it.
+        Err(e @ NodeError::Throttled { .. }) => {
+            tracing::warn!(node = %name, error = %e, "node poll put off: asked too often");
+            store::touch_node_sessions(&state.db, name, now).await?;
+            report.nodes_not_due += 1;
+            return Ok(());
+        }
         Err(e) => {
             state
                 .metrics
@@ -169,7 +188,12 @@ async fn poll_and_record(
     let Some(before) = store::node_poll_succeeded(&mut *tx, name, now, finished).await? else {
         return Ok(());
     };
-    let begun = recovery::begin(&mut tx, state, name, &before, finished).await?;
+    // Starting a session again is something a gateway's sessions need: a phone number of the
+    // Cloud API has no engine that could be down.
+    let begun = match node.provider {
+        Provider::OpenWa => recovery::begin(&mut tx, state, name, &before, finished).await?,
+        Provider::MetaCloud => Vec::new(),
+    };
     tx.commit().await?;
 
     state
@@ -223,9 +247,14 @@ async fn upkeep(
 ) -> anyhow::Result<()> {
     let name = node.name.as_str();
     // Counted as they finish, so a step that is cut short keeps what the others reported.
-    report.recovery = recovery::after_poll(state, name, &node.client, begun, now).await?;
-    report.cleanup = provisioning::after_poll(state, node, sessions, now).await?;
-    report.registration = registration::after_poll(state, node, now).await?;
+    // All of it is about a gateway's sessions; a business account's phone numbers are not
+    // started, created or given webhooks by msgproxy.
+    let Some(client) = node.openwa() else {
+        return Ok(());
+    };
+    report.recovery = recovery::after_poll(state, name, client, begun, now).await?;
+    report.cleanup = provisioning::after_poll(state, node, client, sessions, now).await?;
+    report.registration = registration::after_poll(state, node, client, now).await?;
     Ok(())
 }
 

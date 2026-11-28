@@ -12,7 +12,9 @@ use tracing_subscriber::EnvFilter;
 
 use msgproxy::audit::{Actor, Record};
 use msgproxy::breaker::Circuit;
+use msgproxy::config::Provider;
 use msgproxy::config::{self, Config};
+use msgproxy::meta::MetaClient;
 use msgproxy::nodes::{self, NodeRegistry};
 use msgproxy::openwa::NodeClient;
 use msgproxy::state::AppState;
@@ -189,16 +191,33 @@ enum NodeCommand {
     Add {
         /// A stable name, `[a-z0-9-]`. Sessions are stored by it.
         name: String,
-        /// e.g. `http://10.77.0.11:2785`, without `/api`.
+        /// `openwa` (a wa-gateway host) or `meta-cloud` (a WhatsApp Business Account on
+        /// Meta's Cloud API).
+        #[arg(long, default_value = "openwa", value_parser = parse_provider)]
+        provider: Provider,
+        /// openwa: e.g. `http://10.77.0.11:2785`, without `/api`. meta-cloud: not needed
+        /// (`https://graph.facebook.com`).
         #[arg(long)]
-        base_url: String,
-        /// An OpenWA key of role `operator`, not restricted to certain sessions.
+        base_url: Option<String>,
+        /// openwa: a key of role `operator`, not restricted to certain sessions.
+        /// meta-cloud: an access token for the business account (a system user's).
         #[arg(long, env = "MSGPROXY_NODE_API_KEY", hide_env_values = true)]
         api_key: String,
-        /// The secret of this node's webhooks to msgproxy, at least 16 characters. Not given:
-        /// msgproxy makes one up (enough when it registers the webhooks itself).
+        /// The key this node's webhooks to msgproxy are signed with, at least 16 characters.
+        /// openwa: not given, msgproxy makes one up (enough when it registers the webhooks
+        /// itself). meta-cloud: the App Secret of the Meta app.
         #[arg(long, env = "MSGPROXY_NODE_WEBHOOK_SECRET", hide_env_values = true)]
         webhook_secret: Option<String>,
+        /// meta-cloud: the WhatsApp Business Account id.
+        #[arg(long)]
+        account_id: Option<String>,
+        /// meta-cloud: the token Meta sends when it verifies the webhook URL. Not given:
+        /// msgproxy makes one up and prints it, to be entered in the Meta app.
+        #[arg(long, env = "MSGPROXY_NODE_VERIFY_TOKEN", hide_env_values = true)]
+        verify_token: Option<String>,
+        /// meta-cloud: the Graph API version, e.g. `v24.0`. Not given: the configured default.
+        #[arg(long)]
+        api_version: Option<String>,
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
         /// Sessions the node should hold at most; new sessions go elsewhere once it is full.
@@ -960,9 +979,13 @@ async fn node(
         }
         NodeCommand::Add {
             name,
+            provider,
             base_url,
             api_key,
             webhook_secret,
+            account_id,
+            verify_token,
+            api_version,
             timeout_secs,
             max_sessions,
             replace,
@@ -978,7 +1001,11 @@ async fn node(
                      give it to every msgproxy instance, and keep it out of the database's backups"
                 );
             };
-            let base_url = checked_base_url(&base_url)?;
+            let base_url = match (base_url, provider) {
+                (Some(url), _) => checked_base_url(&url)?,
+                (None, Provider::MetaCloud) => config::META_BASE_URL.to_owned(),
+                (None, Provider::OpenWa) => bail!("--base-url is needed for a wa-gateway node"),
+            };
             let rows = store::node_definitions(db).await?;
             let existing = rows.iter().find(|n| n.name == name);
             match existing {
@@ -994,36 +1021,68 @@ async fn node(
                 ),
                 _ => {}
             }
-            // Changing a node keeps its webhook secret unless a new one is given: the node's
-            // sessions sign with the one they were registered with, and a new one would make
-            // msgproxy refuse their webhooks until every session is registered again.
-            let kept_secret = match existing.filter(|e| e.managed && webhook_secret.is_none()) {
-                Some(existing) => {
-                    let opened = existing
-                        .base_url
-                        .as_deref()
-                        .zip(existing.webhook_secret_sealed.as_deref())
-                        .and_then(|(old_url, sealed)| {
-                            key.open(
-                                &nodes::seal_context(&name, "webhook_secret", old_url),
-                                sealed,
-                            )
-                            .ok()
-                        });
-                    let Some(secret) = opened else {
-                        bail!(
-                            "the webhook secret of node {name:?} does not open with \
-                             MSGPROXY_SECRET_KEY, so it cannot be kept: pass --webhook-secret"
-                        );
-                    };
-                    Some(secret)
-                }
-                None => None,
+            // Sessions are stored by their node's name, and a session of one provider is
+            // nothing the other could use.
+            if let Some(existing) = existing.filter(|e| e.managed)
+                && existing.provider != provider.as_str()
+            {
+                bail!(
+                    "node {name:?} is a {} node and cannot become a {provider} node: add the \
+                     new one under another name",
+                    existing.provider
+                );
+            }
+            // Changing a node keeps its webhook secret (and its verify token) unless a new one
+            // is given: the node's webhooks are signed with the one they were set up with, and
+            // a new one would make msgproxy refuse them until every one is set up again.
+            let kept = |field: &str, sealed: fn(&store::NodeDefinition) -> Option<&[u8]>| {
+                let existing = existing.filter(|e| e.managed)?;
+                let sealed = sealed(existing)?;
+                let opened = existing.base_url.as_deref().and_then(|old_url| {
+                    key.open(&nodes::seal_context(&name, field, old_url), sealed)
+                        .ok()
+                });
+                Some(opened.ok_or_else(|| {
+                    anyhow!(
+                        "the {} of node {name:?} does not open with MSGPROXY_SECRET_KEY, so it \
+                         cannot be kept: pass --{}",
+                        field.replace('_', " "),
+                        field.replace('_', "-")
+                    )
+                }))
             };
-            let kept = kept_secret.is_some();
-            let generated = webhook_secret.is_none() && !kept;
+            let kept_secret = match &webhook_secret {
+                Some(_) => None,
+                None => {
+                    kept("webhook_secret", |e| e.webhook_secret_sealed.as_deref()).transpose()?
+                }
+            };
+            let kept_token = match &verify_token {
+                Some(_) => None,
+                None => kept("verify_token", |e| e.verify_token_sealed.as_deref()).transpose()?,
+            };
+            let secret_kept = kept_secret.is_some();
+            let generated = webhook_secret.is_none() && !secret_kept;
+            if generated && provider == Provider::MetaCloud {
+                bail!(
+                    "--webhook-secret is needed: for a meta-cloud node it is the App Secret of \
+                     the Meta app that delivers the account's webhooks (App settings, Basic)"
+                );
+            }
+            // The verify token is msgproxy's to choose: Meta only repeats it.
+            let token_generated =
+                provider == Provider::MetaCloud && verify_token.is_none() && kept_token.is_none();
+            let verify_token = match provider {
+                Provider::MetaCloud => Some(verify_token.or(kept_token).unwrap_or_else(|| {
+                    webhooks::generate_secret()
+                        .trim_start_matches(webhooks::SECRET_PREFIX)
+                        .to_owned()
+                })),
+                Provider::OpenWa => verify_token,
+            };
             let definition = config::NodeConfig {
                 name: name.clone(),
+                provider,
                 base_url,
                 api_key,
                 webhook_secret: webhook_secret.or(kept_secret).unwrap_or_else(|| {
@@ -1031,17 +1090,42 @@ async fn node(
                         .trim_start_matches(webhooks::SECRET_PREFIX)
                         .to_owned()
                 }),
+                account_id,
+                verify_token,
+                api_version,
                 timeout_secs,
                 max_sessions,
             };
             config::check_node(&definition, config.dispatcher.lease_secs)
                 .map_err(anyhow::Error::msg)?;
             if !no_check {
-                let client = NodeClient::new(&definition).map_err(anyhow::Error::msg)?;
-                let sessions = client.list_sessions().await.with_context(|| {
-                    format!("node {name:?} did not answer as a wa-gateway node (--no-check adds it anyway)")
-                })?;
-                eprintln!("node {name} answers: {} session(s)", sessions.len());
+                let listed = match provider {
+                    Provider::OpenWa => NodeClient::new(&definition)
+                        .map_err(anyhow::Error::msg)?
+                        .list_sessions()
+                        .await
+                        .map(|sessions| (sessions.len(), "session(s)"))
+                        .with_context(|| {
+                            format!(
+                                "node {name:?} did not answer as a wa-gateway node (--no-check \
+                                 adds it anyway)"
+                            )
+                        })?,
+                    Provider::MetaCloud => {
+                        MetaClient::new(&definition, &config.meta_cloud.api_version)
+                            .map_err(anyhow::Error::msg)?
+                            .list_sessions()
+                            .await
+                            .map(|numbers| (numbers.len(), "phone number(s)"))
+                            .with_context(|| {
+                                format!(
+                                    "the business account of node {name:?} could not be read \
+                                     with this token (--no-check adds it anyway)"
+                                )
+                            })?
+                    }
+                };
+                eprintln!("node {name} answers: {} {}", listed.0, listed.1);
             }
             let seal = |field: &str, value: &str| {
                 key.seal(
@@ -1054,14 +1138,23 @@ async fn node(
                 seal("api_key", &definition.api_key)?,
                 seal("webhook_secret", &definition.webhook_secret)?,
             );
+            let verify_token_sealed = definition
+                .verify_token
+                .as_deref()
+                .map(|token| seal("verify_token", token))
+                .transpose()?;
             let mut tx = db.begin().await?;
             let created = store::put_managed_node(
                 &mut *tx,
                 &store::ManagedNode {
                     name: &name,
+                    provider: provider.as_str(),
                     base_url: &definition.base_url,
                     api_key_sealed: &api_key_sealed,
                     webhook_secret_sealed: &webhook_secret_sealed,
+                    account_id: definition.account_id.as_deref(),
+                    api_version: definition.api_version.as_deref(),
+                    verify_token_sealed: verify_token_sealed.as_deref(),
                     timeout_secs: i32::try_from(timeout_secs).context("--timeout-secs")?,
                     max_sessions: max_sessions
                         .map(i32::try_from)
@@ -1078,7 +1171,9 @@ async fn node(
                 Some(("node", &name)),
                 // Where it is and how big; never its key or secret.
                 json!({
+                    "provider": provider.as_str(),
                     "base_url": definition.base_url,
+                    "account_id": definition.account_id,
                     "timeout_secs": timeout_secs,
                     "max_sessions": max_sessions,
                 }),
@@ -1090,8 +1185,19 @@ async fn node(
                 "node {name} {}; running instances use it within one poll interval",
                 if created { "added" } else { "updated" }
             );
-            if kept {
+            if secret_kept {
                 eprintln!("its webhook secret is unchanged (--webhook-secret sets a new one)");
+            }
+            if provider == Provider::MetaCloud {
+                eprintln!(
+                    "in the Meta app, set the webhook's callback URL to \
+                     <public address of msgproxy>/v1/hooks/meta/{name} and subscribe the \
+                     `messages` field"
+                );
+            }
+            if token_generated && let Some(token) = &definition.verify_token {
+                // Printed once: it is stored sealed, and Meta needs to be told it.
+                println!("verify token: {token}");
             }
             if generated {
                 eprintln!(
@@ -1168,6 +1274,10 @@ async fn node(
         }
     }
     Ok(())
+}
+
+fn parse_provider(text: &str) -> Result<Provider, String> {
+    Provider::parse(text).ok_or_else(|| "must be `openwa` or `meta-cloud`".to_owned())
 }
 
 /// Whether `name` is a node: one this process can use, or one the database knows (defined
