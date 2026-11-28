@@ -79,10 +79,12 @@ async fn every_route_needs_a_valid_key(db: PgPool) {
 
     // A revoked key stops working.
     let prefix = &h.key[..12];
-    let n = msgproxy::store::revoke_api_key(&h.state.db, prefix, time::OffsetDateTime::now_utc())
-        .await
-        .unwrap();
-    assert_eq!(n, 1);
+    let revoked =
+        msgproxy::store::revoke_api_key(&h.state.db, prefix, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+    assert_eq!(revoked.len(), 1);
+    assert_eq!(revoked[0].1, h.tenant_id);
     let (status, _) = h.call("GET", "/v1/sessions", Some(&h.key), &[], None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

@@ -5,6 +5,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+/// `Retry-After` of `queue_full`: the queue drains at the pace of the tenant's sessions.
+const QUEUE_FULL_RETRY_SECS: u64 = 10;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("missing or invalid API key")]
@@ -15,6 +18,23 @@ pub enum ApiError {
     Invalid { code: &'static str, message: String },
     #[error("this Idempotency-Key was already used for a different request")]
     IdempotencyKeyReused,
+    #[error("{message}")]
+    Conflict { code: &'static str, message: String },
+    #[error("too many requests: the plan allows {per_minute} a minute")]
+    RateLimited {
+        per_minute: u32,
+        /// Seconds until the next request is allowed.
+        retry_after: u64,
+    },
+    #[error("the plan's message quota for this {period} ({limit}) is used up")]
+    QuotaExceeded {
+        period: &'static str,
+        limit: i64,
+        /// Seconds until the period ends.
+        retry_after: u64,
+    },
+    #[error("too many messages are waiting: the plan allows {limit} queued at once")]
+    QueueFull { limit: i64 },
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
 }
@@ -27,6 +47,23 @@ impl ApiError {
         }
     }
 
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        ApiError::Conflict {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Seconds a client should wait before trying again, for the errors that pass.
+    fn retry_after(&self) -> Option<u64> {
+        match self {
+            ApiError::RateLimited { retry_after, .. }
+            | ApiError::QuotaExceeded { retry_after, .. } => Some((*retry_after).max(1)),
+            ApiError::QueueFull { .. } => Some(QUEUE_FULL_RETRY_SECS),
+            _ => None,
+        }
+    }
+
     fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
@@ -35,6 +72,10 @@ impl ApiError {
             ApiError::IdempotencyKeyReused => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "idempotency_key_reused")
             }
+            ApiError::Conflict { code, .. } => (StatusCode::CONFLICT, code),
+            ApiError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            ApiError::QuotaExceeded { .. } => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
+            ApiError::QueueFull { .. } => (StatusCode::TOO_MANY_REQUESTS, "queue_full"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }
@@ -53,7 +94,13 @@ impl IntoResponse for ApiError {
             tracing::error!(error = %format!("{e:#}"), "request failed");
         }
         let body = Json(json!({ "error": { "code": code, "message": self.to_string() } }));
+        let retry_after = self.retry_after();
         let mut response = (status, body).into_response();
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         if status == StatusCode::UNAUTHORIZED {
             response
                 .headers_mut()

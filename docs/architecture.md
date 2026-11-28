@@ -2,17 +2,22 @@
 
 ```
  client ──Bearer mpk_…──▶ API (axum) ──insert──▶ messages (PostgreSQL, the queue)
-                                                     │  claim: FOR UPDATE SKIP LOCKED + lease
-                                                     ▼
+            rate limit, quota, queue cap             │  claim: FOR UPDATE SKIP LOCKED + lease,
+                                                     ▼         tenants take turns
                          sessions ◀──health──  Dispatcher ──send-text──▶ wa-gateway node(s)
                             ▲                    │ router                    │
                             │                    └─ sticky contacts          │
                  Poller ────┘ GET /api/sessions (every poll_interval)        │
+                   ├─ node circuit breaker, session recovery (POST …/start)  │
                  Webhook receiver ◀── POST /v1/hooks/openwa/{node} (HMAC) ───┘
+                            │ status change + event, one transaction
+                            ▼
+                 tenant_events (outbox) ──▶ Webhook delivery ──▶ tenant endpoint (HMAC)
 ```
 
 One binary runs every component (`msgproxy serve`). Several instances can share one database:
-queue claims use row locks, and the poller is idempotent.
+queue claims use row locks, the poller is idempotent, and the node circuits, quotas and outbox
+are in the database. Only the request-rate buckets are per instance.
 
 ## Data model
 
@@ -25,6 +30,37 @@ queue claims use row locks, and the poller is idempotent.
 | `messages` | The queue and the record: request, status, chosen session, pin flag, attempts, lease, deadline, provider message id, last error. Unique on `(tenant, idempotency_key)`. |
 | `message_attempts` | One row per send to a node, with the classified outcome. The source for per-session budgets. |
 | `webhook_events` | `(node, X-OpenWA-Idempotency-Key)` already processed, for de-duplication. |
+| `plans` | Named limits: requests per minute and burst, messages per day and month, messages waiting. `NULL` is "no limit". `tenants.plan` names the tenant's plan (`default` at first). |
+| `tenant_usage` | Messages accepted per tenant and UTC day / UTC month. Incremented in the transaction that inserts the message. |
+| `recent_requests` | The latest message per `(tenant, request hash)`, for the duplicate window. |
+| `nodes` | One row per configured node: failures in a row, when they began, and the circuit (`circuit_opened_at`, `circuit_open_until`, trips). Shared by every instance. |
+| `webhook_endpoints` | One per tenant: URL, signing secret, subscribed event types, enabled flag, and its health (failures in a row, pause). |
+| `tenant_events` | The outbox and the record of events for tenants: type, payload, delivery status, attempts, replays, lease. |
+| `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint. |
+| `audit_log` | Who did what: actor, action, target, detail, address, request id. Append-only. |
+
+`sessions` also carries `last_ready_at` and the recovery state (`recovery_started_at`,
+`recovery_attempts`, `recovery_next_at`).
+
+## Tenant isolation
+
+A tenant must not be able to slow down, starve or use up what belongs to another. Four
+mechanisms, from the front door inwards:
+
+| Mechanism | Stops | Where |
+|---|---|---|
+| **Rate limit** (token bucket per tenant) | A tenant flooding the API | `auth::authenticate`, before the handler runs. Buckets live in the process (`src/ratelimit.rs`): with N instances a tenant can use N times its rate. |
+| **Quota** (messages per UTC day / month) | Sending more than the plan | `store::accept_message`: the counters are incremented in the transaction that inserts the message, and the insert is rolled back when a counter passes its limit. Exact across instances and under concurrency (the counter row is locked). |
+| **Queue cap** (messages waiting) | A backlog that grows without bound | The same transaction. Because the usage row is locked first, a tenant's requests take turns and the count is exact. |
+| **Fair claim** | A backlog keeping other tenants' messages out of the dispatcher | `store::claim_messages`, below. |
+
+A message is accepted, counted and audited in one transaction, or not at all. The order inside
+it matters: the idempotency key is checked first, so a retry of an accepted request gets its
+message back even when the quota is used up or the queue is full, and counts nothing.
+
+Webhook delivery has the same protections: at most four events of one tenant per claim, tenants
+taking turns, and an endpoint that fails is paused (`webhook_endpoints.paused_until`), so a dead
+endpoint does not occupy the delivery workers.
 
 ## Session health
 
@@ -43,6 +79,7 @@ A session is **eligible** only when all of these hold:
 | Seen by the poller within `health.stale_after_secs` | `stale` |
 | No WhatsApp restriction in force (`restriction` null or expired) | `restricted_<kind>` |
 | Not cooling down (`cooldown_until` in the past) | `cooling_down` |
+| The node's circuit is closed ([below](#node-circuit-breaker)) | `node_circuit_open` |
 | Sends in the last minute below `limits.per_session_per_minute` | `minute_budget_exhausted` |
 | Sends in the last 24 h below `limits.per_session_per_day` | `day_budget_exhausted` |
 | If `health.max_idle_secs > 0`: `lastActive` within it | `idle` |
@@ -58,7 +95,7 @@ score = 100
 clamped to `[1, 100]`. Ties go to the session with fewer sends in the last minute, then the one
 used least recently, then the lowest id, so the choice is deterministic.
 
-**Cooldown (circuit breaker).** Every send outcome that blames the session (not sent, or
+**Cooldown (the per-session breaker).** Every send outcome that blames the session (not sent, or
 ambiguous with the session at fault) increments `consecutive_failures` and cools the session down
 for `health.cooldown_base_secs × 2^(failures − 1)`, capped at `health.cooldown_max_secs`
 (30 s, 60 s, 120 s, … 900 s with the defaults). A gateway-provided `Retry-After` /
@@ -67,6 +104,70 @@ never shortened. A successful send resets the counter and clears the cooldown.
 
 Whenever msgproxy asks a node about one session (the `400` check below), it stores the answer
 at once instead of waiting for the next poll.
+
+## Node circuit breaker
+
+A session cooldown protects one number. When a whole node stops answering, the circuit breaker
+(`src/breaker.rs`) stops every request to it.
+
+```
+closed ──failure_threshold failures in a row──▶ open ──open period over──▶ probing
+   ▲                                             ▲                           │
+   └──────────────── the probe (a poll) succeeds ┼───────────────────────────┤
+                                                 └──── the probe fails ──────┘
+```
+
+| | |
+|---|---|
+| **What counts as a failure** | A failed poll of the node's session list (no answer, an error status, an unreadable body), and a connection that could not be opened (for a send or a session start). |
+| **What does not** | Any answer or timeout of a send that was accepted on a connection: that is about one session, which cools down on its own. So a tenant's broken session can never open the circuit for the other tenants on the node. |
+| **What resets the count** | A successful poll. |
+| **Open** | For `circuit_breaker.open_secs`, doubling each time in a row up to `open_max_secs`. The node's sessions are ineligible (`node_circuit_open`); the poller does not ask it either. |
+| **Probing** | The first poll after the open period. It risks no message. Success closes the circuit; failure opens it again for twice as long. |
+| **Trips forgotten** | After the circuit has stayed closed for longer than `open_max_secs`. |
+
+The state is in `nodes`, so every instance sees the same circuit, and it survives a restart.
+The transitions are single conditional updates: of many concurrent failures exactly one opens
+the circuit. Both transitions are written to the audit log (`node.circuit_opened`,
+`node.circuit_closed`). `msgproxy node list` shows the circuits; `msgproxy node reset <name>`
+closes one by hand.
+
+For delivery, an open circuit only ever **removes** candidates. An unpinned message goes to a
+session on another node; a pinned message waits for its own session, exactly as it does for a
+cooldown.
+
+## Session recovery
+
+No engine survives a restart of a wa-gateway node. OpenWA marks the sessions it was running
+`disconnected` when it starts and, unless its `AUTO_START_SESSIONS` is on, leaves them down
+until `POST /api/sessions/{id}/start` is called. msgproxy makes that call for the sessions it
+uses (`src/recovery.rs`), so a node restart heals without an operator:
+
+1. The poller sees the node failing (a failed poll, or a refused connection), then answering
+   again.
+2. On that first good poll, every session that is **assigned to a tenant, linked (has a
+   phone), was listed `ready` on the last good poll before the outage**, and is now
+   `disconnected` without an engine, goes into recovery.
+3. Each poll starts at most `recovery.starts_per_poll` of them (launching an engine is heavy;
+   OpenWA paces its own auto-start the same way). A session that is `initializing` or
+   `authenticating` is left to come up. One that falls back to `disconnected` is started again
+   after `retry_base_secs × 2^attempts`, `max_attempts` times.
+4. A session listed `ready` with an engine has recovered: messages waiting for exactly that
+   session (pinned after an uncertain attempt, or sent with `session`) become due at once.
+5. A session that needs a person (`qr_ready`, `action_required`, `failed`), was unassigned, or
+   used all its attempts is given up on, and not tried again until it has been seen `ready`.
+
+`recovery.restart_sessions` chooses the trigger: `after_node_outage` (the default, above),
+`always` (any assigned, linked session that is `disconnected` without an engine, whatever the
+cause: use it when nothing else restarts sessions and a session stopped on the node should
+come back), or `never`. With `after_node_outage`, a session that goes down while its node keeps
+answering is left alone: someone stopped it, or WhatsApp dropped it, and that is not msgproxy's
+decision. A restart so quick that msgproxy never saw the node fail (shorter than one poll
+interval, with nothing sent meanwhile) is not noticed; `always` covers that case.
+
+Recovery never sends a message and never moves one. Every step is in the audit log
+(`session.recovery_started`, `session.recovery_start`, `session.recovered`,
+`session.recovery_abandoned`), and `GET /v1/sessions` shows `recovering`.
 
 ## Routing
 
@@ -142,19 +243,44 @@ queued ─▶ sending ─▶ sent ─▶ delivered ─▶ read
 Receipts only move a message forward (`sent → delivered → read`); a late `delivered` after `read`
 is ignored.
 
+**Duplicates, end to end.** Four places could send or report something twice; each has its own
+guard:
+
+| Where | Guard |
+|---|---|
+| A client retries a request | `Idempotency-Key`: unique per tenant, so concurrent retries queue one message. Without a key: the optional duplicate window (`limits.dedupe_window_secs`). |
+| msgproxy retries a send | The rules above: only the same session, with the same `mp-<message id>` key. |
+| The gateway redelivers a webhook | `webhook_events`: each `X-OpenWA-Idempotency-Key` is applied once. |
+| msgproxy redelivers an event to a tenant | Delivery is at least once by design; every delivery of an event carries the same `X-Msgproxy-Event-Id` for the receiver to drop repeats. |
+
 ## Queue
 
 `messages` is the queue. A dispatcher worker claims a batch in one statement:
 
 ```sql
+WITH candidates AS (
+    SELECT c.*, row_number() OVER (PARTITION BY t.id ORDER BY c.next_attempt_at, c.id) AS turn
+      FROM tenants t
+     CROSS JOIN LATERAL (                       -- each tenant's oldest due messages
+           SELECT id, status AS prev_status, next_attempt_at FROM messages m
+            WHERE m.tenant_id = t.id
+              AND ((status = 'queued'  AND next_attempt_at <= now)
+                OR (status = 'sending' AND locked_until    <  now))
+            ORDER BY next_attempt_at, id
+            LIMIT batch FOR UPDATE OF m SKIP LOCKED) c),
+due AS (SELECT id, prev_status FROM candidates
+         ORDER BY turn, next_attempt_at, id LIMIT batch)
 UPDATE messages SET status = 'sending', locked_until = now + lease, lease_id = gen_random_uuid()
-WHERE id IN (SELECT id FROM messages
-             WHERE (status = 'queued'  AND next_attempt_at <= now)
-                OR (status = 'sending' AND locked_until    <  now)
-             ORDER BY next_attempt_at
-             LIMIT batch FOR UPDATE SKIP LOCKED)
+  FROM due WHERE messages.id = due.id
 RETURNING …
 ```
+
+**Tenants take turns** (`turn`): a batch takes every tenant's oldest due message first, then
+every tenant's second oldest, and so on until it is full. A tenant with a backlog of any size
+therefore never keeps another tenant's message out of a batch, a tenant alone still fills whole
+batches, and when there are more tenants than slots the ones whose oldest message has waited
+longest go first. The claim touches each tenant once (two index probes for a tenant with
+nothing due), which is fine for thousands of tenants; see the known limits below.
 
 Every later write about the message (`session_id` before the call, the outcome after it) carries
 `WHERE lease_id = <the claim's lease>`. A worker that lost its lease therefore cannot send (the
@@ -169,8 +295,98 @@ Messages of one batch are processed concurrently. Send budgets are read before t
 written, so concurrent workers can exceed a per-minute budget by at most the number of messages
 in flight for that session.
 
-Known limit (M2): a receipt that arrives before msgproxy has stored the `messageId` of a `201`
-(a few milliseconds) is not applied.
+Known limits:
+
+- A receipt that arrives before msgproxy has stored the `messageId` of a `201` (a few
+  milliseconds) is not applied.
+- A worker processes a batch to the end before it claims again, so a message can wait behind
+  the slowest send of every busy worker (at most a node's `timeout_secs`). Fair claiming
+  bounds how much of a batch one tenant gets, not how long its sends take.
+- The fair claim visits every tenant. With tens of thousands of tenants it should start from
+  the tenants that have due messages instead.
+
+## Tenant webhooks
+
+Events for tenants go through a transactional outbox (`src/events.rs`, `src/webhooks.rs`):
+
+1. **Record.** The statement that changes a message's status (`sent`, `delivered`, `read`,
+   `failed`, `unknown`) and the insert of the event run in **one transaction**. A status change
+   is never reported without having happened and never happens without its event. A worker that
+   lost its lease writes neither. Nothing is recorded for a tenant without an endpoint, or for
+   an event type the endpoint does not subscribe to; for a disabled endpoint the event is
+   stored as `skipped`.
+2. **Deliver.** Delivery workers claim due events with a lease, like the dispatcher claims
+   messages, and `POST` them, signed (`X-Msgproxy-Signature`: HMAC-SHA256 over
+   `<timestamp>.<body>`). `2xx` → `delivered`; anything else → retried after
+   `retry_base_secs × 2^(attempt−1)` (at most `retry_max_secs`) until `max_attempts`, then
+   `failed`. Each request is logged in `tenant_event_deliveries`.
+3. **Replay.** Any stored event can be scheduled again (`POST /v1/events/{id}/replay`,
+   `POST /v1/events/replay`, `msgproxy webhook replay`): `status = pending`, attempts back to
+   zero, `replays + 1`. The event keeps its id and its payload, so a receiver that already has
+   it can tell.
+
+Delivery is at least once: an event whose worker died is delivered again when its lease
+expires, and a replay repeats on purpose. The event id is the receiver's key for dropping
+repeats.
+
+**The endpoint URL is hostile input.** A tenant chooses it, and msgproxy runs inside the
+operator's network. Unless the operator allows otherwise, msgproxy only connects to public
+addresses:
+
+- The URL must be `https`, without credentials; IP literals and names like `localhost` are
+  checked when it is stored.
+- At every delivery the name is resolved by a resolver that drops private, loopback,
+  link-local, carrier-NAT, documentation, multicast and reserved addresses (IPv4, IPv6, and
+  IPv4 carried inside IPv6: mapped, NAT64, 6to4), and the connection is made to what remains.
+  A name that resolves to an internal address later, or to both kinds, does not get through.
+- Redirects are never followed, and no HTTP proxy is used (a proxy would resolve the name
+  itself).
+
+## Audit log
+
+`audit_log` records who did what (`src/audit.rs`):
+
+| Actor | Recorded |
+|---|---|
+| `api_key` (a client) | Every request that changes something: `message.create`, `webhook.set`, `webhook.rotate_secret`, `webhook.delete`, `event.replay`, `events.replay`. With the key's id and prefix, the client address and the request id. |
+| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.circuit_reset`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
+| `system` (msgproxy) | `node.circuit_opened`, `node.circuit_closed`, `session.recovery_*`, `session.recovered`. |
+
+An API or CLI record is written in the transaction that makes the change: there is no change
+without its record, and no record of a change that was rolled back. Refused requests and reads
+are not recorded (they are in the logs). Message text, API keys and secrets are never written;
+the recipient number is.
+
+The client address is the connection's, or, behind `trusted_proxy_hops` reverse proxies, the
+entry that many places from the right of `X-Forwarded-For`. Anything further left was written
+by the client and is not believed.
+
+Tenants read their own records (`GET /v1/audit-logs`); records that belong to no tenant
+(plans, nodes) are for operators (`msgproxy audit list`). Records older than
+`audit.retention_days` are deleted.
+
+## Graceful shutdown
+
+On `SIGTERM` or Ctrl-C (`src/server.rs`):
+
+1. **Drain.** `/readyz` answers `503 draining`; everything keeps working for
+   `shutdown.drain_delay_secs`, so a load balancer can stop routing here first.
+2. **Stop taking work.** The listener closes; requests already received are answered. Workers
+   stop claiming. A message or event that was claimed but whose request has not started goes
+   back to the queue at once, unchanged (a taken-over message keeps its pin). A request that is
+   on the wire is waited for, so its answer is recorded and the message does not become
+   uncertain.
+3. **Give up.** After `shutdown.grace_secs` whatever still runs is abandoned.
+
+Step 3 loses nothing, by the same rules as a crash: an abandoned message keeps its lease, and
+whoever takes it over when the lease expires retries only the session it was sent to, with the
+same idempotency key. What graceful shutdown adds is that this is the exception: normally
+every send in flight gets its answer, and nothing waits for a lease to expire. That needs
+`grace_secs` to exceed the slowest node's `timeout_secs` (checked at start, with a warning) and
+the container to be given at least `drain_delay_secs + grace_secs` before it is killed
+(`docs/operations.md`).
+
+A second signal exits at once.
 
 ## Webhooks from OpenWA
 
@@ -190,3 +406,9 @@ the node's `webhook_secret`:
 - Node API keys and webhook secrets live in the config file, never in the database or logs.
 - The webhook endpoint accepts nothing without a valid signature.
 - Request bodies are capped at 64 KiB.
+- Webhook signing secrets (`whsec_…`) are stored as given, because signing needs them; they are
+  shown once, on creation and on rotation, and never appear in the audit log or in logs.
+- msgproxy only connects to public addresses for tenant webhooks (see
+  [Tenant webhooks](#tenant-webhooks)).
+- A tenant only ever reads its own messages, sessions, events and audit records: every query
+  for a client filters by the tenant of its API key.
