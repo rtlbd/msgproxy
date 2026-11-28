@@ -5,3 +5,4 @@ docs
 tests
 *.md
 config.toml
+.claude
