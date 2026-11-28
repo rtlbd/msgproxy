@@ -404,11 +404,8 @@ async fn shared_gauges(state: &AppState, out: &mut String) -> sqlx::Result<()> {
         eligible.insert(name.clone(), 0);
         recovering.insert(name.clone(), 0);
     }
-    for row in store::all_sessions(&state.db, now).await? {
-        // Only sessions a tenant uses: an unassigned session is never sent through.
-        if row.tenant_id.is_none() {
-            continue;
-        }
+    // Only sessions a tenant uses: an unassigned session is never sent through.
+    for row in store::assigned_sessions(&state.db, now).await? {
         *by_status
             .entry((row.node.clone(), row.status.clone()))
             .or_insert(0) += 1;

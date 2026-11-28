@@ -247,8 +247,23 @@ $MP node list
   nodes and add them again.
 - Without `--webhook-secret`, msgproxy makes one up, which is all that is needed when it
   registers the webhooks itself (`public_url`).
+- `node add --replace` changes a node (its address, key, timeout, size). Its webhook secret
+  stays as it is unless `--webhook-secret` names a new one. **A new secret is a change with a
+  gap**: msgproxy checks webhooks against the new secret within one poll interval, while each
+  of the node's sessions keeps signing with the old one until its webhook is registered again
+  (`registration.per_poll` sessions per poll, with `public_url`; by hand otherwise). Receipts
+  and inbound messages of a session are refused (`401`) in between, and the gateway drops a
+  webhook after its retries. Change a webhook secret when the node is quiet. The same holds for
+  `webhook_secret` of a node in `config.toml`.
+- The address must be a plain `http(s)://host[:port]`: no credentials in it (the key is
+  `--api-key`), no query. A sealed key opens only for the address it was added with, so an
+  address changed directly in the database makes the node unusable rather than send its key
+  elsewhere: change it with `node add --replace`.
+- A name the database already knows from a configuration file (this instance's, or another's
+  that polled it) is refused without `--replace`.
 - `node disable` drains a node before maintenance: nothing is sent through it and no session is
-  placed on it, while its state stays visible. `node enable` puts it back.
+  placed on it, while its state stays visible. `node enable` puts it back. Both, `node reset`
+  and `session assign` work from a shell without `MSGPROXY_SECRET_KEY` too.
 - `node remove` refuses while tenants have sessions on the node (`--force` overrides; they
   become `node_not_configured`).
 - Passing a key in an environment variable keeps it out of the shell history and the process
@@ -269,7 +284,14 @@ $MP tenant set-plan acme team
 The tenant then creates and links sessions itself ([api.md](api.md#sessions)); each one is
 placed on the node with the fewest sessions. `$MP tenant usage acme` shows how many it has.
 Sessions you assign with `session assign` count towards the same limit and stay yours to manage:
-the tenant cannot link, restart or delete them.
+the tenant cannot link, restart or delete them. That holds for a session a tenant created,
+too, once you unassign it or assign it to another tenant: from then on it is yours.
+
+Nothing a tenant starts is left half done on a node. A creation whose answer from the node was
+lost is cleaned up by the poller (audit action `session.unfinished_removed`; the log says `a
+session whose creation was never finished was deleted on the node`), and a deletion taken by an
+instance without access to the node is finished by one that has. Sessions named `mp-…` on a
+node are msgproxy's: do not create sessions with such names by hand.
 
 ## Metrics
 
@@ -444,12 +466,21 @@ Upgrading to the release with inbound messages, webhook registration and metrics
   `webhook_secret` and adds the `message.received` event.
 - `/metrics` stays off until `metrics.token` is set.
 
-Upgrading to the release with nodes at runtime and tenant-created sessions (migration `0013`):
+- **An upgrade stops before it starts if an index is INVALID** (`not migrating: the index … is
+  INVALID`). `0010` and `0011` drop the indexes that `0007` and `0008` replaced; had one of
+  those two builds been interrupted, the queue would be left without an index. Run the
+  `REINDEX INDEX CONCURRENTLY <name>` the message names and start again. Nothing is changed
+  before that. (With no migration pending, an invalid index only gets the warning.)
+- A node outage that is in progress during the upgrade is still recovered from afterwards.
+
+Upgrading to the release with nodes at runtime and tenant-created sessions (migrations `0013`
+and `0014`):
 
 - Every existing plan gets `max_sessions = 0`: no tenant can create sessions until a plan says
   how many.
 - Nodes in `config.toml` keep working unchanged. `MSGPROXY_SECRET_KEY` is needed only once a
   node is added with `node add`.
+- `0014` adds a small table (`session_provisions`) and one column on `sessions`; nothing to do.
 
 ## Development
 

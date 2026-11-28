@@ -654,6 +654,122 @@ async fn a_session_that_went_down_before_the_outage_is_not_restarted(db: PgPool)
     assert_eq!(h.starts_of("stopped").await, 0);
 }
 
+async fn stamps(h: &Harness, remote_id: &str) -> (Option<OffsetDateTime>, Option<OffsetDateTime>) {
+    sqlx::query_as(
+        "SELECT s.last_ready_at, n.last_polled_at FROM sessions s JOIN nodes n ON n.name = s.node \
+          WHERE s.remote_id = $1",
+    )
+    .bind(remote_id)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap()
+}
+
+fn listed(value: Value) -> msgproxy::openwa::RemoteSession {
+    serde_json::from_value(value).unwrap()
+}
+
+/// The node has an outage and comes back with `id` down; returns what the poll after it did.
+async fn outage_and_return(h: &Harness, id: &str) -> msgproxy::poller::PollReport {
+    h.node_list_fails(500).await;
+    h.poll().await;
+    h.node_lists(vec![down(id)]).await;
+    h.node_start_answers(id, 200).await;
+    h.poll().await
+}
+
+#[sqlx::test]
+async fn an_outage_that_spans_the_upgrade_still_brings_its_sessions_back(db: PgPool) {
+    let h = harness(db).await;
+    h.ready_sessions(&["up"]).await;
+    // The node's last good poll was made by the version before this one, which did not record
+    // its instant yet. Then the node fails, and this version is deployed while it is down.
+    sqlx::query("UPDATE nodes SET last_polled_at = NULL")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let report = outage_and_return(&h, "up").await;
+    assert_eq!((report.recovery.begun, report.recovery.started), (1, 1));
+    assert_eq!(h.starts_of("up").await, 1);
+    assert!(stamps(&h, "up").await.1.is_some(), "recorded from now on");
+}
+
+#[sqlx::test]
+async fn a_poll_that_writes_late_does_not_set_the_stamps_back(db: PgPool) {
+    let h = harness(db).await;
+    h.ready_sessions(&["up"]).await;
+    let (ready_at, polled_at) = stamps(&h, "up").await;
+    assert!(ready_at.is_some() && ready_at == polled_at);
+
+    // A second instance began its poll a little earlier and writes its result only now.
+    let earlier = ready_at.unwrap() - time::Duration::seconds(3);
+    store::upsert_remote_session(
+        &h.state.db,
+        common::NODE,
+        &listed(remote("up", "ready", true)),
+        earlier,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stamps(&h, "up").await,
+        (ready_at, polled_at),
+        "the session's stamp does not go back behind its node's"
+    );
+    store::node_poll_succeeded(
+        &h.state.db,
+        common::NODE,
+        earlier,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stamps(&h, "up").await, (ready_at, polled_at));
+
+    // So the session still counts as up at the node's last good poll, and is brought back.
+    let report = outage_and_return(&h, "up").await;
+    assert_eq!((report.recovery.begun, report.recovery.started), (1, 1));
+}
+
+#[sqlx::test]
+async fn a_look_at_one_session_between_polls_is_not_a_poll(db: PgPool) {
+    let h = harness(db).await;
+    h.ready_sessions(&["stopped"]).await;
+    let (ready_at, _) = stamps(&h, "stopped").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A poll begins. While it waits for the node, the dispatcher asks the node about this one
+    // session (after a refused send) and finds it ready; then somebody stops the session, and
+    // the poll's list, which arrives last, says so.
+    let poll_began = OffsetDateTime::now_utc();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    store::refresh_remote_session(
+        &h.state.db,
+        common::NODE,
+        &listed(remote("stopped", "ready", true)),
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stamps(&h, "stopped").await.0,
+        ready_at,
+        "only a poll says what a poll saw"
+    );
+    h.node_lists(vec![down("stopped")]).await;
+    assert_eq!(
+        msgproxy::poller::poll_once(&h.state, poll_began)
+            .await
+            .nodes_ok,
+        1
+    );
+
+    // The outage that follows is not what stopped it: it is left alone.
+    let report = outage_and_return(&h, "stopped").await;
+    assert_eq!((report.recovery.begun, report.recovery.started), (0, 0));
+    assert_eq!(h.starts_of("stopped").await, 0);
+}
+
 /// Makes every write (`on`: `INSERT OR UPDATE`, or `UPDATE`) to the sessions table that
 /// matches `condition` fail, as a database in trouble would. Returns the statement that
 /// removes the fault again.
@@ -839,6 +955,77 @@ async fn a_database_migrated_by_a_newer_version_is_accepted(db: PgPool) {
         .await
         .unwrap();
     assert!(msgproxy::MIGRATOR.run(&db).await.is_err());
+}
+
+#[sqlx::test(migrations = false)]
+async fn an_upgrade_stops_before_it_drops_an_index_whose_replacement_is_invalid(db: PgPool) {
+    let applied = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM _sqlx_migrations")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let has_index = |name: &'static str| {
+        let db = db.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+                .bind(name)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let set_valid = |valid: bool| {
+        let db = db.clone();
+        async move {
+            sqlx::query(
+                "UPDATE pg_index SET indisvalid = $1 \
+                  WHERE indexrelid = 'messages_tenant_due'::regclass",
+            )
+            .bind(valid)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+
+    // The schema of the release before the old queue indexes are dropped (migrations 1 to 8),
+    // where building the index that replaces one of them was interrupted: the index exists,
+    // its migration counts as applied, and the planner does not use it.
+    let released: Vec<_> = msgproxy::MIGRATOR
+        .iter()
+        .filter(|m| m.version <= 8)
+        .cloned()
+        .collect();
+    sqlx::migrate::Migrator::with_migrations(released)
+        .run(&db)
+        .await
+        .unwrap();
+    assert_eq!(applied().await, 8);
+    set_valid(false).await;
+
+    // Migrating on would drop `messages_due`, the only index the queue still has.
+    let refused = msgproxy::migrate(&db).await.unwrap_err().to_string();
+    assert!(refused.contains("messages_tenant_due"), "{refused}");
+    assert!(refused.contains("REINDEX INDEX CONCURRENTLY"), "{refused}");
+    assert_eq!(applied().await, 8, "nothing was applied");
+    assert!(has_index("messages_due").await, "and nothing was dropped");
+
+    // The operator repairs the index; the upgrade goes through.
+    sqlx::query("REINDEX INDEX CONCURRENTLY messages_tenant_due")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(store::invalid_indexes(&db).await.unwrap().is_empty());
+    msgproxy::migrate(&db).await.unwrap();
+    assert_eq!(applied().await, msgproxy::MIGRATOR.iter().count() as i64);
+    assert!(!has_index("messages_due").await);
+
+    // With nothing left to apply, an invalid index does not stop a start: `serve` warns about
+    // it and runs, as before.
+    set_valid(false).await;
+    msgproxy::migrate(&db).await.unwrap();
+    set_valid(true).await;
 }
 
 #[sqlx::test]

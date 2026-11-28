@@ -49,10 +49,13 @@ async fn add_node(
             name,
             base_url,
             api_key_sealed: &key
-                .seal(&seal_context(name, "api_key"), common::NODE_KEY)
+                .seal(&seal_context(name, "api_key", base_url), common::NODE_KEY)
                 .unwrap(),
             webhook_secret_sealed: &key
-                .seal(&seal_context(name, "webhook_secret"), OTHER_SECRET)
+                .seal(
+                    &seal_context(name, "webhook_secret", base_url),
+                    OTHER_SECRET,
+                )
                 .unwrap(),
             timeout_secs: timeout,
             max_sessions,
@@ -287,6 +290,13 @@ struct FakeState {
     refuse_create: Option<u16>,
     /// Answer `DELETE` with this status.
     refuse_delete: Option<u16>,
+    /// Create the session, then answer `POST /api/sessions` with this status: the node did the
+    /// work and its answer was lost.
+    lose_create_answer: Option<u16>,
+    /// Create the session at once, and answer only after this long.
+    create_delay: Option<std::time::Duration>,
+    /// Answer `POST …/start` with this status.
+    refuse_start: Option<u16>,
 }
 
 impl wiremock::Respond for FakeNode {
@@ -335,7 +345,14 @@ impl wiremock::Respond for FakeNode {
                     "phone": null, "engineLoaded": false, "lastActive": null, "restriction": null
                 });
                 state.sessions.push(session.clone());
-                ResponseTemplate::new(201).set_body_json(session)
+                if let Some(status) = state.lose_create_answer {
+                    return error(status, "the node fell over after creating it");
+                }
+                let created = ResponseTemplate::new(201).set_body_json(session);
+                match state.create_delay {
+                    Some(delay) => created.set_delay(delay),
+                    None => created,
+                }
             }
             (_, [id, rest @ ..]) => {
                 let Some(index) = state.sessions.iter().position(|s| s["id"] == *id) else {
@@ -353,6 +370,9 @@ impl wiremock::Respond for FakeNode {
                         ResponseTemplate::new(204)
                     }
                     ("POST", ["start"]) => {
+                        if let Some(status) = state.refuse_start {
+                            return error(status, "no engine to spare");
+                        }
                         if state.sessions[index]["engineLoaded"] == true {
                             return error(400, "Session already started or already starting");
                         }
@@ -424,6 +444,15 @@ impl FakeNode {
                 "status": "ready", "phone": "8801700000000", "engineLoaded": true
             }));
         }
+    }
+
+    /// Puts a session of this name on the node, as a creation msgproxy never heard back from.
+    fn preload_named(&self, name: &str) -> String {
+        let id = Uuid::new_v4().to_string();
+        self.inner.lock().unwrap().sessions.push(json!({
+            "id": id, "name": name, "status": "created", "phone": null, "engineLoaded": false
+        }));
+        id
     }
 
     /// The phone was linked: the session is ready.
@@ -878,7 +907,7 @@ async fn a_tenant_manages_only_the_sessions_it_created(db: PgPool) {
     let mut conn = h.state.db.acquire().await.unwrap();
     let now = OffsetDateTime::now_utc();
     assert!(
-        !store::retire_session(&mut conn, h.tenant_id, operators, now)
+        !store::retire_session(&mut conn, h.tenant_id, operators, now, false)
             .await
             .unwrap()
     );
@@ -887,7 +916,8 @@ async fn a_tenant_manages_only_the_sessions_it_created(db: PgPool) {
             &mut conn,
             h.tenant_id,
             Uuid::parse_str(&theirs).unwrap(),
-            now
+            now,
+            false
         )
         .await
         .unwrap()
@@ -1198,5 +1228,543 @@ async fn a_pinned_message_whose_session_row_is_gone_ends_unknown_at_once(db: PgP
     assert!(
         h.sends_to(&s[1].0).await.is_empty(),
         "never through the other number"
+    );
+}
+
+// ---- a creation or a deletion that was cut off leaves nothing behind -------------------------
+
+async fn provisions(h: &Harness) -> Vec<(String, bool)> {
+    sqlx::query_as(
+        "SELECT remote_name, abandoned_at IS NOT NULL FROM session_provisions ORDER BY created_at",
+    )
+    .fetch_all(&h.state.db)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn a_creation_whose_answer_is_lost_leaves_no_session_on_the_node(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(1)).await;
+    // The node creates the session and then fails to say so.
+    fake.inner.lock().unwrap().lose_create_answer = Some(502);
+    let (status, body) = create(&h, &h.key, json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        fake.sessions().len(),
+        1,
+        "the node has a session nobody owns"
+    );
+    assert_eq!(h.count("SELECT count(*) FROM sessions").await, 0);
+    let pending = provisions(&h).await;
+    assert_eq!(pending.len(), 1, "but msgproxy knows it asked for one");
+    assert!(pending[0].1, "and that nobody will finish it");
+    let orphan = fake.sessions()[0]["name"].as_str().unwrap().to_owned();
+    assert_eq!(pending[0].0, orphan);
+
+    // The tenant is not held up by it: its plan allows one session, and it gets one.
+    fake.inner.lock().unwrap().lose_create_answer = None;
+    let (status, body) = create(&h, &h.key, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let kept = body["remote_id"].as_str().unwrap().to_owned();
+    assert_eq!(fake.sessions().len(), 2);
+
+    // The next poll finds the orphan on the node by its name and deletes it there.
+    fake.calls();
+    let report = h.poll().await;
+    assert_eq!(report.cleanup.orphans_removed, 1);
+    let left = fake.sessions();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(
+        left[0]["id"],
+        kept.as_str(),
+        "the tenant's session is untouched"
+    );
+    assert!(provisions(&h).await.is_empty());
+    assert!(
+        h.audit_actions(Some(h.tenant_id))
+            .await
+            .contains(&"session.unfinished_removed".to_owned())
+    );
+    // And it no longer takes a place on the node.
+    h.poll().await;
+    assert_eq!(
+        h.count("SELECT count(*) FROM sessions WHERE status <> 'gone'")
+            .await,
+        1
+    );
+    assert_eq!(h.poll().await.cleanup.orphans_removed, 0);
+}
+
+#[sqlx::test]
+async fn a_node_that_said_no_or_was_never_reached_leaves_no_creation_behind(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(1)).await;
+    // A refusal proves that nothing was created: nothing to look for later.
+    fake.inner.lock().unwrap().refuse_create = Some(429);
+    let (status, _) = create(&h, &h.key, json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(provisions(&h).await.is_empty());
+    assert!(fake.sessions().is_empty());
+}
+
+#[sqlx::test]
+async fn a_creation_goes_on_when_the_client_hangs_up(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(3)).await;
+    fake.inner.lock().unwrap().create_delay = Some(std::time::Duration::from_millis(600));
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Bearer {}", h.key))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    // The client gives up while the node is still working: the request is dropped.
+    let hung_up = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        h.app.clone().oneshot(request),
+    )
+    .await;
+    assert!(hung_up.is_err(), "the request was still running");
+    assert_eq!(fake.sessions().len(), 1, "the node was already asked");
+
+    // The creation finishes all the same, and the session belongs to the tenant.
+    let mut owned = 0;
+    for _ in 0..100 {
+        owned = h
+            .count("SELECT count(*) FROM sessions WHERE self_service AND tenant_id IS NOT NULL")
+            .await;
+        if owned == 1 && provisions(&h).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(owned, 1, "recorded although nobody waited for the answer");
+    assert!(provisions(&h).await.is_empty());
+    let list = h.get("/v1/sessions").await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(
+        list["sessions"][0]["remote_id"],
+        fake.sessions()[0]["id"],
+        "the session on the node is the tenant's, not an orphan"
+    );
+    assert_eq!(h.poll().await.cleanup.orphans_removed, 0);
+    assert_eq!(fake.sessions().len(), 1);
+}
+
+#[sqlx::test]
+async fn a_poll_in_the_middle_of_a_creation_does_not_get_in_its_way(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(5)).await;
+    fake.inner.lock().unwrap().create_delay = Some(std::time::Duration::from_millis(500));
+    let request = || {
+        let (app, key) = (h.app.clone(), h.key.clone());
+        tokio::spawn(async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        })
+    };
+
+    // The node has the session already and has not answered yet, when a poll lists the node:
+    // the poll makes a row for a session it does not know.
+    let creating = request();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(fake.sessions().len(), 1);
+    assert_eq!(h.poll().await.sessions_seen, 1);
+    assert_eq!(h.count("SELECT count(*) FROM sessions").await, 1);
+    // The creation takes that row over instead of failing on it.
+    assert_eq!(creating.await.unwrap(), StatusCode::CREATED);
+    assert_eq!(
+        h.count("SELECT count(*) FROM sessions WHERE self_service AND tenant_id IS NOT NULL")
+            .await,
+        1
+    );
+    assert_eq!(h.count("SELECT count(*) FROM sessions").await, 1);
+    assert_eq!(
+        fake.sessions().len(),
+        1,
+        "and nothing was deleted on the node"
+    );
+
+    // The other way round: a poll began (and listed the node) before the session existed, and
+    // finishes after the creation is recorded. It must not take the new session for one that
+    // vanished from the node. (The session cannot be started here, so nothing looks at it
+    // again after it is recorded: its row is exactly as the creation left it.)
+    fake.inner.lock().unwrap().refuse_start = Some(503);
+    let creating = request();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let poll_began = OffsetDateTime::now_utc();
+    assert_eq!(creating.await.unwrap(), StatusCode::CREATED);
+    let marked = store::mark_missing_sessions_gone(&h.state.db, common::NODE, poll_began)
+        .await
+        .unwrap();
+    assert_eq!(
+        marked, 1,
+        "only the first session, which this poll did not list"
+    );
+    assert_eq!(
+        h.count("SELECT count(*) FROM sessions WHERE status <> 'gone'")
+            .await,
+        1,
+        "the session created meanwhile is not marked gone"
+    );
+}
+
+#[sqlx::test]
+async fn a_creation_nobody_finished_is_given_up_and_taken_off_the_node(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(5)).await;
+    let now = OffsetDateTime::now_utc();
+    // What an instance that stopped in the middle of creations leaves behind: the record, and
+    // perhaps the session on the node.
+    let leave = |name: &'static str, age: time::Duration, abandoned: Option<time::Duration>| {
+        let db = h.state.db.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO session_provisions (id, tenant_id, node, pool, remote_name, \
+                                                 created_at, abandoned_at) \
+                 VALUES (gen_random_uuid(), $1, $2, 'default', $3, $4, $5)",
+            )
+            .bind(h.tenant_id)
+            .bind(common::NODE)
+            .bind(name)
+            .bind(now - age)
+            .bind(abandoned.map(|ago| now - ago))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+    };
+    let minutes = time::Duration::minutes;
+    leave("mp-stopped-with-session", minutes(10), None).await;
+    leave("mp-stopped-without", minutes(10), None).await;
+    leave("mp-in-flight", time::Duration::seconds(1), None).await;
+    leave("mp-long-forgotten", minutes(200), Some(minutes(90))).await;
+    fake.preload_named("mp-stopped-with-session");
+    let in_flight = fake.preload_named("mp-in-flight");
+    // A session somebody else made is never touched, whatever its name.
+    fake.preload_named("mp-somebody-elses");
+
+    // While they are in flight they hold their place: the tenant has five, all taken.
+    for _ in 0..2 {
+        let (status, body) = create(&h, &h.key, json!({})).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, _) = create(&h, &h.key, json!({})).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "three in flight and two created"
+    );
+
+    let report = h.poll().await;
+    assert_eq!(report.cleanup.orphans_removed, 1);
+    let names: Vec<String> = fake
+        .sessions()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_owned())
+        .filter(|name| !name.starts_with("mp-") || name.len() < 30)
+        .collect();
+    assert_eq!(
+        names,
+        ["mp-in-flight", "mp-somebody-elses"],
+        "only the session of the creation that was given up is deleted"
+    );
+    assert_eq!(
+        provisions(&h).await,
+        [
+            // Given up, not on the node: kept a while in case the node is only slow.
+            ("mp-stopped-without".to_owned(), true),
+            // Young enough to be somebody's request still under way.
+            ("mp-in-flight".to_owned(), false),
+        ]
+    );
+
+    // A request that comes back after its creation was given up records nothing: the poller
+    // deletes that session, or already has.
+    let mut conn = h.state.db.acquire().await.unwrap();
+    let given_up: Uuid = sqlx::query_scalar(
+        "UPDATE session_provisions SET abandoned_at = $1 WHERE remote_name = 'mp-in-flight' \
+         RETURNING id",
+    )
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(!store::take_provision(&mut conn, given_up).await.unwrap());
+    drop(conn);
+    assert_eq!(h.poll().await.cleanup.orphans_removed, 1);
+    assert!(
+        !fake
+            .sessions()
+            .iter()
+            .any(|s| s["id"] == in_flight.as_str())
+    );
+}
+
+#[sqlx::test]
+async fn a_node_that_cannot_delete_an_unfinished_session_is_asked_again(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(1)).await;
+    fake.inner.lock().unwrap().lose_create_answer = Some(500);
+    create(&h, &h.key, json!({})).await;
+    fake.inner.lock().unwrap().refuse_delete = Some(409);
+    let report = h.poll().await;
+    assert_eq!(
+        (report.cleanup.orphans_removed, report.cleanup.failed),
+        (0, 1)
+    );
+    assert_eq!(provisions(&h).await.len(), 1, "still to do");
+    fake.inner.lock().unwrap().refuse_delete = None;
+    assert_eq!(h.poll().await.cleanup.orphans_removed, 1);
+    assert!(fake.sessions().is_empty());
+}
+
+#[sqlx::test]
+async fn two_tenants_cannot_both_take_a_nodes_last_place(db: PgPool) {
+    let h = harness_custom(db, "", &[], |c| {
+        c.secret_key = Some(KEY.to_owned());
+        c.nodes[0].max_sessions = Some(2);
+    })
+    .await;
+    let fake = FakeNode::default();
+    fake.mount(&h.node).await;
+    fake.inner.lock().unwrap().create_delay = Some(std::time::Duration::from_millis(100));
+    let mut keys = vec![h.key.clone()];
+    h.set_plan(
+        h.tenant_id,
+        PlanRow {
+            max_sessions: None,
+            ..plan("team")
+        },
+    )
+    .await;
+    for name in ["second", "third", "fourth"] {
+        let (id, key) = h.tenant(name).await;
+        store::set_tenant_plan(&h.state.db, id, "team")
+            .await
+            .unwrap();
+        keys.push(key);
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for key in keys.iter().cycle().take(12) {
+        let (app, key) = (h.app.clone(), key.clone());
+        tasks.spawn(async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/sessions")
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        });
+    }
+    let (mut created, mut full) = (0, 0);
+    while let Some(status) = tasks.join_next().await {
+        match status.unwrap() {
+            StatusCode::CREATED => created += 1,
+            StatusCode::SERVICE_UNAVAILABLE => full += 1,
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert_eq!((created, full), (2, 10), "the node holds two, whoever asks");
+    assert_eq!(fake.sessions().len(), 2);
+}
+
+#[sqlx::test]
+async fn a_session_deleted_where_its_node_cannot_be_reached_is_deleted_on_the_node_later(
+    db: PgPool,
+) {
+    // The session lives on a node from the database. One instance has the key to it, the other
+    // has not (`MSGPROXY_SECRET_KEY` is only needed where nodes are added).
+    let h = keyed(db.clone(), "").await;
+    h.set_plan(
+        h.tenant_id,
+        PlanRow {
+            max_sessions: Some(1),
+            ..plan("team")
+        },
+    )
+    .await;
+    h.node_lists(vec![]).await;
+    let second = MockServer::start().await;
+    let fake = FakeNode::default();
+    fake.mount(&second).await;
+    add_node(&h.state.db, "node-2", &second.uri(), None, 5).await;
+    store::set_node_enabled(&h.state.db, common::NODE, false, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    h.poll().await;
+    let (status, body) = create(&h, &h.key, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["node"], "node-2");
+    let id = body["id"].as_str().unwrap().to_owned();
+
+    let mut config = (*h.state.config).clone();
+    config.secret_key = None;
+    let keyless = AppState::new(db.clone(), config).unwrap();
+    keyless.nodes.reload(&keyless.db).await.unwrap();
+    assert!(keyless.nodes.get("node-2").is_none());
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/sessions/{id}"))
+        .header("authorization", format!("Bearer {}", h.key))
+        .body(Body::empty())
+        .unwrap();
+    let answer = msgproxy::api::router(keyless.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    // The tenant is rid of it at once...
+    assert_eq!(
+        h.get("/v1/sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(h.get("/v1/usage").await["sessions"]["used"], 0);
+    // ...but not knowing the node is no proof that the session is gone from it.
+    assert_eq!(fake.sessions().len(), 1, "the phone is still linked there");
+    assert_eq!(
+        h.count("SELECT count(*) FROM sessions WHERE delete_requested_at IS NOT NULL")
+            .await,
+        1
+    );
+    // An instance that cannot reach the node cannot finish it either.
+    let report = msgproxy::poller::poll_once(&keyless, OffsetDateTime::now_utc()).await;
+    assert_eq!(report.cleanup.deleted, 0);
+    assert_eq!(fake.sessions().len(), 1);
+
+    // The instance that can, does, at its next poll.
+    fake.calls();
+    let report = h.poll().await;
+    assert_eq!(report.cleanup.deleted, 1);
+    assert!(fake.sessions().is_empty(), "deleted on the node");
+    assert_eq!(
+        h.count("SELECT count(*) FROM sessions WHERE delete_requested_at IS NOT NULL")
+            .await,
+        0
+    );
+    assert_eq!(
+        h.count("SELECT count(*) FROM sessions WHERE status = 'gone' AND tenant_id IS NULL")
+            .await,
+        1,
+        "the row stays, as for every deleted session"
+    );
+    assert_eq!(h.poll().await.cleanup.deleted, 0, "once");
+}
+
+#[sqlx::test]
+async fn a_session_given_to_another_tenant_is_no_longer_its_creators_to_manage(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(5)).await;
+    let (other, other_key) = h.tenant("other").await;
+    let (_, mine) = create(&h, &h.key, json!({})).await;
+    let (id, remote_id) = (
+        mine["id"].as_str().unwrap().to_owned(),
+        mine["remote_id"].as_str().unwrap().to_owned(),
+    );
+    let now = OffsetDateTime::now_utc();
+    let self_service = || async {
+        sqlx::query_scalar::<_, bool>("SELECT self_service FROM sessions WHERE remote_id = $1")
+            .bind(&remote_id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap()
+    };
+
+    // Moved to another pool of the same tenant: still the tenant's own.
+    store::assign_session(
+        &h.state.db,
+        common::NODE,
+        &remote_id,
+        h.tenant_id,
+        "vip",
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(self_service().await);
+
+    // The operator gives it to another tenant. That tenant did not create it: it may send
+    // through it, and that is all. Deleting it would unlink somebody's phone.
+    store::assign_session(&h.state.db, common::NODE, &remote_id, other, "default", now)
+        .await
+        .unwrap();
+    assert!(!self_service().await);
+    for (method, path) in [
+        ("DELETE", format!("/v1/sessions/{id}")),
+        ("POST", format!("/v1/sessions/{id}/start")),
+        ("GET", format!("/v1/sessions/{id}/qr")),
+    ] {
+        let (status, body) = h.call(method, &path, Some(&other_key), &[], None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert_eq!(body["error"]["code"], "not_self_service");
+    }
+    assert_eq!(fake.sessions().len(), 1, "nothing happened on the node");
+
+    // Unassigned and given back to its creator: an operator-assigned session like any other.
+    store::assign_session(
+        &h.state.db,
+        common::NODE,
+        &remote_id,
+        h.tenant_id,
+        "vip",
+        now,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sessions SET self_service = true WHERE remote_id = $1")
+        .bind(&remote_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    let mut tx = h.state.db.begin().await.unwrap();
+    store::unassign_session(&mut tx, common::NODE, &remote_id, now)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(!self_service().await, "nobody's own once it is unassigned");
+    store::assign_session(
+        &h.state.db,
+        common::NODE,
+        &remote_id,
+        h.tenant_id,
+        "default",
+        now,
+    )
+    .await
+    .unwrap();
+    assert!(!self_service().await);
+}
+
+#[sqlx::test]
+async fn a_nodes_key_does_not_open_for_another_address(db: PgPool) {
+    let second = MockServer::start().await;
+    common::lists(&second, vec![]).await;
+    let h = keyed(db, "").await;
+    h.node_lists(vec![]).await;
+    add_node(&h.state.db, "node-2", &second.uri(), None, 5).await;
+    assert_eq!(h.poll().await.nodes_ok, 2);
+    // Somebody who can write to the database, but has no key, points the node elsewhere to
+    // have its API key sent there.
+    let elsewhere = MockServer::start().await;
+    common::lists(&elsewhere, vec![]).await;
+    sqlx::query("UPDATE nodes SET base_url = $1 WHERE name = 'node-2'")
+        .bind(elsewhere.uri())
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    assert_eq!(h.poll().await.nodes_ok, 1);
+    assert!(
+        h.state.nodes.get("node-2").is_none(),
+        "the node is unusable"
+    );
+    assert!(
+        elsewhere.received_requests().await.unwrap().is_empty(),
+        "and nothing was sent to the other address"
     );
 }

@@ -197,7 +197,8 @@ session, so that receipts and inbound messages arrive. It is `false` when the op
 webhooks by hand, or when the registration has not succeeded yet.
 
 `self_service` is `true` for a session the tenant created itself (below), `false` for one the
-operator assigned. `GET /v1/sessions/{id}` returns one session in the same shape.
+operator assigned, including one another tenant created and the operator then gave to this
+one. `GET /v1/sessions/{id}` returns one session in the same shape.
 
 ## Sessions
 
@@ -222,8 +223,13 @@ Only sessions the tenant created can be linked, restarted or deleted by it
 
 Creates a session on the gateway node with the fewest sessions that is in use, answering and
 below its capacity, and starts it. **`201 Created`** with the session; `429 session_limit` when
-the plan allows no more (sessions the operator assigned count too); `503 no_node_available` when
-no node can take one.
+the plan allows no more (sessions the operator assigned, and sessions being created right now,
+count too); `503 no_node_available` when no node can take one.
+
+A creation runs to its end once the node has been asked, whatever happens to the request. If
+the request is cut off or times out, look at `GET /v1/sessions` before asking again: the
+session may be there. If the node failed while creating it (`503 node_unavailable`), nothing
+is left behind: msgproxy removes from the node whatever the node created after all.
 
 ### `GET /v1/sessions/{id}/qr`
 
@@ -263,6 +269,10 @@ Deletes the session on its gateway node, which unlinks the phone, and gives it u
 Messages waiting for exactly that session are not moved to another number: they wait, and end
 `failed` (or `unknown`, if an attempt through it was uncertain) at their deadline.
 `409 session_busy` while the gateway is starting or stopping the session: try again in a moment.
+`503 node_unavailable` when the node does not answer: nothing was changed, try again. In a
+deployment where the instance that takes the request has no access to the session's node, the
+answer is `204` all the same and the session is gone from the tenant's list at once; it is
+deleted on the node within a poll interval by an instance that has.
 
 ## `GET /v1/usage`
 
@@ -380,9 +390,9 @@ When somebody writes to one of your numbers, your endpoint gets a `message.recei
 | `session` | The number that received it: its `id` (as in `GET /v1/sessions`) and phone. To answer from the same number, send with `"session": <id>`. |
 | `message.id` | WhatsApp's id of the message. One message is passed on once, however often the gateway reports it. |
 | `message.from` | The sender's phone number in digits, or `null` when WhatsApp hides it (a privacy id, `…@lid`; `chat_id` then identifies the chat). |
-| `message.text` | The text; the caption of a media message; may be empty. |
+| `message.text` | The text; the caption of a media message; may be empty or `null`. Characters that cannot be stored or are not valid Unicode are removed (NUL) or replaced by U+FFFD (half of a surrogate pair, from text cut in the middle of an emoji). |
 | `message.type` | WhatsApp's type: `chat`, `image`, `video`, `audio`, `document`, `location`, … |
-| `message.media` | For media: `{mimetype, filename, size_bytes}`. The content itself is **not** passed on. |
+| `message.media` | For media: `{mimetype, filename, size_bytes}`. The content itself is **not** passed on. `size_bytes` is set when the gateway reported it (it does for media too large to put in its webhook). |
 | `message.quoted` | `{id, text}` of the message this one replies to, if any. |
 | `message.sent_at` | When the sender sent it, by WhatsApp's clock. |
 
@@ -391,6 +401,9 @@ broadcast messages, and messages the account sent itself, are not. Inbound messa
 like every event (`webhooks.retention_days`) and can be listed and replayed; nothing is recorded
 for a tenant without an endpoint. They need msgproxy's webhook on the session with the
 `message.received` event: `GET /v1/sessions` shows `webhook_registered`.
+
+Every field of `message` except `id` may be `null`: a field the gateway leaves out, or sends in
+a form msgproxy does not expect, is left out rather than the message being dropped.
 
 ### `PUT /v1/webhook`
 
@@ -559,7 +572,10 @@ origin (`https://host`) is, because a path or query may carry a token.
 
 ## `POST /v1/hooks/openwa/{node}`
 
-Not for clients: wa-gateway posts its webhooks here, up to 1 MiB each.
+Not for clients: wa-gateway posts its webhooks here, up to 1 MiB each. That is OpenWA's own
+limit for a webhook (`WEBHOOK_MAX_PAYLOAD_BYTES`, 1 MiB by default; media that would not fit
+is left out of the webhook and described instead). Do not raise it on a node: msgproxy answers
+`413` to anything larger, and the gateway drops a webhook after a few refused attempts.
 
 With `public_url` set in the configuration, msgproxy registers this webhook itself on every
 session a tenant uses, repairs it when it was changed, and removes it when the session is

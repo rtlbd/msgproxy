@@ -45,3 +45,35 @@ pub static MIGRATOR: std::sync::LazyLock<sqlx::migrate::Migrator> =
         migrator.set_ignore_missing(true);
         migrator
     });
+
+/// Applies the pending migrations.
+///
+/// Refuses while an index is INVALID and migrations are pending. An interrupted `CREATE INDEX
+/// CONCURRENTLY` leaves such an index: it exists, so its migration counts as applied, but the
+/// planner does not use it. A later migration that drops the index it was meant to replace
+/// would then leave a query with no index at all. Nothing is changed before the operator has
+/// repaired it.
+pub async fn migrate(db: &sqlx::PgPool) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let invalid = store::invalid_indexes(db).await?;
+    if !invalid.is_empty() {
+        let applied = store::applied_migrations(db).await?;
+        let pending = MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .any(|m| !applied.contains(&m.version));
+        // A database without any migration yet has none of msgproxy's indexes either.
+        if pending && !applied.is_empty() {
+            anyhow::bail!(
+                "not migrating: the index {} is INVALID (an interrupted CREATE INDEX \
+                 CONCURRENTLY), and a pending migration may rely on it. Repair it first with \
+                 `REINDEX INDEX CONCURRENTLY <name>` (or `DROP INDEX CONCURRENTLY <name>` for a \
+                 leftover whose name ends in _ccnew or _ccold), then start again. Nothing was \
+                 changed",
+                invalid.join(", ")
+            );
+        }
+    }
+    MIGRATOR.run(db).await.context("running migrations")
+}

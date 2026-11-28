@@ -1,4 +1,10 @@
 //! Session poller: syncs every node's `GET /api/sessions` into `sessions`.
+//!
+//! Every node is polled on its own, at the same time as the others, so a node that is slow to
+//! answer holds up nobody else's sessions. What follows a good poll on a node (starting
+//! sessions again, registering webhooks, clean-up) gets a limited time per poll and continues
+//! at the next one: a node that lists its sessions but hangs on everything else cannot delay
+//! the next round, and with it everybody's `last_seen_at`, until all sessions look stale.
 
 use std::time::Duration;
 
@@ -6,11 +12,15 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
 use crate::breaker::{self, Circuit};
+use crate::config::Config;
 use crate::metrics::Counter;
 use crate::nodes::Node;
+use crate::openwa::RemoteSession;
+use crate::provisioning::{self, CleanupReport};
 use crate::recovery::{self, RecoveryReport};
 use crate::registration::{self, RegistrationReport};
 use crate::state::AppState;
+use crate::store::RecoveringSession;
 use crate::{audit, store};
 
 /// How long processed webhook keys are remembered for de-duplication.
@@ -31,20 +41,72 @@ pub struct PollReport {
     pub sessions_gone: u64,
     pub recovery: RecoveryReport,
     pub registration: RegistrationReport,
+    pub cleanup: CleanupReport,
+    /// Nodes whose upkeep after the poll ran out of time and continues at the next poll.
+    pub upkeep_cut_short: usize,
 }
 
-/// Polls every node once. A node whose circuit is open is not asked; once its open period is
-/// over, this poll is the probe that closes the circuit or keeps it open.
+impl PollReport {
+    fn add(&mut self, other: &PollReport) {
+        self.nodes_ok += other.nodes_ok;
+        self.nodes_failed += other.nodes_failed;
+        self.nodes_skipped += other.nodes_skipped;
+        self.sessions_seen += other.sessions_seen;
+        self.sessions_gone += other.sessions_gone;
+        self.recovery.begun += other.recovery.begun;
+        self.recovery.started += other.recovery.started;
+        self.recovery.recovered += other.recovery.recovered;
+        self.recovery.abandoned += other.recovery.abandoned;
+        self.registration.created += other.registration.created;
+        self.registration.updated += other.registration.updated;
+        self.registration.unchanged += other.registration.unchanged;
+        self.registration.removed += other.registration.removed;
+        self.registration.failed += other.registration.failed;
+        self.cleanup.orphans_removed += other.cleanup.orphans_removed;
+        self.cleanup.deleted += other.cleanup.deleted;
+        self.cleanup.failed += other.cleanup.failed;
+        self.upkeep_cut_short += other.upkeep_cut_short;
+    }
+}
+
+/// How long a node's upkeep after a good poll may take: no longer than the pause between two
+/// polls, and shorter than a registration claim lasts (`registration.retry_secs`, at least
+/// 10 s), so a claim never runs out under the instance still working on it.
+pub fn upkeep_budget(config: &Config) -> Duration {
+    let secs = config
+        .health
+        .poll_interval_secs
+        .min(config.registration.retry_secs.saturating_sub(2));
+    Duration::from_secs(secs.max(1))
+}
+
+/// Polls every node once, all of them at the same time. A node whose circuit is open is not
+/// asked; once its open period is over, this poll is the probe that closes the circuit or
+/// keeps it open.
 pub async fn poll_once(state: &AppState, now: OffsetDateTime) -> PollReport {
-    let mut report = PollReport::default();
     // Nodes added, changed or removed since the last poll (here or on another instance).
     if let Err(e) = state.nodes.reload(&state.db).await {
         tracing::error!(error = %e, "reading the nodes failed; polling the ones already known");
     }
+    // Dropping the set (a shutdown gives up waiting for a poll) stops every node's poll.
+    let mut polls = tokio::task::JoinSet::new();
     for (name, node) in state.nodes.snapshot().iter() {
-        if let Err(e) = poll_and_record(state, name, node, now, &mut report).await {
-            // The database, not the node: nothing can be recorded. The next poll tries again.
-            tracing::error!(node = %name, error = %format!("{e:#}"), "recording a poll failed");
+        let (state, name, node) = (state.clone(), name.clone(), node.clone());
+        polls.spawn(async move {
+            let mut report = PollReport::default();
+            if let Err(e) = poll_and_record(&state, &name, &node, now, &mut report).await {
+                // The database, not the node: nothing can be recorded. The next poll tries
+                // again.
+                tracing::error!(node = %name, error = %format!("{e:#}"), "recording a poll failed");
+            }
+            report
+        });
+    }
+    let mut report = PollReport::default();
+    while let Some(polled) = polls.join_next().await {
+        match polled {
+            Ok(node) => report.add(&node),
+            Err(e) => tracing::error!(error = %e, "a node's poll did not finish"),
         }
     }
     report
@@ -130,18 +192,40 @@ async fn poll_and_record(
         )
         .await;
     }
-    let recovery = recovery::after_poll(state, name, client, begun, finished).await?;
-    report.recovery.begun += recovery.begun;
-    report.recovery.started += recovery.started;
-    report.recovery.recovered += recovery.recovered;
-    report.recovery.abandoned += recovery.abandoned;
 
-    let registration = registration::after_poll(state, node, finished).await?;
-    report.registration.created += registration.created;
-    report.registration.updated += registration.updated;
-    report.registration.unchanged += registration.unchanged;
-    report.registration.removed += registration.removed;
-    report.registration.failed += registration.failed;
+    // Everything above is the poll itself. What follows are requests to the node that can wait
+    // for the next poll, and may not hold this one up for long. Each step records what it did
+    // as it goes and takes up its work again where it stopped, so cutting it short loses
+    // nothing: a start request counts as an attempt before it is made, a webhook that was
+    // created but not recorded is found in the node's list, a deletion is asked for again.
+    let budget = upkeep_budget(&state.config);
+    let upkeep = upkeep(state, node, &sessions, begun, finished, report);
+    match tokio::time::timeout(budget, upkeep).await {
+        Ok(result) => result,
+        Err(_) => {
+            report.upkeep_cut_short += 1;
+            tracing::warn!(node = %name, budget_secs = budget.as_secs(),
+                "the node is slow: starting sessions, registering webhooks and clean-up on it \
+                 continue at the next poll");
+            Ok(())
+        }
+    }
+}
+
+/// What follows a good poll of a node.
+async fn upkeep(
+    state: &AppState,
+    node: &Node,
+    sessions: &[RemoteSession],
+    begun: Vec<RecoveringSession>,
+    now: OffsetDateTime,
+    report: &mut PollReport,
+) -> anyhow::Result<()> {
+    let name = node.name.as_str();
+    // Counted as they finish, so a step that is cut short keeps what the others reported.
+    report.recovery = recovery::after_poll(state, name, &node.client, begun, now).await?;
+    report.cleanup = provisioning::after_poll(state, node, sessions, now).await?;
+    report.registration = registration::after_poll(state, node, now).await?;
     Ok(())
 }
 

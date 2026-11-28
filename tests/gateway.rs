@@ -137,6 +137,116 @@ async fn an_inbound_message_reaches_the_tenant_that_owns_the_session_once(db: Pg
     assert_eq!(forwarded, 2);
 }
 
+/// Posts a signed webhook with exactly this body.
+async fn raw_hook(h: &Harness, raw: &str, idempotency_key: &str) -> StatusCode {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/hooks/openwa/{}", common::NODE))
+        .header("content-type", "application/json")
+        .header(
+            "x-openwa-signature",
+            common::sign(common::WEBHOOK_SECRET, raw.as_bytes()),
+        )
+        .header("x-openwa-idempotency-key", idempotency_key)
+        .body(Body::from(raw.to_owned()))
+        .unwrap();
+    h.raw(request).await.0
+}
+
+#[sqlx::test]
+async fn text_that_the_database_or_the_parser_cannot_take_never_loses_a_message(db: PgPool) {
+    // The node tries a webhook three times and then drops it for good: an inbound message
+    // msgproxy answers with an error every time is a lost message.
+    let h = harness(db).await;
+    h.ready_sessions(&["s1"]).await;
+    let rx = receiver(200).await;
+    h.set_webhook(&h.key, &hook_url(&rx)).await;
+    let text_of = |events: &[Value], id: &str| {
+        events
+            .iter()
+            .find(|message| message["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("no event for {id}"))
+    };
+
+    // A NUL character, which PostgreSQL stores neither as text nor in JSON.
+    let mut nul = inbound("s1", "NUL", TO, "before\u{0}after");
+    nul["data"]["contact"]["pushName"] = json!("Ka\u{0}rim");
+    assert_eq!(h.webhook(&nul, "k-nul").await, StatusCode::OK);
+
+    // Text cut in the middle of an emoji, as JavaScript writes it: half a surrogate pair.
+    let cut = inbound("s1", "CUT", TO, "PLACEHOLDER")
+        .to_string()
+        .replace("PLACEHOLDER", r"Hi \ud83d");
+    assert_eq!(raw_hook(&h, &cut, "k-cut").await, StatusCode::OK);
+
+    // Fields of types msgproxy does not expect (a plugin on the node may rewrite them).
+    let mut odd = inbound("s1", "ODD", TO, "still text");
+    odd["data"]["timestamp"] = json!("soon");
+    odd["data"]["contact"] = json!("Karim");
+    odd["data"]["media"] = json!(false);
+    assert_eq!(h.webhook(&odd, "k-odd").await, StatusCode::OK);
+
+    // An id and an idempotency key far longer than an index entry may be (and not so regular
+    // that PostgreSQL could squeeze them into one).
+    let noise = |n: usize| -> String {
+        (0..n)
+            .map(|_| Uuid::new_v4().simple().to_string())
+            .collect()
+    };
+    let long_id = noise(400);
+    let long = inbound("s1", &long_id, TO, "long id");
+    let long_key = noise(400);
+    assert_eq!(h.webhook(&long, &long_key).await, StatusCode::OK);
+    // Its repeats are still recognised: by the key, and by the id under another key.
+    assert_eq!(h.webhook(&long, &long_key).await, StatusCode::OK);
+    assert_eq!(h.webhook(&long, "another-key").await, StatusCode::OK);
+    // A different long id that only differs at its end is a different message.
+    let other_id = format!("{long_id}M");
+    let other = inbound("s1", &other_id, TO, "another long id");
+    assert_eq!(h.webhook(&other, "k-other").await, StatusCode::OK);
+
+    assert_eq!(
+        received_events(&h, &h.key).await.len(),
+        5,
+        "every message once"
+    );
+    assert_eq!(h.deliver().await, 5);
+    let events: Vec<Value> = deliveries(&rx)
+        .await
+        .iter()
+        .map(|d| d.body["data"]["message"].clone())
+        .collect();
+    let nul = text_of(&events, "NUL");
+    assert_eq!(nul["text"], "beforeafter");
+    assert_eq!(nul["sender_name"], "Karim");
+    assert_eq!(text_of(&events, "CUT")["text"], "Hi \u{fffd}");
+    let odd = text_of(&events, "ODD");
+    assert_eq!(odd["text"], "still text");
+    assert_eq!(odd["sent_at"], Value::Null);
+    assert_eq!(odd["sender_name"], Value::Null);
+    assert_eq!(odd["media"], Value::Null);
+    assert_eq!(text_of(&events, &long_id)["text"], "long id");
+    assert_eq!(text_of(&events, &other_id)["text"], "another long id");
+
+    // Names with a NUL match nothing msgproxy knows; such a webhook is taken and ignored
+    // rather than refused again and again.
+    let status =
+        json!({ "event": "session.status", "sessionId": "s1", "data": { "status": "re\u{0}ady" } });
+    assert_eq!(h.webhook(&status, "k-status").await, StatusCode::OK);
+    let receipt = json!({ "event": "message.ack", "sessionId": "s1", "data": { "messageId": "x\u{0}", "status": "read" } });
+    assert_eq!(h.webhook(&receipt, "k-receipt").await, StatusCode::OK);
+    let stray = json!({ "event": "message.received", "sessionId": "s\u{0}1", "data": {} });
+    assert_eq!(h.webhook(&stray, "k-stray").await, StatusCode::OK);
+    assert_eq!(received_events(&h, &h.key).await.len(), 5);
+
+    // A body that is not JSON is still refused.
+    assert_eq!(
+        raw_hook(&h, r#"{"event": "message.received", "#, "k-broken").await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
 #[sqlx::test]
 async fn messages_that_are_not_the_tenants_to_receive_are_not_passed_on(db: PgPool) {
     let h = harness(db).await;
@@ -851,6 +961,97 @@ async fn a_session_being_registered_is_not_taken_by_a_second_instance(db: PgPool
     assert_eq!(claim(now + time::Duration::minutes(4)).await, 0);
     // Had the first instance died, they are due again after the delay.
     assert_eq!(claim(now + time::Duration::minutes(6)).await, 2);
+}
+
+/// `server` lists `sessions`, answering after `delay`.
+async fn lists_slowly(server: &MockServer, sessions: Vec<Value>, delay: std::time::Duration) {
+    server.reset().await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/sessions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(Value::Array(sessions))
+                .set_delay(delay),
+        )
+        .mount(server)
+        .await;
+}
+
+#[sqlx::test]
+async fn nodes_are_polled_side_by_side_and_a_hanging_node_holds_up_nobody(db: PgPool) {
+    let second = MockServer::start().await;
+    // A poll every second: what follows a poll on a node gets one second of each.
+    let h = harness_custom(
+        db,
+        "[health]\npoll_interval_secs = 1\nstale_after_secs = 30\n",
+        &[("node-2", second.uri())],
+        |c| c.public_url = Some(PUBLIC_URL.to_owned()),
+    )
+    .await;
+    let secs = std::time::Duration::from_secs;
+
+    // Both nodes take two seconds to list their sessions. One after the other that is four.
+    lists_slowly(&h.node, vec![remote("near", "ready", true)], secs(2)).await;
+    lists_slowly(&second, vec![remote("far", "ready", true)], secs(2)).await;
+    let started = std::time::Instant::now();
+    assert_eq!(h.poll().await.nodes_ok, 2);
+    let took = started.elapsed();
+    assert!(
+        took < secs(3) + secs(1) / 2,
+        "polled side by side: {took:?}"
+    );
+
+    // Now both answer at once, and each has a session a tenant uses. The first node lists its
+    // sessions but hangs on everything else (its webhook API takes four seconds).
+    let now = OffsetDateTime::now_utc();
+    h.assign("near", "default").await;
+    store::assign_session(&h.state.db, "node-2", "far", h.tenant_id, "default", now)
+        .await
+        .unwrap();
+    h.node_lists(vec![remote("near", "ready", true)]).await;
+    Mock::given(path_regex(r"^/api/sessions/[^/]+/webhooks(/[^/]+)?$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([]))
+                .set_delay(secs(4)),
+        )
+        .mount(&h.node)
+        .await;
+    common::lists(&second, vec![remote("far", "ready", true)]).await;
+    let far = FakeHooks::default();
+    far.mount(&second).await;
+
+    let started = std::time::Instant::now();
+    let report = h.poll().await;
+    let took = started.elapsed();
+    assert!(
+        took < secs(3),
+        "the hanging node was not waited for: {took:?}"
+    );
+    assert_eq!(report.nodes_ok, 2, "both were polled: {report:?}");
+    assert_eq!(report.upkeep_cut_short, 1, "{report:?}");
+    assert_eq!(far.of("far").len(), 1, "the other node was served in full");
+    let seen: Vec<(String, bool)> =
+        sqlx::query_as("SELECT remote_id, last_seen_at >= $1 FROM sessions ORDER BY remote_id")
+            .bind(now)
+            .fetch_all(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        seen,
+        [("far".to_owned(), true), ("near".to_owned(), true)],
+        "and both nodes' sessions were seen"
+    );
+
+    // Nothing is lost on the node that hung: once it answers, its session is registered.
+    let near = FakeHooks::default();
+    h.node_lists(vec![remote("near", "ready", true)]).await;
+    near.mount(&h.node).await;
+    recheck_due(&h).await;
+    let report = h.poll().await;
+    assert_eq!(report.registration.created, 1, "{report:?}");
+    assert_eq!(report.upkeep_cut_short, 0);
+    assert_eq!(near.of("near").len(), 1);
 }
 
 #[sqlx::test]

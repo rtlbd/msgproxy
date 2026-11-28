@@ -267,7 +267,7 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
             && let Some(remote) = remote.storable()
         {
             // Fresh state from the node: record it now rather than at the next poll.
-            store::upsert_remote_session(db, &session.node, &remote, OffsetDateTime::now_utc())
+            store::refresh_remote_session(db, &session.node, &remote, OffsetDateTime::now_utc())
                 .await?;
         }
         result.outcome = match checked {

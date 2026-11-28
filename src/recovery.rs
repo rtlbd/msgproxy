@@ -27,12 +27,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::audit;
-use crate::breaker;
 use crate::config::RestartSessions;
 use crate::metrics::Counter;
 use crate::openwa::{NodeClient, NodeError};
 use crate::state::AppState;
 use crate::store::{self, NodeBefore, RecoveringSession};
+use crate::{breaker, health};
 
 const COMPONENT: &str = "recovery";
 
@@ -96,7 +96,14 @@ pub async fn begin(
             (Some(_), Some(last_good_poll)) => {
                 store::begin_recovery(conn, node, now, Some(last_good_poll)).await
             }
-            _ => Ok(Vec::new()),
+            // The node's last good poll was made by a version that did not record its instant
+            // yet (the outage spans the upgrade). The rule of that version applies once: ready
+            // within the staleness window before the first failure.
+            (Some(since), None) => {
+                let ready_since = since - health::secs(state.config.health.stale_after_secs);
+                store::begin_recovery(conn, node, now, Some(ready_since)).await
+            }
+            (None, _) => Ok(Vec::new()),
         },
     }
 }

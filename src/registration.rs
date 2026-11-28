@@ -17,7 +17,9 @@
 //!   receiving their messages.
 //!
 //! A session is claimed in the database before the node is called, so two msgproxy instances
-//! never register the same session at once.
+//! never register the same session at once. The claim lasts `registration.retry_secs`; the
+//! poller gives a node's upkeep less time than that, so a claim never runs out under the
+//! instance that is still working on it.
 
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -57,12 +59,14 @@ pub fn spec(config: &Config, node: &str, webhook_secret: &str) -> Option<Webhook
     })
 }
 
-/// A hash of everything registered, so a change of URL, events or secret is noticed. Only the
-/// hash is stored; the secret cannot be read back from it.
-pub fn fingerprint(spec: &WebhookSpec) -> String {
+/// A keyed hash of everything registered, so a change of URL, events or secret is noticed.
+/// Only the hash is stored. It is keyed with [`Node::fingerprint_key`], which is not in the
+/// database, so a copy of the database gives nothing to test guesses of the secret against.
+pub fn fingerprint(spec: &WebhookSpec, key: &[u8; 32]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(key);
     for part in [
-        "v1",
+        "v2",
         spec.url.as_str(),
         &spec.events.join(","),
         spec.secret.as_str(),
@@ -192,9 +196,9 @@ pub async fn after_poll(
         return Ok(report);
     };
     let client = &node.client;
+    let wanted = fingerprint(&spec, &node.fingerprint_key);
     let node = node.name.as_str();
     let config = &state.config.registration;
-    let wanted = fingerprint(&spec);
     let retry_at = now + secs(config.retry_secs);
     let count = |result: &str| {
         state.metrics.inc(
@@ -203,17 +207,22 @@ pub async fn after_poll(
         );
     };
 
-    let due = store::claim_hook_syncs(
-        &state.db,
-        node,
-        now,
-        &wanted,
-        now - secs(config.recheck_secs),
-        retry_at,
-        config.per_poll,
-    )
-    .await?;
-    for session in &due {
+    // One session is claimed at a time, just before the node is asked about it: when the time
+    // for this node's upkeep runs out (`poller`), no session is left claimed and untouched.
+    for _ in 0..config.per_poll {
+        let due = store::claim_hook_syncs(
+            &state.db,
+            node,
+            now,
+            &wanted,
+            now - secs(config.recheck_secs),
+            retry_at,
+            1,
+        )
+        .await?;
+        let Some(session) = due.first() else {
+            break;
+        };
         match sync_one(client, session, &spec, &wanted).await {
             Ok((hook_id, done)) => {
                 store::hook_synced(&state.db, session.id, &hook_id, &wanted, now).await?;
@@ -252,8 +261,11 @@ pub async fn after_poll(
         }
     }
 
-    let stale = store::claim_hook_removals(&state.db, node, now, retry_at, config.per_poll).await?;
-    for session in &stale {
+    for _ in 0..config.per_poll {
+        let stale = store::claim_hook_removals(&state.db, node, now, retry_at, 1).await?;
+        let Some(session) = stale.first() else {
+            break;
+        };
         let Some(hook_id) = session.hook_id.as_deref() else {
             continue;
         };
@@ -458,8 +470,15 @@ mod tests {
 
     #[test]
     fn the_fingerprint_changes_with_anything_registered_and_hides_the_secret() {
+        let key = [7u8; 32];
+        let fingerprint = |spec: &WebhookSpec| super::fingerprint(spec, &key);
         let base = fingerprint(&wanted());
         assert_eq!(base, fingerprint(&wanted()));
+        assert_ne!(
+            base,
+            super::fingerprint(&wanted(), &[8u8; 32]),
+            "keyed: without the node's key the stored value cannot be reproduced"
+        );
         assert_eq!(base.len(), 64);
         assert!(!base.contains("0123456789abcdef"));
         let changed = [

@@ -332,6 +332,17 @@ pub async fn tenant_sessions(
     .await
 }
 
+/// Every session a tenant uses, on every node (metrics).
+pub async fn assigned_sessions(db: &PgPool, now: OffsetDateTime) -> sqlx::Result<Vec<SessionRow>> {
+    sqlx::query_as(concat!(
+        session_select!(),
+        "WHERE s.tenant_id IS NOT NULL ORDER BY s.node, s.id"
+    ))
+    .bind(now)
+    .fetch_all(db)
+    .await
+}
+
 /// Every session, assigned or not (CLI).
 pub async fn all_sessions(db: &PgPool, now: OffsetDateTime) -> sqlx::Result<Vec<SessionRow>> {
     sqlx::query_as(concat!(
@@ -343,12 +354,38 @@ pub async fn all_sessions(db: &PgPool, now: OffsetDateTime) -> sqlx::Result<Vec<
     .await
 }
 
-/// Inserts or refreshes a session seen in a node's list.
+/// Inserts or refreshes a session a poll saw in its node's list. `now` is the poll's instant: a
+/// session listed as ready carries it in `last_ready_at`, which is what "ready at the node's
+/// last good poll" is read from (`begin_recovery`). The stamp never goes back, so two instances
+/// polling the same node cannot undo each other's.
 pub async fn upsert_remote_session(
     db: &PgPool,
     node: &str,
     s: &RemoteSession,
     now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    put_remote_session(db, node, s, now, true).await
+}
+
+/// Stores what a node said about one session outside a poll (after a start, after a refused
+/// send). The session's state is updated; `last_ready_at` is not, because it belongs to the
+/// polls: a stamp from the wall clock between two polls could make a session that the next
+/// poll sees down look as if that poll had seen it ready.
+pub async fn refresh_remote_session(
+    db: &PgPool,
+    node: &str,
+    s: &RemoteSession,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    put_remote_session(db, node, s, now, false).await
+}
+
+async fn put_remote_session(
+    db: &PgPool,
+    node: &str,
+    s: &RemoteSession,
+    now: OffsetDateTime,
+    from_poll: bool,
 ) -> sqlx::Result<()> {
     let (restriction_kind, restriction_expires_at) = match &s.restriction {
         Some(r) => (Some(r.kind.as_str()), r.expires_at),
@@ -359,7 +396,7 @@ pub async fn upsert_remote_session(
                                restriction_kind, restriction_expires_at, last_active_at, \
                                last_seen_at, created_at, updated_at, last_ready_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $11, \
-                 CASE WHEN $6 = 'ready' AND $7 THEN $11 END) \
+                 CASE WHEN $12 AND $6 = 'ready' AND $7 THEN $11 END) \
          ON CONFLICT (node, remote_id) DO UPDATE SET \
              name = EXCLUDED.name, phone = EXCLUDED.phone, status = EXCLUDED.status, \
              engine_loaded = EXCLUDED.engine_loaded, \
@@ -367,7 +404,7 @@ pub async fn upsert_remote_session(
              restriction_expires_at = EXCLUDED.restriction_expires_at, \
              last_active_at = EXCLUDED.last_active_at, \
              last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at, \
-             last_ready_at = COALESCE(EXCLUDED.last_ready_at, sessions.last_ready_at)",
+             last_ready_at = GREATEST(sessions.last_ready_at, EXCLUDED.last_ready_at)",
     )
     .bind(Uuid::new_v4())
     .bind(node)
@@ -380,6 +417,7 @@ pub async fn upsert_remote_session(
     .bind(restriction_expires_at)
     .bind(s.last_active)
     .bind(now)
+    .bind(from_poll)
     .execute(db)
     .await?;
     Ok(())
@@ -423,6 +461,8 @@ pub async fn set_remote_status(
 }
 
 /// Assigns a session to a tenant and pool, creating the row if the poller has not seen it yet.
+/// A session the tenant created itself stays its own to manage only while it stays with that
+/// tenant: given to another tenant, it is an operator-assigned session like any other.
 pub async fn assign_session(
     db: impl PgExecutor<'_>,
     node: &str,
@@ -435,6 +475,8 @@ pub async fn assign_session(
         "INSERT INTO sessions (id, node, remote_id, tenant_id, pool, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $6) \
          ON CONFLICT (node, remote_id) DO UPDATE SET \
+             self_service = sessions.self_service \
+                            AND sessions.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id, \
              tenant_id = EXCLUDED.tenant_id, pool = EXCLUDED.pool, updated_at = EXCLUDED.updated_at \
          RETURNING id",
     )
@@ -448,8 +490,9 @@ pub async fn assign_session(
     .await
 }
 
-/// Detaches a session from its tenant. Its sticky contacts go with it, and any recovery of it
-/// stops. Returns the session's id and the tenant it belonged to, when the session exists.
+/// Detaches a session from its tenant. Its sticky contacts go with it, any recovery of it
+/// stops, and it is no longer a session its tenant created (`self_service`): whoever gets it
+/// next did not create it. Returns the session's id and the tenant it belonged to, when the session exists.
 pub async fn unassign_session(
     tx: &mut Transaction<'_, Postgres>,
     node: &str,
@@ -458,7 +501,7 @@ pub async fn unassign_session(
 ) -> sqlx::Result<Option<(Uuid, Option<Uuid>)>> {
     let found: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "UPDATE sessions s SET tenant_id = NULL, updated_at = $3, recovery_started_at = NULL, \
-                               recovery_next_at = NULL \
+                               recovery_next_at = NULL, self_service = false \
            FROM (SELECT id, tenant_id FROM sessions \
                   WHERE node = $1 AND remote_id = $2 FOR UPDATE) old \
           WHERE s.id = old.id RETURNING s.id, old.tenant_id",
@@ -1501,7 +1544,8 @@ pub async fn node_poll_succeeded(
                             circuit_closed_at = CASE WHEN old.circuit_opened_at IS NOT NULL \
                                                      THEN $3 ELSE n.circuit_closed_at END, \
                             circuit_opened_at = NULL, circuit_open_until = NULL, \
-                            last_polled_at = $2, last_success_at = $3, updated_at = $3 \
+                            last_polled_at = GREATEST(n.last_polled_at, $2), \
+                            last_success_at = $3, updated_at = $3 \
            FROM (SELECT name, failing_since, circuit_opened_at, last_polled_at FROM nodes \
                   WHERE name = $1 FOR UPDATE) old \
           WHERE n.name = old.name \
@@ -1656,15 +1700,158 @@ pub async fn lock_tenant(conn: &mut PgConnection, tenant_id: Uuid) -> sqlx::Resu
     Ok(())
 }
 
-/// Sessions assigned to the tenant that still exist on their node.
-pub async fn tenant_session_count(conn: &mut PgConnection, tenant_id: Uuid) -> sqlx::Result<i64> {
-    sqlx::query_scalar("SELECT count(*) FROM sessions WHERE tenant_id = $1 AND status <> 'gone'")
-        .bind(tenant_id)
-        .fetch_one(conn)
-        .await
+/// Makes placements on one node take turns for the rest of the transaction, so that two
+/// tenants cannot both take its last free place. An advisory lock: nothing else waits for it.
+pub async fn lock_node_placement(conn: &mut PgConnection, node: &str) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('msgproxy:place:' || $1, 0))")
+        .bind(node)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
-/// Records a session the tenant just created on a node.
+/// Sessions the tenant holds: those assigned to it that still exist on their node, and those
+/// being created for it right now.
+pub async fn tenant_session_count(conn: &mut PgConnection, tenant_id: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM sessions WHERE tenant_id = $1 AND status <> 'gone') \
+              + (SELECT count(*) FROM session_provisions \
+                  WHERE tenant_id = $1 AND abandoned_at IS NULL)",
+    )
+    .bind(tenant_id)
+    .fetch_one(conn)
+    .await
+}
+
+/// Places taken on a node: the sessions it holds and those being created on it right now.
+pub async fn node_load(conn: &mut PgConnection, node: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM sessions WHERE node = $1 AND status <> 'gone') \
+              + (SELECT count(*) FROM session_provisions \
+                  WHERE node = $1 AND abandoned_at IS NULL)",
+    )
+    .bind(node)
+    .fetch_one(conn)
+    .await
+}
+
+/// Creations in flight per node: `(node, count)`.
+pub async fn node_provision_counts(db: impl PgExecutor<'_>) -> sqlx::Result<Vec<(String, i64)>> {
+    sqlx::query_as(
+        "SELECT node, count(*) FROM session_provisions \
+          WHERE abandoned_at IS NULL GROUP BY node ORDER BY node",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// A session being created on a node for a tenant.
+#[derive(Debug, Clone, FromRow)]
+pub struct Provision {
+    /// The id the session was planned with; its name on the node is made from it.
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub node: String,
+    pub pool: String,
+    pub remote_name: String,
+    pub created_at: OffsetDateTime,
+    pub abandoned_at: Option<OffsetDateTime>,
+}
+
+/// Records that a session is about to be created on a node. Committed before the node is
+/// asked: whatever happens to the request, the session can be found again by its name.
+pub async fn insert_provision(conn: &mut PgConnection, p: &Provision) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO session_provisions (id, tenant_id, node, pool, remote_name, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(p.id)
+    .bind(p.tenant_id)
+    .bind(&p.node)
+    .bind(&p.pool)
+    .bind(&p.remote_name)
+    .bind(p.created_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The creation is being finished: takes its record away. `false` when it was given up
+/// meanwhile (`abandoned_at`): then the session must not be recorded, because the poller is
+/// about to delete it on the node, or already has.
+pub async fn take_provision(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("DELETE FROM session_provisions WHERE id = $1 AND abandoned_at IS NULL")
+            .bind(id)
+            .execute(conn)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// Nothing was created on the node, or what was created is deleted again: forgets the record.
+pub async fn drop_provision(db: impl PgExecutor<'_>, id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM session_provisions WHERE id = $1")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Nobody will finish this creation, and whether the node has the session is not known: the
+/// poller looks for it there and deletes it.
+pub async fn abandon_provision(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE session_provisions SET abandoned_at = COALESCE(abandoned_at, $2) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Gives up the node's creations begun before `before` that nobody finished (their request was
+/// cut off, or the instance stopped). Returns how many.
+pub async fn abandon_stale_provisions(
+    db: &PgPool,
+    node: &str,
+    before: OffsetDateTime,
+    now: OffsetDateTime,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE session_provisions SET abandoned_at = $3 \
+          WHERE node = $1 AND abandoned_at IS NULL AND created_at < $2",
+    )
+    .bind(node)
+    .bind(before)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+/// The node's creations that were given up, oldest first.
+pub async fn abandoned_provisions(db: &PgPool, node: &str) -> sqlx::Result<Vec<Provision>> {
+    sqlx::query_as(
+        "SELECT id, tenant_id, node, pool, remote_name, created_at, abandoned_at \
+           FROM session_provisions \
+          WHERE node = $1 AND abandoned_at IS NOT NULL ORDER BY abandoned_at, id",
+    )
+    .bind(node)
+    .fetch_all(db)
+    .await
+}
+
+/// Records a session the tenant just created on a node and returns its id. A poll may have
+/// listed the new session a moment earlier and made a row for it: that row is taken over
+/// (nobody else can own a session that did not exist a moment ago), and its id is the one
+/// returned. `None`: the row belongs to a tenant already, which cannot be.
 pub async fn insert_self_service_session(
     conn: &mut PgConnection,
     id: Uuid,
@@ -1673,11 +1860,17 @@ pub async fn insert_self_service_session(
     tenant_id: Uuid,
     pool: &str,
     now: OffsetDateTime,
-) -> sqlx::Result<()> {
-    sqlx::query(
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
         "INSERT INTO sessions (id, node, remote_id, tenant_id, pool, name, phone, status, \
                                engine_loaded, self_service, last_seen_at, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10, $10, $10)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10, $10, $10) \
+         ON CONFLICT (node, remote_id) DO UPDATE SET \
+             tenant_id = EXCLUDED.tenant_id, pool = EXCLUDED.pool, self_service = true, \
+             last_seen_at = GREATEST(sessions.last_seen_at, EXCLUDED.last_seen_at), \
+             updated_at = EXCLUDED.updated_at \
+          WHERE sessions.tenant_id IS NULL \
+         RETURNING id",
     )
     .bind(id)
     .bind(node)
@@ -1689,30 +1882,34 @@ pub async fn insert_self_service_session(
     .bind(&remote.status)
     .bind(remote.engine_loaded)
     .bind(now)
-    .execute(conn)
-    .await?;
-    Ok(())
+    .fetch_optional(conn)
+    .await
 }
 
-/// Takes a session the tenant created out of its hands after it was deleted on the node. The
-/// row stays (messages refer to it, and a message pinned to it must find it gone, not find
-/// nothing); it is marked `gone` and belongs to nobody. `false`: not such a session.
+/// Takes a session the tenant created out of its hands. The row stays (messages refer to it,
+/// and a message pinned to it must find it gone, not find nothing); it is marked `gone` and
+/// belongs to nobody. With `delete_on_node`, the session still exists on its node and the
+/// poller is asked to delete it there (`sessions_to_delete`). `false`: not such a session.
 pub async fn retire_session(
     conn: &mut PgConnection,
     tenant_id: Uuid,
     session_id: Uuid,
     now: OffsetDateTime,
+    delete_on_node: bool,
 ) -> sqlx::Result<bool> {
     let retired = sqlx::query(
         "UPDATE sessions SET tenant_id = NULL, status = 'gone', engine_loaded = false, \
+                             self_service = false, \
                              recovery_started_at = NULL, recovery_next_at = NULL, \
                              hook_id = NULL, hook_fingerprint = NULL, hook_checked_at = NULL, \
-                             hook_next_at = NULL, hook_error = NULL, updated_at = $3 \
+                             hook_next_at = NULL, hook_error = NULL, updated_at = $3, \
+                             delete_requested_at = CASE WHEN $4 THEN $3 END \
          WHERE id = $2 AND tenant_id = $1 AND self_service",
     )
     .bind(tenant_id)
     .bind(session_id)
     .bind(now)
+    .bind(delete_on_node)
     .execute(&mut *conn)
     .await?
     .rows_affected()
@@ -1724,6 +1921,42 @@ pub async fn retire_session(
             .await?;
     }
     Ok(retired)
+}
+
+/// Up to `limit` of the node's sessions that were given up here and still have to be deleted
+/// on the node: `(id, remote id)`, the longest waiting first.
+pub async fn sessions_to_delete(
+    db: &PgPool,
+    node: &str,
+    limit: i64,
+) -> sqlx::Result<Vec<(Uuid, String)>> {
+    sqlx::query_as(
+        "SELECT id, remote_id FROM sessions \
+          WHERE node = $1 AND delete_requested_at IS NOT NULL \
+          ORDER BY delete_requested_at, id LIMIT $2",
+    )
+    .bind(node)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// The session is deleted on its node (or was no longer there).
+pub async fn session_deleted_on_node(
+    db: &PgPool,
+    session_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE sessions SET delete_requested_at = NULL, status = 'gone', engine_loaded = false, \
+                             updated_at = $2 \
+          WHERE id = $1 AND delete_requested_at IS NOT NULL",
+    )
+    .bind(session_id)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 // ---- sessions: recovery after a node outage ---------------------------------------------------
@@ -2666,15 +2899,15 @@ pub struct QueueStats {
 }
 
 pub async fn queue_stats(db: &PgPool, now: OffsetDateTime) -> sqlx::Result<QueueStats> {
-    // One subselect per status, so each reads its partial index and never the whole table.
+    // One pass per status, each over its partial index and never the whole table.
     sqlx::query_as(
-        "SELECT (SELECT count(*) FROM messages WHERE status = 'queued') AS queued, \
+        "SELECT q.queued, q.due, \
                 (SELECT count(*) FROM messages WHERE status = 'sending') AS sending, \
-                (SELECT count(*) FROM messages \
-                  WHERE status = 'queued' AND next_attempt_at <= $1) AS due, \
-                COALESCE(extract(epoch FROM $1 - (SELECT min(next_attempt_at) FROM messages \
-                    WHERE status = 'queued' AND next_attempt_at <= $1)), 0)::float8 \
-                    AS oldest_due_secs",
+                COALESCE(extract(epoch FROM $1 - q.oldest_due), 0)::float8 AS oldest_due_secs \
+           FROM (SELECT count(*) AS queued, \
+                        count(*) FILTER (WHERE next_attempt_at <= $1) AS due, \
+                        min(next_attempt_at) FILTER (WHERE next_attempt_at <= $1) AS oldest_due \
+                   FROM messages WHERE status = 'queued') q",
     )
     .bind(now)
     .fetch_one(db)
@@ -2709,4 +2942,17 @@ pub async fn invalid_indexes(db: &PgPool) -> sqlx::Result<Vec<String>> {
     )
     .fetch_all(db)
     .await
+}
+
+/// The versions of the migrations already applied; empty for a database never migrated.
+pub async fn applied_migrations(db: &PgPool) -> sqlx::Result<Vec<i64>> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(db)
+        .await?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+        .fetch_all(db)
+        .await
 }

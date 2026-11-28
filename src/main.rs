@@ -17,7 +17,7 @@ use msgproxy::nodes::{self, NodeRegistry};
 use msgproxy::openwa::NodeClient;
 use msgproxy::state::AppState;
 use msgproxy::store::{AuditFilter, PlanRow};
-use msgproxy::{MIGRATOR, api, auth, dispatcher, quota, server, store, webhooks};
+use msgproxy::{api, auth, dispatcher, quota, server, store, webhooks};
 
 #[derive(Parser)]
 #[command(
@@ -320,7 +320,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Serve => serve(db, config).await,
         Command::Migrate => {
-            MIGRATOR.run(&db).await.context("running migrations")?;
+            msgproxy::migrate(&db).await?;
             println!("migrations applied");
             Ok(())
         }
@@ -396,7 +396,7 @@ async fn connect(config: &Config) -> anyhow::Result<sqlx::PgPool> {
 }
 
 async fn serve(db: sqlx::PgPool, config: Config) -> anyhow::Result<()> {
-    MIGRATOR.run(&db).await.context("running migrations")?;
+    msgproxy::migrate(&db).await?;
     for index in store::invalid_indexes(&db).await? {
         tracing::warn!(
             index,
@@ -848,7 +848,7 @@ async fn session(
         } => {
             let registry = NodeRegistry::new(&config).map_err(anyhow::Error::msg)?;
             registry.reload(&db).await?;
-            if registry.get(&node).is_none() {
+            if !node_known(&db, &registry, &node).await? {
                 bail!("node {node:?} is not in the configuration and was not added (`node add`)");
             }
             if !config::is_slug(&pool) {
@@ -978,12 +978,55 @@ async fn node(
                      give it to every msgproxy instance, and keep it out of the database's backups"
                 );
             };
-            let generated = webhook_secret.is_none();
+            let base_url = checked_base_url(&base_url)?;
+            let rows = store::node_definitions(db).await?;
+            let existing = rows.iter().find(|n| n.name == name);
+            match existing {
+                Some(existing) if !replace && existing.managed => {
+                    bail!("node {name:?} already exists: pass --replace to change it");
+                }
+                // A row without a definition is the health record of a configuration file's
+                // node: this instance's file does not have it, another's may.
+                Some(_) if !replace => bail!(
+                    "a node named {name:?} is already known to the database, from a \
+                     configuration file (possibly another instance's). Use another name, or \
+                     pass --replace to define it in the database from now on"
+                ),
+                _ => {}
+            }
+            // Changing a node keeps its webhook secret unless a new one is given: the node's
+            // sessions sign with the one they were registered with, and a new one would make
+            // msgproxy refuse their webhooks until every session is registered again.
+            let kept_secret = match existing.filter(|e| e.managed && webhook_secret.is_none()) {
+                Some(existing) => {
+                    let opened = existing
+                        .base_url
+                        .as_deref()
+                        .zip(existing.webhook_secret_sealed.as_deref())
+                        .and_then(|(old_url, sealed)| {
+                            key.open(
+                                &nodes::seal_context(&name, "webhook_secret", old_url),
+                                sealed,
+                            )
+                            .ok()
+                        });
+                    let Some(secret) = opened else {
+                        bail!(
+                            "the webhook secret of node {name:?} does not open with \
+                             MSGPROXY_SECRET_KEY, so it cannot be kept: pass --webhook-secret"
+                        );
+                    };
+                    Some(secret)
+                }
+                None => None,
+            };
+            let kept = kept_secret.is_some();
+            let generated = webhook_secret.is_none() && !kept;
             let definition = config::NodeConfig {
                 name: name.clone(),
-                base_url: base_url.trim_end_matches('/').to_owned(),
+                base_url,
                 api_key,
-                webhook_secret: webhook_secret.unwrap_or_else(|| {
+                webhook_secret: webhook_secret.or(kept_secret).unwrap_or_else(|| {
                     webhooks::generate_secret()
                         .trim_start_matches(webhooks::SECRET_PREFIX)
                         .to_owned()
@@ -993,13 +1036,6 @@ async fn node(
             };
             config::check_node(&definition, config.dispatcher.lease_secs)
                 .map_err(anyhow::Error::msg)?;
-            let exists = store::node_definitions(db)
-                .await?
-                .iter()
-                .any(|n| n.name == name && n.managed);
-            if exists && !replace {
-                bail!("node {name:?} already exists: pass --replace to change it");
-            }
             if !no_check {
                 let client = NodeClient::new(&definition).map_err(anyhow::Error::msg)?;
                 let sessions = client.list_sessions().await.with_context(|| {
@@ -1008,8 +1044,11 @@ async fn node(
                 eprintln!("node {name} answers: {} session(s)", sessions.len());
             }
             let seal = |field: &str, value: &str| {
-                key.seal(&nodes::seal_context(&name, field), value)
-                    .map_err(|e| anyhow!("{e}"))
+                key.seal(
+                    &nodes::seal_context(&name, field, &definition.base_url),
+                    value,
+                )
+                .map_err(|e| anyhow!("{e}"))
             };
             let (api_key_sealed, webhook_secret_sealed) = (
                 seal("api_key", &definition.api_key)?,
@@ -1051,6 +1090,9 @@ async fn node(
                 "node {name} {}; running instances use it within one poll interval",
                 if created { "added" } else { "updated" }
             );
+            if kept {
+                eprintln!("its webhook secret is unchanged (--webhook-secret sets a new one)");
+            }
             if generated {
                 eprintln!(
                     "its webhook secret was generated. With public_url set, msgproxy registers \
@@ -1090,8 +1132,9 @@ async fn node(
             tx.commit().await?;
             println!("node {name} removed");
         }
+        // A node this shell cannot use (no key for it here) can still be drained from it.
         NodeCommand::Disable { name } | NodeCommand::Enable { name }
-            if registry.get(&name).is_none() =>
+            if !node_known(db, &registry, &name).await? =>
         {
             bail!("node {name:?} is not in the configuration and was not added (`node add`)");
         }
@@ -1104,7 +1147,7 @@ async fn node(
             println!("node {name} enabled");
         }
         NodeCommand::Reset { name } => {
-            if registry.get(&name).is_none() {
+            if !node_known(db, &registry, &name).await? {
                 bail!("node {name:?} is not in the configuration and was not added (`node add`)");
             }
             let mut tx = db.begin().await?;
@@ -1125,6 +1168,33 @@ async fn node(
         }
     }
     Ok(())
+}
+
+/// Whether `name` is a node: one this process can use, or one the database knows (defined
+/// there, or polled by an instance whose configuration file has it).
+async fn node_known(
+    db: &sqlx::PgPool,
+    registry: &NodeRegistry,
+    name: &str,
+) -> anyhow::Result<bool> {
+    Ok(registry.get(name).is_some() || store::node_row(db, name).await?.is_some())
+}
+
+/// The address of a node to store: an http(s) URL with a host and nothing that does not
+/// belong in the database or the audit log (credentials, a query).
+fn checked_base_url(text: &str) -> anyhow::Result<String> {
+    let trimmed = text.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).map_err(|e| anyhow!("--base-url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("--base-url must be an http(s) URL with a host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("--base-url must not contain credentials: the node's key is given as --api-key");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("--base-url must not have a query or a fragment");
+    }
+    Ok(trimmed.to_owned())
 }
 
 async fn set_enabled(

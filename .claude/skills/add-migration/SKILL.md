@@ -36,7 +36,9 @@ advisory lock so only one instance runs them.
    A predicate has to *imply* a partial index's `WHERE` for the planner to use it:
    `status IN ('a', 'b')` does not imply `status = 'a'`. Drop an index that a new one replaces
    (`DROP INDEX CONCURRENTLY`, own `-- no-transaction` file): left in place, the planner may
-   still choose it.
+   still choose it. `msgproxy::migrate` refuses to apply anything while an index is INVALID
+   (an interrupted concurrent build), so such a drop can never remove the last usable index;
+   keep it that way: run migrations through it, never through `MIGRATOR.run` directly.
 8. **Constraints over code**: `CHECK` for enumerations (see `messages.status`), `UNIQUE` for what
    must be unique. The application still validates first, to return a clean `422`.
 

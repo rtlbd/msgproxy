@@ -14,17 +14,25 @@ use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use std::sync::Arc;
+
 use crate::api::{DEFAULT_POOL, SessionResponse, bad_body};
-use crate::audit::Record;
+use crate::audit::{self, Record};
 use crate::auth::{RequestContext, Tenant};
 use crate::breaker::{self, Circuit};
 use crate::error::ApiError;
 use crate::nodes::Node;
-use crate::openwa::NodeError;
+use crate::openwa::{NodeError, RemoteSession};
 use crate::placement::{self, NodeLoad};
 use crate::state::AppState;
-use crate::store::{self, SessionRow};
+use crate::store::{self, Provision, SessionRow};
 use crate::{config, phone};
+
+/// A creation that was given up and is not on its node is remembered this long, in case the
+/// node finishes late what it was asked for.
+const UNFINISHED_KEEP: time::Duration = time::Duration::HOUR;
+/// Sessions deleted on a node per poll on behalf of instances that could not reach it.
+const DELETES_PER_POLL: i64 = 10;
 
 /// What a node error becomes for the client: never the node's address or its own words, and a
 /// refused connection is counted against the node. The full error goes to the log.
@@ -48,10 +56,12 @@ async fn node_failed(state: &AppState, node: &Node, error: &NodeError) -> ApiErr
     }
 }
 
-/// Every node with its load, for placement.
+/// Every node with its load, for placement: the sessions it holds and those being created on
+/// it right now.
 async fn node_loads(state: &AppState, now: OffsetDateTime) -> sqlx::Result<Vec<NodeLoad>> {
     let rows = store::all_nodes(&state.db).await?;
     let counts = store::node_session_counts(&state.db).await?;
+    let creating = store::node_provision_counts(&state.db).await?;
     Ok(state
         .nodes
         .snapshot()
@@ -61,7 +71,11 @@ async fn node_loads(state: &AppState, now: OffsetDateTime) -> sqlx::Result<Vec<N
             sessions: counts
                 .iter()
                 .find(|(name, ..)| name == &node.name)
-                .map_or(0, |(_, all, _)| *all),
+                .map_or(0, |(_, all, _)| *all)
+                + creating
+                    .iter()
+                    .find(|(name, _)| name == &node.name)
+                    .map_or(0, |(_, n)| *n),
             max_sessions: node.max_sessions,
             usable: node.enabled
                 && rows
@@ -70,6 +84,13 @@ async fn node_loads(state: &AppState, now: OffsetDateTime) -> sqlx::Result<Vec<N
                     .is_none_or(|r| Circuit::of(r, now) == Circuit::Closed),
         })
         .collect())
+}
+
+fn no_node() -> ApiError {
+    ApiError::Unavailable {
+        code: "no_node_available",
+        message: "no node can take another session right now".to_owned(),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -81,6 +102,14 @@ pub struct CreateSession {
 
 /// `POST /v1/sessions`: creates a session on the least-loaded node and starts it, ready to be
 /// linked to a phone.
+///
+/// A creation is recorded before the node is asked (`session_provisions`) and runs to its end
+/// whatever happens to the request, so no session is left on a node without an owner:
+///
+/// - the client going away, or the request timing out, does not stop it: the session is
+///   created and belongs to the tenant (`GET /v1/sessions` lists it);
+/// - when the node's answer is lost, the record stays and the poller deletes the session on
+///   the node once it sees it there ([`after_poll`]).
 pub async fn create_session(
     State(state): State<AppState>,
     tenant: Tenant,
@@ -88,95 +117,207 @@ pub async fn create_session(
     body: Result<Json<CreateSession>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
     let Json(req) = body.map_err(bad_body)?;
-    let pool = req.pool.as_deref().unwrap_or(DEFAULT_POOL);
-    if !config::is_slug(pool) {
+    let pool = req.pool.unwrap_or_else(|| DEFAULT_POOL.to_owned());
+    if !config::is_slug(&pool) {
         return Err(ApiError::invalid(
             "invalid_pool",
             "`pool` must match [a-z0-9][a-z0-9-]{0,62}",
         ));
     }
-    let limit = tenant.plan.max_sessions;
-    if limit == Some(0) {
+    if tenant.plan.max_sessions == Some(0) {
         return Err(ApiError::SessionLimit { limit: 0 });
     }
-
-    let now = OffsetDateTime::now_utc();
-    let loads = node_loads(&state, now).await?;
-    let Some(target) = placement::place(&loads) else {
-        return Err(ApiError::Unavailable {
-            code: "no_node_available",
-            message: "no node can take another session right now".to_owned(),
-        });
-    };
-    let Some(node) = state.nodes.get(&target.name) else {
-        return Err(ApiError::Unavailable {
-            code: "no_node_available",
-            message: "no node can take another session right now".to_owned(),
-        });
-    };
-
-    // The tenant's creations take turns from here, so the plan's limit holds exactly.
-    let mut tx = state.db.begin().await?;
-    store::lock_tenant(&mut tx, tenant.tenant_id).await?;
-    if let Some(limit) = limit {
-        let used = store::tenant_session_count(&mut tx, tenant.tenant_id).await?;
-        if used >= i64::from(limit) {
-            return Err(ApiError::SessionLimit { limit });
-        }
+    // In a task of its own: dropping this handler (the client hung up, the request timed out)
+    // must not stop a creation between the node's answer and its record.
+    let work = tokio::spawn(async move { create(&state, &tenant, &ctx, &pool).await });
+    match work.await {
+        Ok(result) => result,
+        Err(e) => Err(anyhow::anyhow!("creating a session did not finish: {e}").into()),
     }
+}
 
-    // OpenWA wants a name that is unique on the node; the session's own id makes one.
-    let id = Uuid::new_v4();
-    let name = format!("mp-{}", id.simple());
-    let remote = match node.client.create_session(&name).await {
+/// Chooses a node and records the creation, with the tenant's limit and the node's capacity
+/// checked under locks. Nothing is held once this returns: the node is asked afterwards.
+async fn reserve(
+    state: &AppState,
+    tenant: &Tenant,
+    pool: &str,
+) -> Result<(Arc<Node>, Provision), ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let mut loads = node_loads(state, now).await?;
+    loop {
+        let Some(name) = placement::place(&loads).map(|load| load.name.clone()) else {
+            return Err(no_node());
+        };
+        let Some(node) = state.nodes.get(&name) else {
+            return Err(no_node());
+        };
+        let mut tx = state.db.begin().await?;
+        // The tenant's creations take turns from here, so the plan's limit holds exactly.
+        store::lock_tenant(&mut tx, tenant.tenant_id).await?;
+        if let Some(limit) = tenant.plan.max_sessions {
+            let used = store::tenant_session_count(&mut tx, tenant.tenant_id).await?;
+            if used >= i64::from(limit) {
+                return Err(ApiError::SessionLimit { limit });
+            }
+        }
+        // And so do placements on this node, so its last place is given away once.
+        store::lock_node_placement(&mut tx, &name).await?;
+        if let Some(max) = node.max_sessions
+            && store::node_load(&mut tx, &name).await? >= max
+        {
+            tx.rollback().await?;
+            // Somebody took its last place since it was chosen: choose again without it.
+            for load in &mut loads {
+                if load.name == name {
+                    load.usable = false;
+                }
+            }
+            continue;
+        }
+        // OpenWA wants a name that is unique on the node; the session's own id makes one.
+        let id = Uuid::new_v4();
+        let provision = Provision {
+            id,
+            tenant_id: tenant.tenant_id,
+            node: name,
+            pool: pool.to_owned(),
+            remote_name: format!("mp-{}", id.simple()),
+            created_at: now,
+            abandoned_at: None,
+        };
+        store::insert_provision(&mut tx, &provision).await?;
+        tx.commit().await?;
+        return Ok((node, provision));
+    }
+}
+
+/// The node did not create the session, or what it created is to be thrown away: makes sure of
+/// it and forgets the creation. When the node cannot be made to delete it now, the creation
+/// is left as given up, and the poller deletes the session.
+async fn discard(state: &AppState, node: &Node, provision: &Provision, remote_id: Option<&str>) {
+    let deleted = match remote_id {
+        Some(remote_id) => match node.client.delete_session(remote_id).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(node = %node.name, session = %remote_id, error = %e,
+                    "a session that could not be recorded could not be deleted on the node \
+                     either; the poller will delete it");
+                false
+            }
+        },
+        None => true,
+    };
+    let forgotten = if deleted {
+        store::drop_provision(&state.db, provision.id).await
+    } else {
+        store::abandon_provision(&state.db, provision.id, OffsetDateTime::now_utc()).await
+    };
+    if let Err(e) = forgotten {
+        // The record stays: the poller gives it up after a while and looks on the node.
+        tracing::error!(node = %node.name, error = %e, "a creation's record could not be updated");
+    }
+}
+
+/// Records the session the node created: the creation's record goes, the session's row comes,
+/// in one transaction. `None` when the creation was given up meanwhile.
+async fn record(
+    state: &AppState,
+    tenant: &Tenant,
+    ctx: &RequestContext,
+    provision: &Provision,
+    remote: &RemoteSession,
+) -> Result<Option<Uuid>, ApiError> {
+    // After the node's answer: a poll that listed the node before the session existed must
+    // not find the new row older than itself and mark it gone.
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    if !store::take_provision(&mut tx, provision.id).await? {
+        return Ok(None);
+    }
+    let id = store::insert_self_service_session(
+        &mut tx,
+        provision.id,
+        &provision.node,
+        remote,
+        tenant.tenant_id,
+        &provision.pool,
+        now,
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("the node's new session already belongs to a tenant"))?;
+    Record {
+        actor: &tenant.actor(),
+        tenant_id: Some(tenant.tenant_id),
+        action: "session.create",
+        target: Some(("session", &id.to_string())),
+        detail: json!({ "node": provision.node, "pool": provision.pool }),
+        ip: ctx.ip_text().as_deref(),
+        request_id: Some(&ctx.request_id),
+        at: now,
+    }
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(id))
+}
+
+async fn create(
+    state: &AppState,
+    tenant: &Tenant,
+    ctx: &RequestContext,
+    pool: &str,
+) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
+    let (node, provision) = reserve(state, tenant, pool).await?;
+
+    let remote = match node.client.create_session(&provision.remote_name).await {
         Ok(remote) => remote,
-        Err(e) => return Err(node_failed(&state, &node, &e).await),
+        Err(e) => {
+            // Only a connection that was never made, or the node saying no, proves that
+            // nothing was created. After anything else (no answer in time, a failure on the
+            // node's side, an answer that cannot be read) the session may exist there.
+            let nothing_created =
+                e.is_connect() || e.status().is_some_and(|s| (400..500).contains(&s));
+            let noted = if nothing_created {
+                store::drop_provision(&state.db, provision.id).await
+            } else {
+                store::abandon_provision(&state.db, provision.id, OffsetDateTime::now_utc()).await
+            };
+            if let Err(db) = noted {
+                tracing::error!(node = %node.name, error = %db,
+                    "a creation's record could not be updated");
+            }
+            return Err(node_failed(state, &node, &e).await);
+        }
     };
     let Some(remote) = remote.storable() else {
+        discard(state, &node, &provision, Some(&remote.id)).await;
         return Err(anyhow::anyhow!("the node returned a session id that cannot be stored").into());
     };
 
-    let recorded: Result<(), ApiError> = async {
-        store::insert_self_service_session(
-            &mut tx,
-            id,
-            &node.name,
-            &remote,
-            tenant.tenant_id,
-            pool,
-            now,
-        )
-        .await?;
-        Record {
-            actor: &tenant.actor(),
-            tenant_id: Some(tenant.tenant_id),
-            action: "session.create",
-            target: Some(("session", &id.to_string())),
-            detail: json!({ "node": node.name, "pool": pool }),
-            ip: ctx.ip_text().as_deref(),
-            request_id: Some(&ctx.request_id),
-            at: now,
+    let id = match record(state, tenant, ctx, &provision, &remote).await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            // The node took so long that the creation was given up. The session is deleted
+            // here if the poller has not done so yet.
+            discard(state, &node, &provision, Some(&remote.id)).await;
+            return Err(ApiError::Unavailable {
+                code: "node_unavailable",
+                message: "the node did not answer in time".to_owned(),
+            });
         }
-        .write(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-    .await;
-    if let Err(e) = recorded {
-        // The session exists on the node but msgproxy has no record of it: take it away again
-        // rather than leave an engine nobody owns.
-        if let Err(cleanup) = node.client.delete_session(&remote.id).await {
-            tracing::error!(node = %node.name, session = %remote.id, error = %cleanup,
-                "a session created on the node could not be recorded, nor deleted again");
+        Err(e) => {
+            // The session exists on the node but msgproxy has no record of it: take it away
+            // again rather than leave an engine nobody owns.
+            discard(state, &node, &provision, Some(&remote.id)).await;
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
 
     // Start it, so that a QR or pairing code can be asked for. If that fails the session
     // exists all the same, and `POST …/start` tries again.
     match node.client.start_session(&remote.id).await {
-        Ok(()) => refresh(&state, &node, &remote.id).await,
+        Ok(()) => refresh(state, &node, &remote.id).await,
         Err(e) => {
             tracing::warn!(node = %node.name, session = %remote.id, error = %e,
                 "a new session could not be started");
@@ -187,7 +328,7 @@ pub async fn create_session(
         .ok_or_else(|| anyhow::anyhow!("session {id} vanished after insert"))?;
     Ok((
         StatusCode::CREATED,
-        Json(SessionResponse::new(&state, row, OffsetDateTime::now_utc())),
+        Json(SessionResponse::new(state, row, OffsetDateTime::now_utc())),
     ))
 }
 
@@ -200,7 +341,7 @@ async fn refresh(state: &AppState, node: &Node, remote_id: &str) {
         return;
     };
     if let Err(e) =
-        store::upsert_remote_session(&state.db, &node.name, &remote, OffsetDateTime::now_utc())
+        store::refresh_remote_session(&state.db, &node.name, &remote, OffsetDateTime::now_utc())
             .await
     {
         tracing::warn!(node = %node.name, error = %e, "storing a session's state failed");
@@ -226,7 +367,7 @@ async fn manageable(
     state: &AppState,
     tenant: &Tenant,
     id: Result<Path<Uuid>, PathRejection>,
-) -> Result<(SessionRow, std::sync::Arc<Node>), ApiError> {
+) -> Result<(SessionRow, Arc<Node>), ApiError> {
     let row = find(state, tenant, id).await?;
     if !row.self_service {
         return Err(ApiError::Forbidden {
@@ -382,23 +523,29 @@ pub async fn delete_session(
             message: "this session was assigned by the operator and is managed by them".to_owned(),
         });
     }
-    // On the node first: only a session that is really gone there is given up here. A node that
-    // is no longer configured has nothing left to delete.
-    if let Some(node) = state.nodes.get(&row.node) {
-        match node.client.delete_session(&row.remote_id).await {
-            Ok(()) => {}
-            Err(e) if e.status() == Some(409) => {
-                return Err(ApiError::conflict(
-                    "session_busy",
-                    "the session is being started or stopped right now; try again in a moment",
-                ));
+    // On the node first: only a session that is really gone there is given up here.
+    let deleted_on_node = match state.nodes.get(&row.node) {
+        Some(node) => {
+            match node.client.delete_session(&row.remote_id).await {
+                Ok(()) => {}
+                Err(e) if e.status() == Some(409) => {
+                    return Err(ApiError::conflict(
+                        "session_busy",
+                        "the session is being started or stopped right now; try again in a moment",
+                    ));
+                }
+                Err(e) => return Err(node_failed(&state, &node, &e).await),
             }
-            Err(e) => return Err(node_failed(&state, &node, &e).await),
+            true
         }
-    }
+        // This instance cannot reach the session's node (it has no key for it, or the node was
+        // removed). That says nothing about the session: it is given up here, and the poller
+        // of an instance that can reach the node deletes it there.
+        None => false,
+    };
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
-    if !store::retire_session(&mut tx, tenant.tenant_id, row.id, now).await? {
+    if !store::retire_session(&mut tx, tenant.tenant_id, row.id, now, !deleted_on_node).await? {
         return Err(ApiError::NotFound("no such session"));
     }
     Record {
@@ -406,7 +553,11 @@ pub async fn delete_session(
         tenant_id: Some(tenant.tenant_id),
         action: "session.delete",
         target: Some(("session", &row.id.to_string())),
-        detail: json!({ "node": row.node, "phone": row.phone }),
+        detail: json!({
+            "node": row.node,
+            "phone": row.phone,
+            "deleted_on_node": deleted_on_node,
+        }),
         ip: ctx.ip_text().as_deref(),
         request_id: Some(&ctx.request_id),
         at: now,
@@ -415,4 +566,104 @@ pub async fn delete_session(
     .await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// What [`after_poll`] did on one node.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Sessions of creations nobody finished, deleted on the node.
+    pub orphans_removed: usize,
+    /// Sessions given up on an instance that could not reach the node, deleted on it now.
+    pub deleted: usize,
+    pub failed: usize,
+}
+
+/// A creation nobody finished is given up after this long: twice what its one request to the
+/// node may take, and time for the database.
+fn creation_grace(node: &Node) -> time::Duration {
+    time::Duration::try_from(node.timeout * 2).unwrap_or(time::Duration::MINUTE)
+        + time::Duration::seconds(30)
+}
+
+/// Runs after a successful poll of `node`, with the sessions the node listed: finishes what
+/// requests could not.
+///
+/// - A creation whose request was cut off before the node's answer was recorded: if the node
+///   has a session of that name, it is deleted there. Its row never had an owner.
+/// - A session its tenant deleted on an instance that could not reach this node: deleted on
+///   the node now.
+pub async fn after_poll(
+    state: &AppState,
+    node: &Node,
+    listed: &[RemoteSession],
+    now: OffsetDateTime,
+) -> anyhow::Result<CleanupReport> {
+    let mut report = CleanupReport::default();
+    let name = node.name.as_str();
+    let gone_again = |e: &NodeError| e.is_connect();
+
+    store::abandon_stale_provisions(&state.db, name, now - creation_grace(node), now).await?;
+    for provision in store::abandoned_provisions(&state.db, name).await? {
+        let on_node = listed
+            .iter()
+            .find(|s| s.name.as_deref() == Some(provision.remote_name.as_str()));
+        match on_node {
+            Some(session) => match node.client.delete_session(&session.id).await {
+                Ok(()) => {
+                    store::drop_provision(&state.db, provision.id).await?;
+                    report.orphans_removed += 1;
+                    tracing::warn!(node = name, session = %session.id,
+                        "a session whose creation was never finished was deleted on the node");
+                    audit::system(
+                        state,
+                        Some(provision.tenant_id),
+                        "provisioning",
+                        "session.unfinished_removed",
+                        Some(("session", &provision.id.to_string())),
+                        json!({ "node": name }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    tracing::warn!(node = name, session = %session.id, error = %e,
+                        "deleting a session whose creation was never finished failed");
+                    if gone_again(&e) {
+                        breaker::record_failure(state, name, &e.to_string(), false, now).await?;
+                        return Ok(report);
+                    }
+                }
+            },
+            // Not on the node. It is kept a while in case the node finishes a creation it
+            // was slow with; then there is nothing to wait for.
+            None if provision
+                .abandoned_at
+                .is_some_and(|at| at < now - UNFINISHED_KEEP) =>
+            {
+                store::drop_provision(&state.db, provision.id).await?;
+            }
+            None => {}
+        }
+    }
+
+    for (id, remote_id) in store::sessions_to_delete(&state.db, name, DELETES_PER_POLL).await? {
+        match node.client.delete_session(&remote_id).await {
+            Ok(()) => {
+                store::session_deleted_on_node(&state.db, id, now).await?;
+                report.deleted += 1;
+                tracing::info!(node = name, session = %remote_id,
+                    "a session its tenant had deleted was deleted on the node");
+            }
+            Err(e) => {
+                report.failed += 1;
+                tracing::warn!(node = name, session = %remote_id, error = %e,
+                    "deleting a session its tenant had deleted failed; trying again");
+                if gone_again(&e) {
+                    breaker::record_failure(state, name, &e.to_string(), false, now).await?;
+                    return Ok(report);
+                }
+            }
+        }
+    }
+    Ok(report)
 }

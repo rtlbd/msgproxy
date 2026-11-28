@@ -40,6 +40,7 @@ are in the database. Only the request-rate buckets are per instance.
 | `audit_log` | Who did what: actor, action, target, detail, address, request id. Append-only. |
 
 | `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
+| `session_provisions` | One row per session creation in flight, written before the node is asked; `abandoned_at` marks one nobody will finish. |
 
 `nodes` also defines the nodes added at runtime (`managed`, `base_url`, the sealed key and
 secret, `timeout_secs`, `max_sessions`) and holds `enabled` for every node. `plans.max_sessions`
@@ -47,7 +48,8 @@ limits a tenant's sessions; `sessions.self_service` marks the ones a tenant crea
 
 `sessions` also carries `last_ready_at`, the recovery state (`recovery_started_at`,
 `recovery_attempts`, `recovery_next_at`) and the state of msgproxy's webhook on the node
-(`hook_id`, `hook_fingerprint`, `hook_checked_at`, `hook_next_at`, `hook_error`). `nodes` carries
+(`hook_id`, `hook_fingerprint`, `hook_checked_at`, `hook_next_at`, `hook_error`), and
+`delete_requested_at` for a session that still has to be deleted on its node. `nodes` carries
 `last_polled_at`, the instant of the last good poll.
 
 ## Nodes
@@ -60,10 +62,10 @@ the database.
 
 | | |
 |---|---|
-| **Secrets** | A database node's API key and webhook secret are stored sealed: AES-256-GCM under `MSGPROXY_SECRET_KEY`, a fresh nonce per value, and the node's name and the field authenticated with it, so a sealed value copied to another row does not open. A database dump alone opens nothing; an instance without the key (or with another) logs why it cannot use those nodes and goes on with the file's. |
+| **Secrets** | A database node's API key and webhook secret are stored sealed: AES-256-GCM under `MSGPROXY_SECRET_KEY`, a fresh nonce per value, and the node's name, the field and the node's address authenticated with it. A sealed value copied to another row does not open, and neither does a node whose address was changed in the database by hand: its key is never sent anywhere but where it was sealed for. A database dump alone opens nothing; an instance without the key (or with another) logs why it cannot use those nodes and goes on with the file's. |
 | **Disabled** | `enabled = false` drains a node of either kind: nothing is sent through it (`node_disabled`) and no session is placed on it. It is still polled, so its state stays known. |
 | **Removed** | Its sessions keep their rows and become `node_not_configured`. |
-| **Capacity** | `max_sessions` is how many sessions a node should hold. Placement respects it. It is a target msgproxy keeps to, not a lock: simultaneous creations can overshoot by their number, and the gateway's own `MAX_CONCURRENT_SESSIONS` is the hard limit. |
+| **Capacity** | `max_sessions` is how many sessions a node should hold: the sessions on it (whoever made them) and those being created. Placement respects it, and takes a node's place under a lock, so simultaneous creations cannot overshoot it. Sessions made on the node directly are only known at the next poll; the gateway's own `MAX_CONCURRENT_SESSIONS` stays the hard limit. |
 | **Webhooks from a new node** | The receiver looks a node up again (at most every 5 s) when a webhook names one it does not know, so an instance that has not polled yet does not refuse a node another instance just added. |
 
 ## Tenant-created sessions
@@ -71,15 +73,17 @@ the database.
 `src/provisioning.rs`, `src/placement.rs`. A tenant whose plan allows it creates sessions itself:
 
 1. **Limit.** The plan's `max_sessions` counts every session assigned to the tenant, its own
-   and the operator's. The count is taken with the tenant's row locked, so concurrent requests
-   cannot both pass it. 0 (the default, and what every plan that existed before has) means none.
+   and the operator's, and every creation in flight. The count is taken with the tenant's row
+   locked, so concurrent requests cannot both pass it. 0 (the default, and what every plan that
+   existed before has) means none.
 2. **Placement.** The node with the fewest sessions among those that are enabled, have a closed
    circuit and are below their capacity; ties go to the name that sorts first, so every
-   instance chooses the same.
-3. **Create, record, start.** The session is created on the node under a name derived from
-   msgproxy's id for it, recorded (with the audit record, in one transaction), then started so
-   that it can be linked. If it cannot be recorded it is deleted on the node again: no engine
-   is left that nobody owns.
+   instance chooses the same. The node's place is taken under a lock of its own.
+3. **Reserve, create, record, start.** The creation is written to `session_provisions` and
+   committed **before** the node is asked, and no lock is held while the node works. The
+   session is created on the node under a name derived from the creation's id, then recorded
+   (the creation's row goes, the session's row and the audit record come, one transaction),
+   then started so that it can be linked.
 4. **Link.** The QR code and the pairing code are passed through from the node as they are at
    that moment; msgproxy stores neither.
 5. **Delete.** On the node first; only a session that is really gone there is given up. Its row
@@ -88,8 +92,31 @@ the database.
    does find nothing, because a row was deleted by hand, ends `unknown` at once rather than be
    routed afresh.)
 
+No session is left on a node without an owner, whatever cuts a creation short:
+
+| What happens | Outcome |
+|---|---|
+| The client hangs up, or the request times out | The creation runs in a task of its own and finishes; the session is the tenant's. |
+| The node refuses, or cannot be connected to | Proof that nothing was created: the creation is forgotten. |
+| The node's answer is lost (no answer in time, a failure on its side, an unreadable answer) | The session may exist there. The creation is marked given up; the poller finds the session in the node's list **by its name** and deletes it. |
+| The session cannot be recorded | It is deleted on the node at once; if that fails too, as above. |
+| The instance stops in the middle | A creation older than twice the node's timeout plus 30 s is given up by the next poll, then as above. |
+
+A creation that was given up is never recorded afterwards (a slow request that comes back
+finds its row marked and deletes what it created), so the poller only ever deletes sessions
+nobody owns. One that is not on the node is remembered for an hour, in case the node was only
+slow. A poll may list a new session before its creation is recorded: the creation takes that
+row over.
+
+A deletion asks the node first, too. An instance that does not know the session's node (it
+has no key for a database node, or the node was removed) cannot conclude that the session is
+gone: it gives the session up for the tenant and marks it (`delete_requested_at`), and the
+poller of an instance that can reach the node deletes it there.
+
 A tenant manages only sessions it created (`sessions.self_service`). A session the operator
-assigned is somebody's existing number: the tenant sends through it and nothing else. Errors
+assigned is somebody's existing number: the tenant sends through it and nothing else. That
+includes a session another tenant created: unassigning a session, or assigning it to another
+tenant, ends `self_service` for good. Errors
 from a node reach the client as a summary (`the node answered HTTP 500`), never with the node's
 address or its own words.
 
@@ -204,8 +231,12 @@ uses (`src/recovery.rs`), so a node restart heals without an operator:
    phone), was listed `ready` on the last good poll before the outage**, and is now
    `disconnected` without an engine, goes into recovery. "The last good poll" is exact: a poll
    stamps its instant on the node (`last_polled_at`) and on every session it lists as ready
-   (`last_ready_at`). A session that went down earlier, however shortly before the outage, was
-   seen down by a later good poll and is not touched. The poll's result and this decision are
+   (`last_ready_at`). Neither stamp ever goes back, so two instances polling the same node
+   cannot undo each other's, and only polls write them: a look at one session between polls
+   (after a refused send, after a start) updates its state, not its stamp. A session that went
+   down earlier, however shortly before the outage, was seen down by a later good poll and is
+   not touched. (For an outage that began under a version without `last_polled_at`, that
+   version's rule applies once: ready within `stale_after_secs` before the first failure.) The poll's result and this decision are
    one transaction, so an error or a shutdown at that moment leaves the node marked as failing
    and the next good poll decides again.
 3. Each poll starts at most `recovery.starts_per_poll` of them (launching an engine is heavy;
@@ -253,7 +284,15 @@ So msgproxy always lists first, and a session is claimed in the database before 
 called, which keeps two msgproxy instances from registering it at the same moment. And it never
 returns a webhook's secret: msgproxy sends the secret again whenever it cannot know the node has
 the right one, and remembers what it registered as a fingerprint (a hash of URL, events and
-secret) so that a changed configuration registers again.
+secret, keyed with a value made from the node's API key, so the stored fingerprints give
+nothing to test guesses of a secret against) so that a changed configuration registers again.
+
+Sessions are claimed one at a time, and what follows a poll on a node (starting sessions,
+registering webhooks, clean-up) gets a limited time per poll (`src/poller.rs`): the shorter of
+`health.poll_interval_secs` and `registration.retry_secs` − 2 s. Every node is polled at the
+same time as the others. A node that lists its sessions but hangs on everything else therefore
+delays neither the other nodes nor the next poll, and a claim never runs out under the
+instance still working on it; whatever was cut short continues at the next poll.
 
 A registration is "due" when it was never done, when the fingerprint differs, or every
 `registration.recheck_secs` to notice changes made on the node. A failure (the node refuses the
@@ -277,6 +316,14 @@ uses the session (`src/hooks.rs`), through the same outbox as status changes:
 - Media content is never read or passed on, only its type, name and size.
 - A session nobody uses, and a tenant without an endpoint (or one not subscribed to the type),
   receive nothing and nothing is stored.
+- **Never refused for what it says.** OpenWA tries a webhook `retryCount` times (msgproxy
+  registers 3) and then drops it, so an inbound message that is answered with an error every
+  time is lost. Nothing in a message's content may therefore fail the request: NUL characters
+  (which PostgreSQL stores neither as text nor in JSON) are removed, half surrogate pairs
+  (which the JSON parser refuses) become U+FFFD, a field of an unexpected type is left out, and
+  an id or idempotency key too long to index is remembered by its hash.
+- OpenWA never sends a webhook larger than its `WEBHOOK_MAX_PAYLOAD_BYTES` (1 MiB by default,
+  media beyond that are described instead of included): the receiver's limit is the same.
 
 ## Metrics
 

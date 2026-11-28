@@ -683,3 +683,190 @@ async fn the_cli_adds_changes_and_removes_nodes_while_msgproxy_runs(db: PgPool) 
             .contains("sessions\t0 of 0")
     );
 }
+
+#[sqlx::test]
+async fn the_cli_keeps_a_nodes_webhook_secret_and_guards_its_definition(db: PgPool) {
+    use msgproxy::nodes::seal_context;
+    use msgproxy::secrets::SecretKey;
+
+    let mut cli = Cli::new(&db);
+    cli.ok(&["migrate"]);
+    let key_hex = "ab".repeat(32);
+    cli.secret_key = Some(key_hex.clone());
+    let key = SecretKey::from_hex(&key_hex).unwrap();
+    // What the node's row holds, opened: (address, API key, webhook secret).
+    let stored = || async {
+        let (url, api_key, secret): (String, Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT base_url, api_key_sealed, webhook_secret_sealed FROM nodes \
+              WHERE name = 'node-2'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        let open = |field: &str, sealed: &[u8]| {
+            key.open(&seal_context("node-2", field, &url), sealed)
+                .unwrap_or_else(|_| panic!("{field} does not open for {url}"))
+        };
+        (
+            url.clone(),
+            open("api_key", &api_key),
+            open("webhook_secret", &secret),
+        )
+    };
+    let add = |url: &'static str, api_key: &'static str| {
+        vec![
+            "node",
+            "add",
+            "node-2",
+            "--base-url",
+            url,
+            "--api-key",
+            api_key,
+            "--no-check",
+        ]
+    };
+    let with = |mut args: Vec<&'static str>, extra: &[&'static str]| {
+        args.extend_from_slice(extra);
+        args
+    };
+
+    cli.ok(&add("http://127.0.0.1:9", "key-one"));
+    let (_, _, generated) = stored().await;
+    assert!(generated.len() >= 32, "a generated secret");
+
+    // Changing the node's address, key and size leaves its webhook secret alone: the node's
+    // sessions sign with it, and a new one would make msgproxy refuse their webhooks.
+    let changed = cli.run(&with(
+        add("http://127.0.0.1:10/", "key-two"),
+        &["--replace", "--max-sessions", "9"],
+    ));
+    assert!(changed.ok, "{}", changed.stderr);
+    assert!(
+        changed.stderr.contains("webhook secret is unchanged"),
+        "{}",
+        changed.stderr
+    );
+    assert_eq!(
+        stored().await,
+        (
+            "http://127.0.0.1:10".to_owned(),
+            "key-two".to_owned(),
+            generated.clone()
+        ),
+        "kept, and sealed for the new address"
+    );
+    // A new secret is set by naming one.
+    cli.ok(&with(
+        add("http://127.0.0.1:10", "key-two"),
+        &["--replace", "--webhook-secret", "a-new-secret-0123456789"],
+    ));
+    assert_eq!(stored().await.2, "a-new-secret-0123456789");
+
+    // With another key the old secret cannot be read, so it cannot be kept: that is said,
+    // not papered over with a new secret.
+    cli.secret_key = Some("cd".repeat(32));
+    let unreadable = cli.fails(&with(add("http://127.0.0.1:10", "key-two"), &["--replace"]));
+    assert!(unreadable.contains("cannot be kept"), "{unreadable}");
+    cli.secret_key = Some(key_hex.clone());
+    assert_eq!(stored().await.2, "a-new-secret-0123456789", "untouched");
+
+    // A shell without the key cannot use the node, but it can still drain it, bring it back,
+    // reset it and assign its sessions.
+    cli.secret_key = None;
+    let enabled = || async {
+        sqlx::query_scalar::<_, bool>("SELECT enabled FROM nodes WHERE name = 'node-2'")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert!(cli.ok(&["node", "disable", "node-2"]).contains("disabled"));
+    assert!(!enabled().await);
+    assert!(cli.ok(&["node", "enable", "node-2"]).contains("enabled"));
+    assert!(enabled().await);
+    assert!(cli.ok(&["node", "reset", "node-2"]).contains("closed"));
+    cli.ok(&["tenant", "create", "acme"]);
+    cli.ok(&[
+        "session",
+        "assign",
+        "--node",
+        "node-2",
+        "--session",
+        "wa-1",
+        "--tenant",
+        "acme",
+    ]);
+    for command in ["disable", "enable", "reset"] {
+        assert!(
+            cli.fails(&["node", command, "nowhere"])
+                .contains("was not added"),
+            "{command}"
+        );
+    }
+    assert!(
+        cli.fails(&[
+            "session",
+            "assign",
+            "--node",
+            "nowhere",
+            "--session",
+            "wa-1",
+            "--tenant",
+            "acme",
+        ])
+        .contains("was not added")
+    );
+
+    // An address is checked before it is stored, also when the node is not called first.
+    cli.secret_key = Some(key_hex);
+    for (url, complaint) in [
+        ("http://user:secret@127.0.0.1:9", "credentials"),
+        ("http://127.0.0.1:9/?debug=1", "query"),
+        ("ftp://127.0.0.1", "http(s)"),
+        ("http://", "--base-url"),
+        ("not a url", "--base-url"),
+    ] {
+        let err = cli.fails(&[
+            "node",
+            "add",
+            "node-3",
+            "--base-url",
+            url,
+            "--api-key",
+            "k",
+            "--no-check",
+        ]);
+        assert!(err.contains(complaint), "{url}: {err}");
+        assert!(!err.contains("secret@"), "{err}");
+    }
+    let stored_nodes: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes WHERE name = 'node-3'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(stored_nodes, 0);
+
+    // A name the database already knows from a configuration file (another instance's: this
+    // one's file does not have it) is not taken over without saying so, and its record stays.
+    sqlx::query("INSERT INTO nodes (name, enabled, updated_at) VALUES ('node-9', false, now())")
+        .execute(&db)
+        .await
+        .unwrap();
+    let node_9 = [
+        "node",
+        "add",
+        "node-9",
+        "--base-url",
+        "http://127.0.0.1:9",
+        "--api-key",
+        "k",
+        "--no-check",
+    ];
+    let taken = cli.fails(&node_9);
+    assert!(taken.contains("configuration file"), "{taken}");
+    cli.ok(&with(node_9.to_vec(), &["--replace"]));
+    let (managed, enabled): (bool, bool) =
+        sqlx::query_as("SELECT managed, enabled FROM nodes WHERE name = 'node-9'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(managed && !enabled, "defined now, and still drained");
+}

@@ -1,12 +1,14 @@
 //! OpenWA webhook receiver: `POST /v1/hooks/openwa/{node}`.
 
+use std::borrow::Cow;
+
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -57,52 +59,182 @@ struct StatusData {
     status: String,
 }
 
+/// Reads a field when it has the expected type and leaves it out when it has not. OpenWA
+/// retries a webhook a few times and then drops it, and its plugins may rewrite a message's
+/// fields: one field of an unexpected type must cost that field, never the message.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+/// A message id: a string, or a number written as one. Anything else is no id.
+fn lenient_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(id) => id,
+        Value::Number(id) => id.to_string(),
+        _ => String::new(),
+    })
+}
+
 /// OpenWA's `message.received` payload: the fields msgproxy passes on. Everything but the id is
-/// optional here, so a field OpenWA leaves out or adds never loses a message.
+/// optional here, and read leniently ([`lenient`]), so a field OpenWA leaves out, adds or
+/// changes never loses a message.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct InboundMessage {
+    #[serde(deserialize_with = "lenient_id")]
     pub id: String,
+    #[serde(deserialize_with = "lenient")]
     pub from: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     pub chat_id: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     pub body: Option<String>,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "lenient")]
     pub content_type: Option<String>,
     /// Seconds since the Unix epoch.
+    #[serde(deserialize_with = "lenient")]
     pub timestamp: Option<f64>,
+    #[serde(deserialize_with = "lenient")]
     pub is_group: Option<bool>,
     /// `individual`, `group`, `channel`, `status`, `broadcast` or `unknown`.
+    #[serde(deserialize_with = "lenient")]
     pub kind: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     pub from_me: Option<bool>,
     /// The sender's number when OpenWA resolved it (`RESOLVE_LID_TO_PHONE`).
+    #[serde(deserialize_with = "lenient")]
     pub sender_phone: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     pub is_forwarded: Option<bool>,
+    #[serde(deserialize_with = "lenient")]
     pub contact: Option<InboundContact>,
+    #[serde(deserialize_with = "lenient")]
     pub media: Option<InboundMedia>,
+    #[serde(deserialize_with = "lenient")]
     pub quoted_message: Option<InboundQuote>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct InboundContact {
+    #[serde(deserialize_with = "lenient")]
     pub name: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     pub push_name: Option<String>,
 }
 
 /// What a media message carried. The content itself (`data`) is never read or passed on.
+/// OpenWA sends content only up to its `WEBHOOK_MEDIA_INLINE_MAX_BYTES`, and never a webhook
+/// larger than its `WEBHOOK_MAX_PAYLOAD_BYTES` (1 MiB unless changed): larger media arrive as
+/// `omitted` with their size.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct InboundMedia {
+    #[serde(deserialize_with = "lenient")]
     pub mimetype: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     pub filename: Option<String>,
+    #[serde(deserialize_with = "lenient")]
     pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct InboundQuote {
-    pub id: Option<String>,
+    #[serde(deserialize_with = "lenient_id")]
+    pub id: String,
+    #[serde(deserialize_with = "lenient")]
     pub body: Option<String>,
+}
+
+/// Longest id or key remembered as it is. PostgreSQL cannot index a value of a few kilobytes.
+const KEY_MAX: usize = 512;
+
+/// What a node's id or idempotency key is remembered under: itself, unless PostgreSQL could not
+/// store it (a NUL character) or index it (too long). Then its hash, which tells a repeat from
+/// a new one just as well.
+pub fn dedupe_key(id: &str) -> Cow<'_, str> {
+    if id.len() <= KEY_MAX && !id.contains('\0') {
+        Cow::Borrowed(id)
+    } else {
+        Cow::Owned(format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(id.as_bytes()))
+        ))
+    }
+}
+
+/// Takes the NUL characters out of every string of a JSON value. Text from WhatsApp may
+/// contain them and JSON may carry them (`\u0000`), but PostgreSQL stores them neither in
+/// `text` nor in `jsonb`: the insert would fail, and with it every retry of the webhook.
+pub fn without_nul(value: Value) -> Value {
+    match value {
+        Value::String(s) if s.contains('\0') => Value::String(s.replace('\0', "")),
+        Value::Array(items) => Value::Array(items.into_iter().map(without_nul).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key.replace('\0', ""), without_nul(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Rewrites half surrogate pairs in JSON text (`"\ud83d"` without its other half) as U+FFFD.
+/// JavaScript writes them for text that was cut in the middle of an emoji; they are no valid
+/// Unicode, and the JSON parser refuses the whole document because of them. `None` when the
+/// text has none.
+pub fn repair_lone_surrogates(json: &[u8]) -> Option<Vec<u8>> {
+    // The code unit of a `\uXXXX` escape starting at `at`.
+    let unit = |at: usize| -> Option<u16> {
+        let escape = json.get(at..at + 6)?;
+        if &escape[..2] != b"\\u" {
+            return None;
+        }
+        let digits = &escape[2..];
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(json.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < json.len() {
+        // A backslash only ever appears inside a string, where it starts an escape.
+        if json[i] != b'\\' {
+            out.push(json[i]);
+            i += 1;
+            continue;
+        }
+        match unit(i) {
+            Some(0xD800..=0xDBFF) if matches!(unit(i + 6), Some(0xDC00..=0xDFFF)) => {
+                out.extend_from_slice(&json[i..i + 12]);
+                i += 12;
+            }
+            Some(0xD800..=0xDFFF) => {
+                out.extend_from_slice(b"\\ufffd");
+                changed = true;
+                i += 6;
+            }
+            Some(_) => {
+                out.extend_from_slice(&json[i..i + 6]);
+                i += 6;
+            }
+            // Any other escape (`\\`, `\"`, `\n`, …) is two bytes.
+            None => {
+                let end = (i + 2).min(json.len());
+                out.extend_from_slice(&json[i..end]);
+                i = end;
+            }
+        }
+    }
+    changed.then_some(out)
 }
 
 /// Why an inbound message is not passed on to the tenant.
@@ -183,7 +315,10 @@ pub fn inbound_event_data(
                 "filename": media.filename,
                 "size_bytes": media.size_bytes,
             })),
-            "quoted": m.quoted_message.as_ref().map(|q| json!({ "id": q.id, "text": q.body })),
+            "quoted": m.quoted_message.as_ref().map(|q| json!({
+                "id": (!q.id.is_empty()).then_some(&q.id),
+                "text": q.body,
+            })),
         },
     })
 }
@@ -221,13 +356,30 @@ pub async fn openwa_webhook(
     if !signature_valid(node_config.webhook_secret.as_bytes(), &body, signature) {
         return Err(ApiError::Unauthorized);
     }
-    let envelope: Envelope = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::invalid("invalid_payload", format!("invalid webhook body: {e}")))?;
+    let envelope: Envelope = match serde_json::from_slice(&body) {
+        Ok(envelope) => envelope,
+        // Text cut in the middle of an emoji is the one thing JavaScript writes that this
+        // parser refuses: repair it rather than lose the message.
+        Err(e) => repair_lone_surrogates(&body)
+            .and_then(|repaired| serde_json::from_slice(&repaired).ok())
+            .ok_or_else(|| {
+                ApiError::invalid("invalid_payload", format!("invalid webhook body: {e}"))
+            })?,
+    };
+    // Nothing msgproxy knows has a NUL in its name, and PostgreSQL would refuse to look.
+    if envelope.event.contains('\0')
+        || envelope
+            .session_id
+            .as_deref()
+            .is_some_and(|id| id.contains('\0'))
+    {
+        return Ok(StatusCode::OK);
+    }
     let idempotency_key = headers
         .get(IDEMPOTENCY_HEADER)
         .and_then(|v| v.to_str().ok())
         .filter(|k| !k.is_empty())
-        .map(str::to_owned);
+        .map(|k| dedupe_key(k).into_owned());
 
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
@@ -276,6 +428,10 @@ async fn apply(
                 tracing::warn!(node, event = %envelope.event, "receipt without messageId/status");
                 return Ok(Applied::Nothing);
             };
+            if receipt.message_id.contains('\0') {
+                // No message msgproxy sent has such an id.
+                return Ok(Applied::Nothing);
+            }
             // Forward only: sent → delivered → read; failed only from sent.
             let (to, from): (&'static str, &[&str]) = match receipt.status.as_str() {
                 "delivered" => ("delivered", &["sent"]),
@@ -302,7 +458,9 @@ async fn apply(
             Ok(Applied::Inbound { forwarded })
         }
         "session.status" => {
-            if let Ok(data) = serde_json::from_value::<StatusData>(envelope.data.clone()) {
+            if let Ok(data) = serde_json::from_value::<StatusData>(envelope.data.clone())
+                && !data.status.contains('\0')
+            {
                 store::set_remote_status(tx, node, session, &data.status, now).await?;
             }
             Ok(Applied::Nothing)
@@ -338,10 +496,14 @@ async fn receive(
     };
     // One message, one event: the node may deliver it again (a retry, or a second webhook
     // registered on the session, each with its own idempotency key).
-    if !store::first_inbound(tx, owner.session_id, &message.id, now).await? {
+    if !store::first_inbound(tx, owner.session_id, &dedupe_key(&message.id), now).await? {
         return Ok(false);
     }
-    let data = inbound_event_data(&message, owner.session_id, owner.phone.as_deref());
+    let data = without_nul(inbound_event_data(
+        &message,
+        owner.session_id,
+        owner.phone.as_deref(),
+    ));
     Ok(events::message_received(tx, owner.tenant_id, data, now).await?)
 }
 
@@ -543,5 +705,118 @@ mod tests {
             body,
             &good[..good.len() - 2]
         ));
+    }
+
+    #[test]
+    fn a_field_of_an_unexpected_type_costs_that_field_not_the_message() {
+        let mut odd = text_message();
+        odd["timestamp"] = json!("yesterday");
+        odd["body"] = json!(null);
+        odd["isGroup"] = json!("no");
+        odd["contact"] = json!(17);
+        odd["media"] = json!({ "mimetype": ["image/png"], "filename": "a.png", "sizeBytes": -1 });
+        odd["quotedMessage"] = json!({ "id": 5, "body": { "not": "text" } });
+        odd["senderPhone"] = json!({ "n": 1 });
+        let m = inbound(odd);
+        assert_eq!(inbound_skip(&m), None);
+        assert_eq!(m.id, "false_8801712345678@c.us_3EB0A1");
+        assert_eq!(inbound_sender(&m).as_deref(), Some("8801712345678"));
+        let data = inbound_event_data(&m, uuid::Uuid::nil(), None);
+        assert_eq!(
+            data["message"],
+            json!({
+                "id": "false_8801712345678@c.us_3EB0A1", "from": "8801712345678",
+                "chat_id": "8801712345678@c.us", "sender_name": null, "type": "chat",
+                "text": null, "sent_at": null, "forwarded": false,
+                "media": { "mimetype": null, "filename": "a.png", "size_bytes": null },
+                "quoted": { "id": "5", "text": null },
+            })
+        );
+        // An id that is no id is the one thing a message cannot do without.
+        let mut no_id = text_message();
+        no_id["id"] = json!({ "_serialized": "x" });
+        assert_eq!(inbound_skip(&inbound(no_id)), Some(Skip::NoId));
+        // And a payload that is no object at all is still refused as a whole.
+        assert!(serde_json::from_value::<InboundMessage>(json!("text")).is_err());
+    }
+
+    #[test]
+    fn ids_the_database_cannot_hold_are_remembered_by_their_hash() {
+        assert_eq!(dedupe_key("msg_s1_AAA_wh1"), "msg_s1_AAA_wh1");
+        let at_the_limit = "k".repeat(KEY_MAX);
+        assert_eq!(dedupe_key(&at_the_limit), at_the_limit.as_str());
+        let long = "k".repeat(KEY_MAX + 1);
+        let hashed = dedupe_key(&long);
+        assert!(
+            hashed.starts_with("sha256:") && hashed.len() == 7 + 64,
+            "{hashed}"
+        );
+        assert_eq!(hashed, dedupe_key(&long), "the same id, the same key");
+        assert_ne!(hashed, dedupe_key(&format!("{long}x")));
+        let with_nul = dedupe_key("a\0b");
+        assert!(with_nul.starts_with("sha256:"));
+        assert_ne!(with_nul, dedupe_key("ab"));
+    }
+
+    #[test]
+    fn nul_characters_are_taken_out_of_every_string() {
+        let cleaned = without_nul(json!({
+            "te\0xt": "a\0b\0", "list": ["\0", { "deep": "x\0y" }], "n": 1, "none": null
+        }));
+        assert_eq!(
+            cleaned,
+            json!({ "text": "ab", "list": ["", { "deep": "xy" }], "n": 1, "none": null })
+        );
+        assert!(!cleaned.to_string().contains("\\u0000"));
+    }
+
+    #[test]
+    fn half_a_surrogate_pair_is_replaced_and_everything_else_is_left_alone() {
+        // What JavaScript writes for "Hi" and an emoji, cut after the first half of the emoji.
+        let cut = br#"{"body":"Hi \ud83d","n":1}"#;
+        assert!(
+            serde_json::from_slice::<Value>(cut).is_err(),
+            "the parser refuses it as it is"
+        );
+        let repaired = repair_lone_surrogates(cut).expect("something to repair");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&repaired).unwrap(),
+            json!({ "body": "Hi \u{fffd}", "n": 1 })
+        );
+        let cases: [(&[u8], Option<&str>); 7] = [
+            // A whole pair is a character: untouched.
+            (br#""\ud83d\ude00""#, None),
+            // The second half alone, a first half before another first half, one at the end.
+            (br#""\ude00""#, Some("\u{fffd}")),
+            (br#""\ud83d\ud83d\ude00""#, Some("\u{fffd}\u{1f600}")),
+            (br#""a\ud83d""#, Some("a\u{fffd}")),
+            // An escaped backslash followed by what only looks like an escape.
+            (br#""\\ud83d""#, None),
+            (br#""\\\ud83d""#, Some("\\\u{fffd}")),
+            // Ordinary escapes and text.
+            (br#""\u00e9\n\"x\"""#, None),
+        ];
+        for (text, expected) in cases {
+            let shown = String::from_utf8_lossy(text).into_owned();
+            let repaired = repair_lone_surrogates(text);
+            match expected {
+                None => assert_eq!(repaired, None, "{shown}"),
+                Some(expected) => {
+                    let value: Value = serde_json::from_slice(&repaired.unwrap()).unwrap();
+                    assert_eq!(value, json!(expected), "{shown}");
+                }
+            }
+        }
+        // Text that is no JSON at all comes back unharmed or not at all, and never panics.
+        for junk in [
+            &b"\\"[..],
+            b"\\u",
+            b"\\ud83",
+            b"\\ud83d",
+            b"\\ud83d\\",
+            b"\\uzzzz",
+        ] {
+            let _ = repair_lone_surrogates(junk);
+        }
     }
 }

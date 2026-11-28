@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::config::{Config, NodeConfig};
@@ -33,6 +34,12 @@ pub struct Node {
     pub enabled: bool,
     /// Defined in the database rather than in the configuration file.
     pub managed: bool,
+    /// How long one request to the node may take.
+    pub timeout: Duration,
+    /// Keys the fingerprint of what is registered on the node's sessions
+    /// ([`crate::registration::fingerprint`]). Made from the node's API key, which is not in
+    /// the database in the clear: the stored fingerprints alone give nothing to guess at.
+    pub fingerprint_key: [u8; 32],
     /// Everything a client is built from: when it changes, the client is built anew.
     definition: String,
 }
@@ -48,9 +55,18 @@ pub struct NodeRegistry {
     reloaded: Mutex<Option<Instant>>,
 }
 
-/// The context a node's secret is sealed for.
-pub fn seal_context(node: &str, field: &str) -> String {
-    format!("node:{node}:{field}")
+/// The context a node's secret is sealed for: the node, the field, and the address the secret
+/// is used at. A sealed value moved to another row, another column or another address does not
+/// open, so nobody who can only write to the database can have a node's key sent elsewhere.
+pub fn seal_context(node: &str, field: &str, base_url: &str) -> String {
+    format!("node:{node}:{field}:{base_url}")
+}
+
+fn fingerprint_key(api_key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"msgproxy node webhook fingerprint key v1\0");
+    hasher.update(api_key.as_bytes());
+    hasher.finalize().into()
 }
 
 fn definition(config: &NodeConfig) -> String {
@@ -84,6 +100,8 @@ fn build(
         max_sessions: config.max_sessions,
         enabled,
         managed,
+        timeout: Duration::from_secs(config.timeout_secs),
+        fingerprint_key: fingerprint_key(&config.api_key),
         definition,
     }))
 }
@@ -156,7 +174,7 @@ impl NodeRegistry {
             );
         };
         let open = |field: &str, sealed: &[u8]| {
-            key.open(&seal_context(&row.name, field), sealed)
+            key.open(&seal_context(&row.name, field, base_url), sealed)
                 .map_err(|_| format!("its {field} does not open with MSGPROXY_SECRET_KEY"))
         };
         let timeout_secs = u64::try_from(timeout_secs).unwrap_or(0);
@@ -281,11 +299,21 @@ mod tests {
     }
 
     #[test]
-    fn secrets_are_sealed_per_node_and_field() {
-        assert_eq!(seal_context("node-1", "api_key"), "node:node-1:api_key");
-        assert_ne!(
-            seal_context("node-1", "api_key"),
-            seal_context("node-1", "webhook_secret")
+    fn secrets_are_sealed_per_node_field_and_address() {
+        let at = "http://10.0.0.1:2785";
+        assert_eq!(
+            seal_context("node-1", "api_key", at),
+            "node:node-1:api_key:http://10.0.0.1:2785"
         );
+        assert_ne!(
+            seal_context("node-1", "api_key", at),
+            seal_context("node-1", "webhook_secret", at)
+        );
+        assert_ne!(
+            seal_context("node-1", "api_key", at),
+            seal_context("node-1", "api_key", "http://attacker.example.com"),
+            "a key sealed for one address does not open for another"
+        );
+        assert_ne!(fingerprint_key("key-a"), fingerprint_key("key-b"));
     }
 }
