@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::audit::Actor;
 use crate::error::ApiError;
+use crate::metrics::Counter;
 use crate::ratelimit::{Decision, Rate};
 use crate::state::AppState;
 use crate::store::{self, PlanRow};
@@ -136,6 +137,7 @@ pub async fn authenticate(
             messages_per_day: row.messages_per_day,
             messages_per_month: row.messages_per_month,
             max_queued: row.max_queued,
+            max_sessions: row.max_sessions,
         },
     };
 
@@ -154,6 +156,9 @@ pub async fn authenticate(
     let mut response = match refused {
         Some(retry_after) => {
             tracing::debug!(tenant_id = %tenant.tenant_id, "rate limited");
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "rate_limited")]);
             ApiError::RateLimited {
                 per_minute: rate.per_minute,
                 retry_after,

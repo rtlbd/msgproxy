@@ -1,6 +1,6 @@
 ---
 name: delivery-rules
-description: The at-most-once delivery rules of msgproxy and how to verify OpenWA's behaviour before changing them. Use before editing src/openwa.rs (classify, classify_transport), src/dispatcher.rs (process, pinning, failover, leases), src/store.rs claim/lease queries, or the delivery-semantics section of docs/architecture.md, and whenever a change could make msgproxy send a message to another number.
+description: The at-most-once delivery rules of msgproxy and how to verify a provider's behaviour before changing them. Use before editing src/openwa.rs or src/meta.rs (classify, classify_transport, refusal), src/dispatcher.rs (process, pinning, failover, leases), src/store.rs claim/lease queries and apply_provider_status, src/meta_hooks.rs, or the delivery-semantics section of docs/architecture.md, and whenever a change could make msgproxy send a message twice or to another number.
 ---
 
 # Delivery rules: never send a message twice
@@ -34,9 +34,32 @@ make a change pass.
    that could not be opened counts (`SendResult::connect_failed`). An answer or timeout of an
    accepted send is about one session: counting it would let one tenant's broken session stop
    the node for everybody.
-10. **Status change and event are one transaction.** `mark_sent` / `finish` / `apply_receipt`
+10. **A session's row is never deleted.** Deleting a session (`store::retire_session`) keeps
+    the row, unassigned and `gone`: `messages.session_id` is `ON DELETE SET NULL`, and a pinned
+    message whose session became NULL would otherwise look like a message without a pin target.
+    `process` ends such a message `unknown` instead of routing it.
+11. **Status change and event are one transaction.** `mark_sent` / `finish` / `apply_receipt`
     and `events::message_changed` commit together, and only when the lease-fenced update
     applied.
+
+12. **No idempotency key, no retry.** A provider whose
+    `Provider::retry_is_idempotent()` is false (the Cloud API) never gets a second request for
+    a message after an attempt whose outcome is not known, and neither does any other session.
+    `process` checks this before routing: a pinned message on such a provider waits
+    `meta_cloud.confirm_secs` (from the takeover, when it was taken over from an expired lease)
+    and then ends `unknown`.
+13. **The webhook settles what the answer did not.** Every Cloud API send carries the
+    message's id as `biz_opaque_callback_data`. `store::apply_provider_status` finds a message
+    by Meta's id (forward-only, invariant 6) or, while Meta's id is not known, by that own id:
+    then only a message that is `sending`, `unknown`, or `queued` **and pinned**, and only on
+    the session it went through. A message that was plainly not sent is never turned into a
+    sent one.
+14. **An error object is not proof by itself.** `meta::refusal` lists the codes that name a
+    check made before sending (not sent, or rejected). Meta's own failures (1, 2, 131000,
+    131016, 133004), unknown codes outside `4xx`, and every answer without an error object
+    are uncertain. A new code goes into the table only with a source for what it means.
+15. **A template only goes where templates exist.** `process` drops sessions whose provider
+    does not send templates before routing; a template is never sent as text.
 
 ## OpenWA's rule (the reason for invariant 1)
 
@@ -67,6 +90,19 @@ upgrades OpenWA, re-read these files: a new error class or `code` may need a new
 `docs/openapi.json` in the wa-gateway repository lists each route's statuses and stable error
 `code`s (`ENGINE_PAGE_RELOADING`, `IDEMPOTENCY_KEY_IN_PROGRESS`, `IDEMPOTENCY_OUTCOME_UNKNOWN`, …).
 Branch on `code`, never on `message` text.
+
+## Meta's Cloud API: go by the code, and say where you read it
+
+Meta's documentation says to branch on `error.code`, not on the HTTP status. Sources, in the
+order to trust them: Meta's OpenAPI description (github.com/facebook/openapi,
+`business-messaging-api_*.yaml`), its documentation (developers.facebook.com, "Error codes",
+"Messages", "Webhooks"), Meta's own sample code. Record in `docs/architecture.md` what a new
+code means and whether Meta says it is returned by the send call, by a `failed` status
+webhook, or both. If the meaning is "something went wrong" or "try again later" without
+saying the message was not accepted, it is uncertain.
+
+Tests for these rules are in `src/meta.rs` (one test per class, every code listed) and
+`tests/meta.rs` (where the message goes; that no number gets a second request).
 
 ## A change to the rules needs all of these
 

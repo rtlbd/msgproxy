@@ -12,10 +12,14 @@ use tracing_subscriber::EnvFilter;
 
 use msgproxy::audit::{Actor, Record};
 use msgproxy::breaker::Circuit;
+use msgproxy::config::Provider;
 use msgproxy::config::{self, Config};
+use msgproxy::meta::MetaClient;
+use msgproxy::nodes::{self, NodeRegistry};
+use msgproxy::openwa::NodeClient;
 use msgproxy::state::AppState;
 use msgproxy::store::{AuditFilter, PlanRow};
-use msgproxy::{MIGRATOR, api, auth, dispatcher, quota, server, store, webhooks};
+use msgproxy::{api, auth, dispatcher, quota, server, store, webhooks};
 
 #[derive(Parser)]
 #[command(
@@ -131,6 +135,9 @@ enum PlanCommand {
         /// Messages that may wait (queued or sending) at once.
         #[arg(long, value_parser = parse_limit)]
         max_queued: Option<LimitArg>,
+        /// Sessions a tenant may have. 0 (the default for a new plan): it cannot create any.
+        #[arg(long, value_parser = parse_limit)]
+        max_sessions: Option<LimitArg>,
     },
     /// Delete a plan no tenant is on.
     Delete { name: String },
@@ -177,8 +184,63 @@ enum SessionCommand {
 
 #[derive(Subcommand)]
 enum NodeCommand {
-    /// List the configured nodes with their circuit state.
+    /// List the nodes with their load and circuit state.
     List,
+    /// Add a node while msgproxy runs (needs MSGPROXY_SECRET_KEY). Every instance starts using
+    /// it within one poll interval.
+    Add {
+        /// A stable name, `[a-z0-9-]`. Sessions are stored by it.
+        name: String,
+        /// `openwa` (a wa-gateway host) or `meta-cloud` (a WhatsApp Business Account on
+        /// Meta's Cloud API).
+        #[arg(long, default_value = "openwa", value_parser = parse_provider)]
+        provider: Provider,
+        /// openwa: e.g. `http://10.77.0.11:2785`, without `/api`. meta-cloud: not needed
+        /// (`https://graph.facebook.com`).
+        #[arg(long)]
+        base_url: Option<String>,
+        /// openwa: a key of role `operator`, not restricted to certain sessions.
+        /// meta-cloud: an access token for the business account (a system user's).
+        #[arg(long, env = "MSGPROXY_NODE_API_KEY", hide_env_values = true)]
+        api_key: String,
+        /// The key this node's webhooks to msgproxy are signed with, at least 16 characters.
+        /// openwa: not given, msgproxy makes one up (enough when it registers the webhooks
+        /// itself). meta-cloud: the App Secret of the Meta app.
+        #[arg(long, env = "MSGPROXY_NODE_WEBHOOK_SECRET", hide_env_values = true)]
+        webhook_secret: Option<String>,
+        /// meta-cloud: the WhatsApp Business Account id.
+        #[arg(long)]
+        account_id: Option<String>,
+        /// meta-cloud: the token Meta sends when it verifies the webhook URL. Not given:
+        /// msgproxy makes one up and prints it, to be entered in the Meta app.
+        #[arg(long, env = "MSGPROXY_NODE_VERIFY_TOKEN", hide_env_values = true)]
+        verify_token: Option<String>,
+        /// meta-cloud: the Graph API version, e.g. `v24.0`. Not given: the configured default.
+        #[arg(long)]
+        api_version: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+        /// Sessions the node should hold at most; new sessions go elsewhere once it is full.
+        #[arg(long)]
+        max_sessions: Option<i64>,
+        /// Change a node that already exists in the database.
+        #[arg(long)]
+        replace: bool,
+        /// Do not call the node before adding it.
+        #[arg(long)]
+        no_check: bool,
+    },
+    /// Remove a node that was added with `node add`.
+    Remove {
+        name: String,
+        /// Even while tenants have sessions on it (they become unusable).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Take a node out of use: nothing is sent through it and no session is placed on it.
+    Disable { name: String },
+    /// Put a disabled node back into use.
+    Enable { name: String },
     /// Close a node's circuit and forget its failures (it is polled again at once).
     Reset { name: String },
 }
@@ -277,7 +339,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Serve => serve(db, config).await,
         Command::Migrate => {
-            MIGRATOR.run(&db).await.context("running migrations")?;
+            msgproxy::migrate(&db).await?;
             println!("migrations applied");
             Ok(())
         }
@@ -353,16 +415,13 @@ async fn connect(config: &Config) -> anyhow::Result<sqlx::PgPool> {
 }
 
 async fn serve(db: sqlx::PgPool, config: Config) -> anyhow::Result<()> {
-    MIGRATOR.run(&db).await.context("running migrations")?;
+    msgproxy::migrate(&db).await?;
     for index in store::invalid_indexes(&db).await? {
         tracing::warn!(
             index,
             "this index is INVALID (an interrupted CREATE INDEX CONCURRENTLY) and is not used: \
              run `REINDEX INDEX CONCURRENTLY {index}`"
         );
-    }
-    if config.nodes.is_empty() {
-        tracing::warn!("no [[nodes]] configured: nothing can be sent");
     }
     let slowest = config.nodes.iter().map(|n| n.timeout_secs).max();
     if let Some(timeout) = slowest
@@ -377,6 +436,15 @@ async fn serve(db: sqlx::PgPool, config: Config) -> anyhow::Result<()> {
     }
     let listen = config.listen;
     let state = AppState::new(db, config).map_err(anyhow::Error::msg)?;
+    // Nodes added with `msgproxy node add` join those of the configuration file.
+    state
+        .nodes
+        .reload(&state.db)
+        .await
+        .context("reading the nodes")?;
+    if state.nodes.is_empty() {
+        tracing::warn!("no node is configured or added: nothing can be sent");
+    }
 
     let listener = tokio::net::TcpListener::bind(listen)
         .await
@@ -502,6 +570,9 @@ async fn tenant(db: &sqlx::PgPool, operator: &Actor, cmd: TenantCommand) -> anyh
                 limit_text(plan.messages_per_month)
             );
             println!("waiting\t{waiting} of {}", limit_text(plan.max_queued));
+            let mut conn = db.acquire().await?;
+            let sessions = store::tenant_session_count(&mut conn, id).await?;
+            println!("sessions\t{sessions} of {}", limit_text(plan.max_sessions));
         }
     }
     Ok(())
@@ -511,17 +582,18 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
     match cmd {
         PlanCommand::List => {
             println!(
-                "NAME\tREQUESTS/MIN\tBURST\tMESSAGES/DAY\tMESSAGES/MONTH\tMAX QUEUED\tTENANTS"
+                "NAME\tREQUESTS/MIN\tBURST\tMESSAGES/DAY\tMESSAGES/MONTH\tMAX QUEUED\tMAX SESSIONS\tTENANTS"
             );
             for p in store::list_plans(db).await? {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     p.name,
                     limit_text(p.requests_per_minute),
                     limit_text(p.burst),
                     limit_text(p.messages_per_day),
                     limit_text(p.messages_per_month),
                     limit_text(p.max_queued),
+                    limit_text(p.max_sessions),
                     store::plan_tenant_count(db, &p.name).await?,
                 );
             }
@@ -533,6 +605,7 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
             messages_per_day,
             messages_per_month,
             max_queued,
+            max_sessions,
         } => {
             if !config::is_slug(&name) {
                 bail!("plan name must match [a-z0-9][a-z0-9-]{{0,62}}");
@@ -547,6 +620,7 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
                     messages_per_day,
                     messages_per_month,
                     max_queued,
+                    max_sessions,
                 },
             )
             .map_err(anyhow::Error::msg)?;
@@ -563,6 +637,7 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
                     "messages_per_day": new.messages_per_day,
                     "messages_per_month": new.messages_per_month,
                     "max_queued": new.max_queued,
+                    "max_sessions": new.max_sessions,
                     "created": current.is_none(),
                 }),
             )
@@ -570,12 +645,13 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
             .await?;
             tx.commit().await?;
             println!(
-                "{name}\trequests/min {} (burst {})\tmessages/day {}\tmessages/month {}\tmax queued {}",
+                "{name}\trequests/min {} (burst {})\tmessages/day {}\tmessages/month {}\tmax queued {}\tmax sessions {}",
                 limit_text(new.requests_per_minute),
                 limit_text(new.burst),
                 limit_text(new.messages_per_day),
                 limit_text(new.messages_per_month),
                 limit_text(new.max_queued),
+                limit_text(new.max_sessions),
             );
         }
         PlanCommand::Delete { name } => {
@@ -612,6 +688,7 @@ struct PlanChange {
     messages_per_day: Option<LimitArg>,
     messages_per_month: Option<LimitArg>,
     max_queued: Option<LimitArg>,
+    max_sessions: Option<LimitArg>,
 }
 
 /// The plan after `change`: a limit that was not given keeps its current value.
@@ -660,6 +737,16 @@ fn merge_plan(
     if max_queued == Some(0) {
         return Err("--max-queued must be at least 1, or `none`".into());
     }
+    // A new plan lets tenants create no sessions until it says how many.
+    let max_sessions = match keep(
+        change.max_sessions,
+        current.map_or(Some(0), |c| c.max_sessions.map(i64::from)),
+    ) {
+        None => None,
+        Some(n) => {
+            Some(i32::try_from(n).map_err(|_| format!("--max-sessions must be 0..={}", i32::MAX))?)
+        }
+    };
     Ok(PlanRow {
         name: name.to_owned(),
         requests_per_minute,
@@ -673,6 +760,7 @@ fn merge_plan(
             current.and_then(|c| c.messages_per_month),
         ),
         max_queued,
+        max_sessions,
     })
 }
 
@@ -738,15 +826,28 @@ async fn session(
     match cmd {
         SessionCommand::List => {
             let state = AppState::new(db, config).map_err(anyhow::Error::msg)?;
-            println!("ID\tNODE\tSESSION\tTENANT\tPOOL\tPHONE\tSTATUS\tELIGIBLE\tSCORE\tREASONS");
+            state.nodes.reload(&state.db).await?;
+            println!(
+                "ID\tNODE\tSESSION\tTENANT\tPOOL\tPHONE\tSTATUS\tELIGIBLE\tSCORE\tREASONS\tWEBHOOK\tPROVIDER\tQUALITY"
+            );
             for row in store::all_sessions(&state.db, now).await? {
                 let a = dispatcher::assess_session(&state, &row, now);
                 let mut reasons = a.reasons.clone();
                 if row.recovery_started_at.is_some() {
                     reasons.push("recovering".to_owned());
                 }
+                // msgproxy's webhook on the node: in order, failing (why), or not registered.
+                let webhook = match (&row.hook_error, row.hook_checked_at) {
+                    (Some(error), _) => format!("error: {error}"),
+                    (None, Some(_)) => "registered".to_owned(),
+                    (None, None) => "-".to_owned(),
+                };
+                let provider = state
+                    .nodes
+                    .get(&row.node)
+                    .map_or("-", |node| node.provider.as_str());
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     row.id,
                     row.node,
                     row.remote_id,
@@ -758,6 +859,9 @@ async fn session(
                     a.eligible,
                     a.score,
                     reasons.join(","),
+                    webhook,
+                    provider,
+                    row.quality.as_deref().unwrap_or("-"),
                 );
             }
         }
@@ -767,8 +871,10 @@ async fn session(
             tenant,
             pool,
         } => {
-            if config.node(&node).is_none() {
-                bail!("node {node:?} is not in the configuration");
+            let registry = NodeRegistry::new(&config).map_err(anyhow::Error::msg)?;
+            registry.reload(&db).await?;
+            if !node_known(&db, &registry, &node).await? {
+                bail!("node {node:?} is not in the configuration and was not added (`node add`)");
             }
             if !config::is_slug(&pool) {
                 bail!("pool must match [a-z0-9][a-z0-9-]{{0,62}}");
@@ -819,32 +925,346 @@ async fn node(
     cmd: NodeCommand,
 ) -> anyhow::Result<()> {
     let now = OffsetDateTime::now_utc();
+    let registry = NodeRegistry::new(config).map_err(anyhow::Error::msg)?;
+    registry.reload(db).await?;
     match cmd {
         NodeCommand::List => {
             let rows = store::all_nodes(db).await?;
-            println!("NODE\tCIRCUIT\tFAILURES\tOPEN UNTIL\tLAST SUCCESS\tLAST ERROR");
-            for n in &config.nodes {
-                let Some(row) = rows.iter().find(|r| r.name == n.name) else {
-                    println!("{}\tclosed\t0\t-\t-\t(not polled yet)", n.name);
-                    continue;
+            let counts = store::node_session_counts(db).await?;
+            println!(
+                "NODE\tSOURCE\tIN USE\tSESSIONS\tCIRCUIT\tFAILURES\tOPEN UNTIL\tLAST SUCCESS\tLAST ERROR\tPROVIDER"
+            );
+            let nodes = registry.snapshot();
+            let mut names: Vec<&String> = nodes.keys().collect();
+            // A node in the database that cannot be used (no key, a bad definition) is listed
+            // too: that is where an operator looks for it.
+            for row in rows.iter().filter(|r| r.managed) {
+                if !nodes.contains_key(&row.name) {
+                    names.push(&row.name);
+                }
+            }
+            names.sort();
+            let optional =
+                |t: Option<OffsetDateTime>| t.map_or_else(|| "-".to_owned(), |t| t.to_string());
+            for name in names {
+                let known = nodes.get(name);
+                let row = rows.iter().find(|r| &r.name == name);
+                let sessions = counts
+                    .iter()
+                    .find(|(node, ..)| node == name)
+                    .map_or(0, |(_, all, _)| *all);
+                let max = known.map_or_else(
+                    || row.and_then(|r| r.max_sessions).map(i64::from),
+                    |n| n.max_sessions,
+                );
+                let source = match known {
+                    Some(node) if node.managed => "database",
+                    Some(_) => "config",
+                    None => "database (unusable: see the log of `serve`)",
                 };
-                let circuit = Circuit::of(row, now);
-                let optional =
-                    |t: Option<OffsetDateTime>| t.map_or_else(|| "-".to_owned(), |t| t.to_string());
+                let in_use = match known {
+                    Some(node) if node.enabled => "yes",
+                    Some(_) => "disabled",
+                    None => "no",
+                };
+                let provider = known.map_or_else(
+                    || row.map_or("-", |r| r.provider.as_str()),
+                    |node| node.provider.as_str(),
+                );
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    row.name,
-                    circuit.as_str(),
-                    row.consecutive_failures,
-                    optional(row.circuit_open_until),
-                    optional(row.last_success_at),
-                    row.last_error.as_deref().unwrap_or("-"),
+                    "{name}\t{source}\t{in_use}\t{sessions}/{}\t{}\t{}\t{}\t{}\t{}\t{provider}",
+                    max.map_or_else(|| "-".to_owned(), |m| m.to_string()),
+                    row.map_or("closed", |r| Circuit::of(r, now).as_str()),
+                    row.map_or(0, |r| r.consecutive_failures),
+                    optional(row.and_then(|r| r.circuit_open_until)),
+                    optional(row.and_then(|r| r.last_success_at)),
+                    row.and_then(|r| r.last_error.as_deref())
+                        .unwrap_or(if row.is_some() {
+                            "-"
+                        } else {
+                            "(not polled yet)"
+                        }),
                 );
             }
         }
+        NodeCommand::Add {
+            name,
+            provider,
+            base_url,
+            api_key,
+            webhook_secret,
+            account_id,
+            verify_token,
+            api_version,
+            timeout_secs,
+            max_sessions,
+            replace,
+            no_check,
+        } => {
+            if registry.is_fixed(&name) {
+                bail!("node {name:?} is defined in the configuration file: change it there");
+            }
+            let Some(key) = registry.key() else {
+                bail!(
+                    "MSGPROXY_SECRET_KEY is not set. A node added here has its API key stored in \
+                     the database, sealed with that key. Generate one with `openssl rand -hex 32`, \
+                     give it to every msgproxy instance, and keep it out of the database's backups"
+                );
+            };
+            let base_url = match (base_url, provider) {
+                (Some(url), _) => checked_base_url(&url)?,
+                (None, Provider::MetaCloud) => config::META_BASE_URL.to_owned(),
+                (None, Provider::OpenWa) => bail!("--base-url is needed for a wa-gateway node"),
+            };
+            let rows = store::node_definitions(db).await?;
+            let existing = rows.iter().find(|n| n.name == name);
+            match existing {
+                Some(existing) if !replace && existing.managed => {
+                    bail!("node {name:?} already exists: pass --replace to change it");
+                }
+                // A row without a definition is the health record of a configuration file's
+                // node: this instance's file does not have it, another's may.
+                Some(_) if !replace => bail!(
+                    "a node named {name:?} is already known to the database, from a \
+                     configuration file (possibly another instance's). Use another name, or \
+                     pass --replace to define it in the database from now on"
+                ),
+                _ => {}
+            }
+            // Sessions are stored by their node's name, and a session of one provider is
+            // nothing the other could use.
+            if let Some(existing) = existing.filter(|e| e.managed)
+                && existing.provider != provider.as_str()
+            {
+                bail!(
+                    "node {name:?} is a {} node and cannot become a {provider} node: add the \
+                     new one under another name",
+                    existing.provider
+                );
+            }
+            // Changing a node keeps its webhook secret (and its verify token) unless a new one
+            // is given: the node's webhooks are signed with the one they were set up with, and
+            // a new one would make msgproxy refuse them until every one is set up again.
+            let kept = |field: &str, sealed: fn(&store::NodeDefinition) -> Option<&[u8]>| {
+                let existing = existing.filter(|e| e.managed)?;
+                let sealed = sealed(existing)?;
+                let opened = existing.base_url.as_deref().and_then(|old_url| {
+                    key.open(&nodes::seal_context(&name, field, old_url), sealed)
+                        .ok()
+                });
+                Some(opened.ok_or_else(|| {
+                    anyhow!(
+                        "the {} of node {name:?} does not open with MSGPROXY_SECRET_KEY, so it \
+                         cannot be kept: pass --{}",
+                        field.replace('_', " "),
+                        field.replace('_', "-")
+                    )
+                }))
+            };
+            let kept_secret = match &webhook_secret {
+                Some(_) => None,
+                None => {
+                    kept("webhook_secret", |e| e.webhook_secret_sealed.as_deref()).transpose()?
+                }
+            };
+            let kept_token = match &verify_token {
+                Some(_) => None,
+                None => kept("verify_token", |e| e.verify_token_sealed.as_deref()).transpose()?,
+            };
+            let secret_kept = kept_secret.is_some();
+            let generated = webhook_secret.is_none() && !secret_kept;
+            if generated && provider == Provider::MetaCloud {
+                bail!(
+                    "--webhook-secret is needed: for a meta-cloud node it is the App Secret of \
+                     the Meta app that delivers the account's webhooks (App settings, Basic)"
+                );
+            }
+            // The verify token is msgproxy's to choose: Meta only repeats it.
+            let token_generated =
+                provider == Provider::MetaCloud && verify_token.is_none() && kept_token.is_none();
+            let verify_token = match provider {
+                Provider::MetaCloud => Some(verify_token.or(kept_token).unwrap_or_else(|| {
+                    webhooks::generate_secret()
+                        .trim_start_matches(webhooks::SECRET_PREFIX)
+                        .to_owned()
+                })),
+                Provider::OpenWa => verify_token,
+            };
+            let definition = config::NodeConfig {
+                name: name.clone(),
+                provider,
+                base_url,
+                api_key,
+                webhook_secret: webhook_secret.or(kept_secret).unwrap_or_else(|| {
+                    webhooks::generate_secret()
+                        .trim_start_matches(webhooks::SECRET_PREFIX)
+                        .to_owned()
+                }),
+                account_id,
+                verify_token,
+                api_version,
+                timeout_secs,
+                max_sessions,
+            };
+            config::check_node(&definition, config.dispatcher.lease_secs)
+                .map_err(anyhow::Error::msg)?;
+            if !no_check {
+                let listed = match provider {
+                    Provider::OpenWa => NodeClient::new(&definition)
+                        .map_err(anyhow::Error::msg)?
+                        .list_sessions()
+                        .await
+                        .map(|sessions| (sessions.len(), "session(s)"))
+                        .with_context(|| {
+                            format!(
+                                "node {name:?} did not answer as a wa-gateway node (--no-check \
+                                 adds it anyway)"
+                            )
+                        })?,
+                    Provider::MetaCloud => {
+                        MetaClient::new(&definition, &config.meta_cloud.api_version)
+                            .map_err(anyhow::Error::msg)?
+                            .list_sessions()
+                            .await
+                            .map(|numbers| (numbers.len(), "phone number(s)"))
+                            .with_context(|| {
+                                format!(
+                                    "the business account of node {name:?} could not be read \
+                                     with this token (--no-check adds it anyway)"
+                                )
+                            })?
+                    }
+                };
+                eprintln!("node {name} answers: {} {}", listed.0, listed.1);
+            }
+            let seal = |field: &str, value: &str| {
+                key.seal(
+                    &nodes::seal_context(&name, field, &definition.base_url),
+                    value,
+                )
+                .map_err(|e| anyhow!("{e}"))
+            };
+            let (api_key_sealed, webhook_secret_sealed) = (
+                seal("api_key", &definition.api_key)?,
+                seal("webhook_secret", &definition.webhook_secret)?,
+            );
+            let verify_token_sealed = definition
+                .verify_token
+                .as_deref()
+                .map(|token| seal("verify_token", token))
+                .transpose()?;
+            let mut tx = db.begin().await?;
+            let created = store::put_managed_node(
+                &mut *tx,
+                &store::ManagedNode {
+                    name: &name,
+                    provider: provider.as_str(),
+                    base_url: &definition.base_url,
+                    api_key_sealed: &api_key_sealed,
+                    webhook_secret_sealed: &webhook_secret_sealed,
+                    account_id: definition.account_id.as_deref(),
+                    api_version: definition.api_version.as_deref(),
+                    verify_token_sealed: verify_token_sealed.as_deref(),
+                    timeout_secs: i32::try_from(timeout_secs).context("--timeout-secs")?,
+                    max_sessions: max_sessions
+                        .map(i32::try_from)
+                        .transpose()
+                        .context("--max-sessions")?,
+                },
+                now,
+            )
+            .await?;
+            done(
+                operator,
+                None,
+                if created { "node.add" } else { "node.update" },
+                Some(("node", &name)),
+                // Where it is and how big; never its key or secret.
+                json!({
+                    "provider": provider.as_str(),
+                    "base_url": definition.base_url,
+                    "account_id": definition.account_id,
+                    "timeout_secs": timeout_secs,
+                    "max_sessions": max_sessions,
+                }),
+            )
+            .write(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            println!(
+                "node {name} {}; running instances use it within one poll interval",
+                if created { "added" } else { "updated" }
+            );
+            if secret_kept {
+                eprintln!("its webhook secret is unchanged (--webhook-secret sets a new one)");
+            }
+            if provider == Provider::MetaCloud {
+                eprintln!(
+                    "in the Meta app, set the webhook's callback URL to \
+                     <public address of msgproxy>/v1/hooks/meta/{name} and subscribe the \
+                     `messages` field"
+                );
+            }
+            if token_generated && let Some(token) = &definition.verify_token {
+                // Printed once: it is stored sealed, and Meta needs to be told it.
+                println!("verify token: {token}");
+            }
+            if generated {
+                eprintln!(
+                    "its webhook secret was generated. With public_url set, msgproxy registers \
+                     the webhooks with it; to register them by hand, add the node with \
+                     --webhook-secret instead"
+                );
+            }
+        }
+        NodeCommand::Remove { name, force } => {
+            if registry.is_fixed(&name) {
+                bail!("node {name:?} is defined in the configuration file: remove it there");
+            }
+            let assigned = store::node_session_counts(db)
+                .await?
+                .iter()
+                .find(|(node, ..)| node == &name)
+                .map_or(0, |(_, _, assigned)| *assigned);
+            if assigned > 0 && !force {
+                bail!(
+                    "{assigned} session(s) on node {name:?} are assigned to tenants: unassign \
+                     them, or pass --force (they become unusable)"
+                );
+            }
+            let mut tx = db.begin().await?;
+            if !store::remove_managed_node(&mut *tx, &name).await? {
+                bail!("no node {name:?} was added with `node add`");
+            }
+            done(
+                operator,
+                None,
+                "node.remove",
+                Some(("node", &name)),
+                json!({ "assigned_sessions": assigned }),
+            )
+            .write(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            println!("node {name} removed");
+        }
+        // A node this shell cannot use (no key for it here) can still be drained from it.
+        NodeCommand::Disable { name } | NodeCommand::Enable { name }
+            if !node_known(db, &registry, &name).await? =>
+        {
+            bail!("node {name:?} is not in the configuration and was not added (`node add`)");
+        }
+        NodeCommand::Disable { name } => {
+            set_enabled(db, operator, &name, false, now).await?;
+            println!("node {name} disabled: nothing is sent through it, nothing is placed on it");
+        }
+        NodeCommand::Enable { name } => {
+            set_enabled(db, operator, &name, true, now).await?;
+            println!("node {name} enabled");
+        }
         NodeCommand::Reset { name } => {
-            if config.node(&name).is_none() {
-                bail!("node {name:?} is not in the configuration");
+            if !node_known(db, &registry, &name).await? {
+                bail!("node {name:?} is not in the configuration and was not added (`node add`)");
             }
             let mut tx = db.begin().await?;
             if !store::reset_node(&mut *tx, &name, now).await? {
@@ -863,6 +1283,63 @@ async fn node(
             println!("circuit of {name} closed");
         }
     }
+    Ok(())
+}
+
+fn parse_provider(text: &str) -> Result<Provider, String> {
+    Provider::parse(text).ok_or_else(|| "must be `openwa` or `meta-cloud`".to_owned())
+}
+
+/// Whether `name` is a node: one this process can use, or one the database knows (defined
+/// there, or polled by an instance whose configuration file has it).
+async fn node_known(
+    db: &sqlx::PgPool,
+    registry: &NodeRegistry,
+    name: &str,
+) -> anyhow::Result<bool> {
+    Ok(registry.get(name).is_some() || store::node_row(db, name).await?.is_some())
+}
+
+/// The address of a node to store: an http(s) URL with a host and nothing that does not
+/// belong in the database or the audit log (credentials, a query).
+fn checked_base_url(text: &str) -> anyhow::Result<String> {
+    let trimmed = text.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).map_err(|e| anyhow!("--base-url: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("--base-url must be an http(s) URL with a host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("--base-url must not contain credentials: the node's key is given as --api-key");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("--base-url must not have a query or a fragment");
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn set_enabled(
+    db: &sqlx::PgPool,
+    operator: &Actor,
+    name: &str,
+    enabled: bool,
+    now: OffsetDateTime,
+) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    store::set_node_enabled(&mut *tx, name, enabled, now).await?;
+    done(
+        operator,
+        None,
+        if enabled {
+            "node.enable"
+        } else {
+            "node.disable"
+        },
+        Some(("node", name)),
+        json!({}),
+    )
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -892,7 +1369,7 @@ async fn webhook(
                 operator,
                 Some(id),
                 "webhook.set",
-                Some(("webhook", url.as_str())),
+                Some(("webhook", &webhooks::origin_of(url.as_str()))),
                 json!({ "events": types, "enabled": row.enabled, "created": created }),
             )
             .write(&mut *tx)
@@ -971,7 +1448,7 @@ async fn webhook(
         } => {
             let id = tenant_id(db, &tenant).await?;
             let mut tx = db.begin().await?;
-            match store::endpoint(&mut *tx, id).await? {
+            match store::endpoint_for_update(&mut tx, id).await? {
                 None => bail!("{tenant} has no webhook endpoint to replay to"),
                 Some(row) if !row.enabled => bail!("the webhook endpoint of {tenant} is disabled"),
                 Some(_) => {}
@@ -1102,6 +1579,7 @@ mod tests {
             messages_per_day: None,
             messages_per_month: None,
             max_queued: None,
+            max_sessions: None,
         }
     }
 
@@ -1140,6 +1618,31 @@ mod tests {
         assert_eq!(p.messages_per_month, Some(100_000));
         assert_eq!(p.messages_per_day, None);
         assert_eq!(p.max_queued, None);
+        assert_eq!(
+            p.max_sessions,
+            Some(0),
+            "a new plan lets tenants create no sessions until it says how many"
+        );
+        let generous = merge_plan(
+            "big",
+            None,
+            &PlanChange {
+                max_sessions: some(25),
+                ..change()
+            },
+        )
+        .unwrap();
+        assert_eq!(generous.max_sessions, Some(25));
+        let unlimited = merge_plan(
+            "any",
+            None,
+            &PlanChange {
+                max_sessions: NONE,
+                ..change()
+            },
+        )
+        .unwrap();
+        assert_eq!(unlimited.max_sessions, None);
 
         let unlimited = merge_plan("free", None, &change()).unwrap();
         assert_eq!(
@@ -1157,6 +1660,7 @@ mod tests {
             messages_per_day: Some(5_000),
             messages_per_month: Some(100_000),
             max_queued: Some(2_000),
+            max_sessions: Some(3),
         };
         let p = merge_plan(
             "pro",

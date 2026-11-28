@@ -19,6 +19,8 @@ pub struct HealthInputs {
     pub consecutive_failures: i32,
     pub sent_last_minute: i64,
     pub sent_last_day: i64,
+    /// The provider's rating of the number, where it has one: `green`, `yellow` or `red`.
+    pub quality: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,7 +96,14 @@ pub fn assess(s: &HealthInputs, policy: &HealthPolicy, now: OffsetDateTime) -> A
 
     let failures_penalty = (15 * i64::from(s.consecutive_failures.max(0))).min(60);
     let load_penalty = 30 * s.sent_last_day.max(0) / policy.per_day.max(1);
-    let score = (100 - failures_penalty - load_penalty).clamp(1, 100);
+    // A number whose rating the provider lowered is used after the others: more traffic is
+    // what lowers a rating further.
+    let quality_penalty = match s.quality.as_deref() {
+        Some("yellow") => 15,
+        Some("red") => 40,
+        _ => 0,
+    };
+    let score = (100 - failures_penalty - load_penalty - quality_penalty).clamp(1, 100);
     Assessment {
         eligible: true,
         score: u8::try_from(score).unwrap_or(1),
@@ -146,7 +155,40 @@ mod tests {
             consecutive_failures: 0,
             sent_last_minute: 0,
             sent_last_day: 0,
+            quality: None,
         }
+    }
+
+    #[test]
+    fn a_number_the_provider_rates_lower_is_used_after_the_others() {
+        let score = |quality: Option<&str>| {
+            let inputs = HealthInputs {
+                quality: quality.map(str::to_owned),
+                ..healthy()
+            };
+            let assessed = assess(&inputs, &policy(), NOW);
+            assert!(
+                assessed.eligible,
+                "a rating never makes a number ineligible"
+            );
+            assessed.score
+        };
+        assert_eq!(score(None), 100);
+        assert_eq!(score(Some("green")), 100);
+        assert_eq!(score(Some("yellow")), 85);
+        assert_eq!(score(Some("red")), 60);
+        // No daily budget (a Cloud API number): the day's sends do not lower the score.
+        let no_day_budget = HealthPolicy {
+            per_day: i64::MAX,
+            ..policy()
+        };
+        let busy = HealthInputs {
+            sent_last_day: 5_000_000,
+            ..healthy()
+        };
+        let assessed = assess(&busy, &no_day_budget, NOW);
+        assert!(assessed.eligible);
+        assert_eq!(assessed.score, 100);
     }
 
     #[test]

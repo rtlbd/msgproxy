@@ -39,8 +39,134 @@ are in the database. Only the request-rate buckets are per instance.
 | `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint. |
 | `audit_log` | Who did what: actor, action, target, detail, address, request id. Append-only. |
 
-`sessions` also carries `last_ready_at` and the recovery state (`recovery_started_at`,
-`recovery_attempts`, `recovery_next_at`).
+| `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
+| `session_provisions` | One row per session creation in flight, written before the node is asked; `abandoned_at` marks one nobody will finish. |
+
+`nodes` also defines the nodes added at runtime (`managed`, `provider`, `base_url`, the sealed
+key and secret, `timeout_secs`, `max_sessions`, and for a Cloud API account `account_id`,
+`api_version` and the sealed verify token) and holds `enabled` for every node. `messages.template`
+holds a message template instead of a text; `sessions.quality` the provider's rating of a
+number. `plans.max_sessions`
+limits a tenant's sessions; `sessions.self_service` marks the ones a tenant created.
+
+`sessions` also carries `last_ready_at`, the recovery state (`recovery_started_at`,
+`recovery_attempts`, `recovery_next_at`) and the state of msgproxy's webhook on the node
+(`hook_id`, `hook_fingerprint`, `hook_checked_at`, `hook_next_at`, `hook_error`), and
+`delete_requested_at` for a session that still has to be deleted on its node. `nodes` carries
+`last_polled_at`, the instant of the last good poll.
+
+## Nodes
+
+A node comes from the configuration file (`[[nodes]]`) or from the database (`msgproxy node
+add`). `src/nodes.rs` holds both in one registry, reloaded from the database before every poll:
+a node added, changed, disabled or removed on one instance is used by all of them within
+`health.poll_interval_secs`, without a restart. A name in the file wins over the same name in
+the database.
+
+| | |
+|---|---|
+| **Secrets** | A database node's API key and webhook secret are stored sealed: AES-256-GCM under `MSGPROXY_SECRET_KEY`, a fresh nonce per value, and the node's name, the field and the node's address authenticated with it. A sealed value copied to another row does not open, and neither does a node whose address was changed in the database by hand: its key is never sent anywhere but where it was sealed for. A database dump alone opens nothing; an instance without the key (or with another) logs why it cannot use those nodes and goes on with the file's. |
+| **Disabled** | `enabled = false` drains a node of either kind: nothing is sent through it (`node_disabled`) and no session is placed on it. It is still polled, so its state stays known. |
+| **Removed** | Its sessions keep their rows and become `node_not_configured`. |
+| **Capacity** | `max_sessions` is how many sessions a node should hold: the sessions on it (whoever made them) and those being created. Placement respects it, and takes a node's place under a lock, so simultaneous creations cannot overshoot it. Sessions made on the node directly are only known at the next poll; the gateway's own `MAX_CONCURRENT_SESSIONS` stays the hard limit. |
+| **Webhooks from a new node** | The receiver looks a node up again (at most every 5 s) when a webhook names one it does not know, so an instance that has not polled yet does not refuse a node another instance just added. |
+
+## Providers
+
+A node is one of two things (`provider`, `src/config.rs`):
+
+| | `openwa` | `meta-cloud` |
+|---|---|---|
+| The node | a wa-gateway host | a WhatsApp Business Account on Meta's official Cloud API |
+| Its sessions | WhatsApp accounts linked as devices | the account's phone numbers |
+| msgproxy talks to | the gateway's API (`src/openwa.rs`) | the Graph API (`src/meta.rs`) |
+| Sends | text | text, and message templates |
+| Retrying a send that may have gone out | safe on the same session (the gateway keeps an idempotency key) | **never**: the API has no such key |
+| Sessions are created, linked, started, deleted | through msgproxy | at Meta; msgproxy only reads them |
+| Webhooks to msgproxy | registered per session, by msgproxy | configured once, in the Meta app |
+| Health comes from | the gateway's session list, every poll | the account's number list, once a minute |
+| Send budget of a session | `limits.per_session_per_minute` / `per_day` | `meta_cloud.per_number_per_minute`; no daily budget (Meta's messaging limits apply) |
+
+Everything else is the same for both: a session is assigned to a tenant and a pool, has a
+health and a score, is chosen by the router, cools down after a failure, and sits behind its
+node's circuit breaker. **Which provider a message goes through is decided by the pool it is
+sent to**: a pool of Cloud API numbers is how a tenant's traffic (marketing, large volumes) is
+put on the official API, and a tenant with only such numbers uses nothing else. A pool may mix
+both; a template in a mixed pool only ever goes through a Cloud API number.
+
+A number of the Cloud API as a session (`meta::session_of`):
+
+| At Meta | In msgproxy |
+|---|---|
+| `status` `CONNECTED`, or `FLAGGED` (a quality warning; it still sends) | `ready` |
+| any other `status` (`PENDING`, `BANNED`, `RESTRICTED`, …) | that status in lower case: not eligible (`status_pending`, …) |
+| `platform_type` other than `CLOUD_API` (not registered for it) | `not_on_cloud_api`: not eligible |
+| `health_status.can_send_message` `BLOCKED` | restriction `blocked`: not eligible. `LIMITED` still sends. |
+| `quality_rating` `GREEN` / `YELLOW` / `RED` | `quality`; yellow and red lower the score (−15, −40), so better-rated numbers are used first |
+
+An account's numbers are read with one call (`GET /{account}/phone_numbers`) every
+`meta_cloud.poll_interval_secs` (60 s), and **once for all msgproxy instances together**
+(`nodes.poll_claimed_at`): Meta allows about 200 such calls per hour and account. A number
+therefore counts as stale only after `meta_cloud.stale_after_secs` (300 s). When Meta answers
+that the account is being asked too often (error codes 4, 80007, 80008), that is not counted
+against the node and its numbers keep their state; a token that no longer works (190) is a
+failing node like any other, and its circuit opens.
+
+What is known about Meta's API was taken from Meta's published OpenAPI description
+(`business-messaging-api`), Meta's sample code and its documentation pages; where those leave
+something open, the code takes the reading that cannot send twice.
+
+## Tenant-created sessions
+
+`src/provisioning.rs`, `src/placement.rs`. A tenant whose plan allows it creates sessions itself:
+
+1. **Limit.** The plan's `max_sessions` counts every session assigned to the tenant, its own
+   and the operator's, and every creation in flight. The count is taken with the tenant's row
+   locked, so concurrent requests cannot both pass it. 0 (the default, and what every plan that
+   existed before has) means none.
+2. **Placement.** The node with the fewest sessions among those that are enabled, have a closed
+   circuit and are below their capacity; ties go to the name that sorts first, so every
+   instance chooses the same. The node's place is taken under a lock of its own.
+3. **Reserve, create, record, start.** The creation is written to `session_provisions` and
+   committed **before** the node is asked, and no lock is held while the node works. The
+   session is created on the node under a name derived from the creation's id, then recorded
+   (the creation's row goes, the session's row and the audit record come, one transaction),
+   then started so that it can be linked.
+4. **Link.** The QR code and the pairing code are passed through from the node as they are at
+   that moment; msgproxy stores neither.
+5. **Delete.** On the node first; only a session that is really gone there is given up. Its row
+   is **kept**, unassigned and `gone`: messages refer to it, and a message pinned to it after an
+   uncertain attempt must find its session unusable, not find nothing. (A pinned message that
+   does find nothing, because a row was deleted by hand, ends `unknown` at once rather than be
+   routed afresh.)
+
+No session is left on a node without an owner, whatever cuts a creation short:
+
+| What happens | Outcome |
+|---|---|
+| The client hangs up, or the request times out | The creation runs in a task of its own and finishes; the session is the tenant's. |
+| The node refuses, or cannot be connected to | Proof that nothing was created: the creation is forgotten. |
+| The node's answer is lost (no answer in time, a failure on its side, an unreadable answer) | The session may exist there. The creation is marked given up; the poller finds the session in the node's list **by its name** and deletes it. |
+| The session cannot be recorded | It is deleted on the node at once; if that fails too, as above. |
+| The instance stops in the middle | A creation older than twice the node's timeout plus 30 s is given up by the next poll, then as above. |
+
+A creation that was given up is never recorded afterwards (a slow request that comes back
+finds its row marked and deletes what it created), so the poller only ever deletes sessions
+nobody owns. One that is not on the node is remembered for an hour, in case the node was only
+slow. A poll may list a new session before its creation is recorded: the creation takes that
+row over.
+
+A deletion asks the node first, too. An instance that does not know the session's node (it
+has no key for a database node, or the node was removed) cannot conclude that the session is
+gone: it gives the session up for the tenant and marks it (`delete_requested_at`), and the
+poller of an instance that can reach the node deletes it there.
+
+A tenant manages only sessions it created (`sessions.self_service`). A session the operator
+assigned is somebody's existing number: the tenant sends through it and nothing else. That
+includes a session another tenant created: unassigning a session, or assigning it to another
+tenant, ends `self_service` for good. Errors
+from a node reach the client as a summary (`the node answered HTTP 500`), never with the node's
+address or its own words.
 
 ## Tenant isolation
 
@@ -95,6 +221,11 @@ score = 100
 clamped to `[1, 100]`. Ties go to the session with fewer sends in the last minute, then the one
 used least recently, then the lowest id, so the choice is deterministic.
 
+The rules are the same for a phone number of the Cloud API, with its own measures
+([Providers](#providers)): it is stale after `meta_cloud.stale_after_secs`, its minute budget is
+`meta_cloud.per_number_per_minute`, it has no daily budget and no idle rule, and a yellow or
+red quality rating lowers its score.
+
 **Cooldown (the per-session breaker).** Every send outcome that blames the session (not sent, or
 ambiguous with the session at fault) increments `consecutive_failures` and cools the session down
 for `health.cooldown_base_secs × 2^(failures − 1)`, capped at `health.cooldown_max_secs`
@@ -119,7 +250,8 @@ closed ──failure_threshold failures in a row──▶ open ──open period
 
 | | |
 |---|---|
-| **What counts as a failure** | A failed poll of the node's session list (no answer, an error status, an unreadable body), and a connection that could not be opened (for a send or a session start). |
+| **What counts as a failure** | A failed poll of the node's session list (no answer, an error status, an unreadable body), and a connection that could not be opened (for a send, a session start or a webhook registration). |
+| **What never does** | An error of msgproxy's own database while it stores a poll's answer: the node answered. |
 | **What does not** | Any answer or timeout of a send that was accepted on a connection: that is about one session, which cools down on its own. So a tenant's broken session can never open the circuit for the other tenants on the node. |
 | **What resets the count** | A successful poll. |
 | **Open** | For `circuit_breaker.open_secs`, doubling each time in a row up to `open_max_secs`. The node's sessions are ineligible (`node_circuit_open`); the poller does not ask it either. |
@@ -127,6 +259,9 @@ closed ──failure_threshold failures in a row──▶ open ──open period
 | **Trips forgotten** | After the circuit has stayed closed for longer than `open_max_secs`. |
 
 The state is in `nodes`, so every instance sees the same circuit, and it survives a restart.
+Every instance's failures count towards the same threshold: with several instances a node that
+stops answering opens its circuit that many times sooner. Raise `failure_threshold` with the
+number of instances if one slow round of polls should not be enough.
 The transitions are single conditional updates: of many concurrent failures exactly one opens
 the circuit. Both transitions are written to the audit log (`node.circuit_opened`,
 `node.circuit_closed`). `msgproxy node list` shows the circuits; `msgproxy node reset <name>`
@@ -147,11 +282,21 @@ uses (`src/recovery.rs`), so a node restart heals without an operator:
    again.
 2. On that first good poll, every session that is **assigned to a tenant, linked (has a
    phone), was listed `ready` on the last good poll before the outage**, and is now
-   `disconnected` without an engine, goes into recovery.
+   `disconnected` without an engine, goes into recovery. "The last good poll" is exact: a poll
+   stamps its instant on the node (`last_polled_at`) and on every session it lists as ready
+   (`last_ready_at`). Neither stamp ever goes back, so two instances polling the same node
+   cannot undo each other's, and only polls write them: a look at one session between polls
+   (after a refused send, after a start) updates its state, not its stamp. A session that went
+   down earlier, however shortly before the outage, was seen down by a later good poll and is
+   not touched. (For an outage that began under a version without `last_polled_at`, that
+   version's rule applies once: ready within `stale_after_secs` before the first failure.) The poll's result and this decision are
+   one transaction, so an error or a shutdown at that moment leaves the node marked as failing
+   and the next good poll decides again.
 3. Each poll starts at most `recovery.starts_per_poll` of them (launching an engine is heavy;
    OpenWA paces its own auto-start the same way). A session that is `initializing` or
    `authenticating` is left to come up. One that falls back to `disconnected` is started again
-   after `retry_base_secs × 2^attempts`, `max_attempts` times.
+   after `retry_base_secs × 2^attempts`, `max_attempts` times. An attempt is counted only for a
+   start request that was actually made.
 4. A session listed `ready` with an engine has recovered: messages waiting for exactly that
    session (pinned after an uncertain attempt, or sent with `session`) become due at once.
 5. A session that needs a person (`qr_ready`, `action_required`, `failed`), was unassigned, or
@@ -167,14 +312,99 @@ interval, with nothing sent meanwhile) is not noticed; `always` covers that case
 
 Recovery never sends a message and never moves one. Every step is in the audit log
 (`session.recovery_started`, `session.recovery_start`, `session.recovered`,
-`session.recovery_abandoned`), and `GET /v1/sessions` shows `recovering`.
+`session.recovery_abandoned`), and `GET /v1/sessions` shows `recovering`. The audit records,
+which the tenant can read, describe a failed start without the node's address.
+
+## Node webhook registration
+
+Receipts, status changes and inbound messages reach msgproxy through a webhook that has to
+exist on every session, on its node. With `public_url` configured msgproxy keeps it there itself
+(`src/registration.rs`). After each good poll of a node it takes a few assigned sessions
+(`registration.per_poll`) whose registration is due, and makes the node's list match:
+
+| The node lists | msgproxy |
+|---|---|
+| no webhook with its URL | creates one: URL `<public_url>/v1/hooks/openwa/<node>`, the node's `webhook_secret`, the events `message.ack`, `message.failed`, `message.received`, `session.status`, `session.disconnected` |
+| the webhook it registered, unchanged | nothing (one read, no write) |
+| its webhook switched off, or with other events | sets it right |
+| a webhook with its URL that it did not register (made by hand) | adopts it, and sets events and secret |
+| several webhooks with its URL | keeps one, deletes the rest |
+| its webhook under an earlier `public_url` | moves it to the new URL |
+
+Two facts about OpenWA's API (read in its source) shape this. It does **not** de-duplicate:
+every create adds a webhook, even for a URL already registered, and each delivers every event.
+So msgproxy always lists first, and a session is claimed in the database before the node is
+called, which keeps two msgproxy instances from registering it at the same moment. And it never
+returns a webhook's secret: msgproxy sends the secret again whenever it cannot know the node has
+the right one, and remembers what it registered as a fingerprint (a hash of URL, events and
+secret, keyed with a value made from the node's API key, so the stored fingerprints give
+nothing to test guesses of a secret against) so that a changed configuration registers again.
+
+Sessions are claimed one at a time, and what follows a poll on a node (starting sessions,
+registering webhooks, clean-up) gets a limited time per poll (`src/poller.rs`): the shorter of
+`health.poll_interval_secs` and `registration.retry_secs` − 2 s. Every node is polled at the
+same time as the others. A node that lists its sessions but hangs on everything else therefore
+delays neither the other nodes nor the next poll, and a claim never runs out under the
+instance still working on it; whatever was cut short continues at the next poll.
+
+A registration is "due" when it was never done, when the fingerprint differs, or every
+`registration.recheck_secs` to notice changes made on the node. A failure (the node refuses the
+address: its own SSRF guard does that for private addresses unless `SSRF_ALLOWED_HOSTS` allows
+msgproxy's host) is kept on the session, shown by `msgproxy session list`, and tried again after
+`registration.retry_secs`. A session that is unassigned loses msgproxy's webhook; other webhooks
+on the session are never touched.
+
+## Inbound messages
+
+A `message.received` webhook from a node becomes a `message.received` event for the tenant that
+uses the session (`src/hooks.rs`), through the same outbox as status changes:
+
+- Only one-to-one chats, and only messages from somebody else. Group, channel, status and
+  broadcast messages and the account's own messages are acknowledged and dropped.
+- **Once.** OpenWA's idempotency key covers a redelivery, but it differs per registered webhook,
+  so two webhooks on a session would deliver one message twice. `inbound_seen` records
+  `(session, WhatsApp message id)`; the insert and the event are one transaction.
+- The sender's number is taken from the chat id (`<digits>@c.us`), or from OpenWA's resolved
+  number; a privacy id (`…@lid`) is not a phone number and is passed on as `chat_id` only.
+- Media content is never read or passed on, only its type, name and size.
+- A session nobody uses, and a tenant without an endpoint (or one not subscribed to the type),
+  receive nothing and nothing is stored.
+- **Never refused for what it says.** OpenWA tries a webhook `retryCount` times (msgproxy
+  registers 3) and then drops it, so an inbound message that is answered with an error every
+  time is lost. Nothing in a message's content may therefore fail the request: NUL characters
+  (which PostgreSQL stores neither as text nor in JSON) are removed, half surrogate pairs
+  (which the JSON parser refuses) become U+FFFD, a field of an unexpected type is left out, and
+  an id or idempotency key too long to index is remembered by its hash.
+- OpenWA never sends a webhook larger than its `WEBHOOK_MAX_PAYLOAD_BYTES` (1 MiB by default,
+  media beyond that are described instead of included): the receiver's limit is the same.
+
+## Metrics
+
+`GET /metrics` (`src/metrics.rs`) exists when `metrics.token` is set and answers its bearer
+only. Two kinds of numbers:
+
+- **Counters and a histogram** for what this process did: messages accepted, requests refused
+  (by reason), send attempts (by node and outcome) and their duration, messages ended (by
+  status), receipts, inbound messages, webhook deliveries, node polls, circuit openings,
+  recovery steps, webhook registrations. They start at zero with the process; sum them over
+  instances.
+- **Gauges** for the shared state, read from the database at scrape time: queue depth, due
+  messages and the age of the oldest, sessions by node and status, eligible and recovering
+  sessions, node circuits, undelivered tenant events, paused endpoints. Every instance reports
+  the same value: take `max`, not `sum`.
+
+Labels are nodes, outcomes and statuses. No series is per tenant, key or recipient, so the
+number of series does not grow with the number of customers, and the endpoint reveals nothing
+about any one of them.
 
 ## Routing
 
 For each message, in order:
 
 1. **Pinned** (an earlier attempt had an ambiguous outcome): only the pinned session. If it is
-   not eligible, wait and retry later; never move the message.
+   not eligible, wait and retry later; never move the message. (Pinned to a number of the
+   Cloud API, it is not retried at all: it waits for Meta's webhook, see
+   [Through the Cloud API](#through-the-cloud-api).)
 2. **Requested session** (`session` in the request): only that one, if it belongs to the tenant.
 3. **Sticky**: the session that last sent to this recipient for this tenant, if it is eligible
    and in the requested pool.
@@ -184,6 +414,12 @@ No eligible session: the message waits (`queued`, error `no_healthy_session`, or
 `waiting for the session of an uncertain attempt` when pinned) and is looked at again every
 `health.poll_interval_secs` (at most `dispatcher.retry_max_secs`), when new health information
 has arrived, until its deadline.
+
+A **template** is only routed to sessions whose provider has templates (the Cloud API). The
+API refuses one when the pool, or the requested session, has no such session
+(`template_not_supported`); if the last one is taken away while a template waits, the message
+fails (`no_template_session`) instead of waiting for its deadline. It is never sent as
+something else through a linked device.
 
 After a successful send the contact is (re)bound to the session that sent it.
 
@@ -225,6 +461,47 @@ cooldown.
 Unpinned messages fail after `dispatcher.max_attempts` attempts (`too_many_attempts`); pinned
 messages keep retrying their session until the deadline.
 
+### Through the Cloud API
+
+The Cloud API has **no idempotency key**: the same request sent twice is two messages. So the
+rule changes where it has to: an attempt whose outcome is not known is **never repeated**, on
+that number or any other.
+
+Meta answers a send with the message's id or with an error object, and says to go by the
+error's `code`, not by the HTTP status (`src/meta.rs`, `classify`):
+
+| Meta's answer | Class | msgproxy does |
+|---|---|---|
+| `2xx` with a message id | **sent** | `sent`, store the id (`wamid…`) |
+| connection refused / DNS / TLS failure | **not sent** | cool the number down, route again |
+| an error about **who is sending**, checked before anything is sent: the token (0, 190), permissions (3, 10, 200–299), policy (368), rate limits (4, 80007, 130429, 131048, 131056), the account or the number (131005, 131031, 131042, 131045, 131057, 131064, 133000–133999 such as *not registered*) | **not sent** | cool the number down, route again: another number may send it |
+| an error about **the message**: a parameter (100, 131008, 131009, 135000), the recipient (131021, 131026, 131030, 130472, 131050), the customer-service window (131047), the per-recipient marketing limit (131049), the type or media (131051–131053), a template (132000–132999) | **rejected** | `failed`: it would be refused through any number |
+| an error of **Meta's own** (1, 2, 131000, 131016, 133004) | **uncertain** | see below |
+| an unknown code | `4xx`: **not sent**; anything else: **uncertain** | |
+| no error object: a `2xx` without a message id, a proxy's page, a timeout, a broken connection after the request left | **uncertain** | see below |
+
+**Uncertain** is settled by Meta, not by a retry. Every send carries msgproxy's id of the
+message as `biz_opaque_callback_data`, and Meta returns it in the message's status webhooks:
+
+1. The message is pinned to the number and waits `meta_cloud.confirm_secs` (120 s). It is not
+   sent again, and not through another number.
+2. A status webhook with that id settles it: the message becomes `sent` (or `delivered`,
+   `read`, `failed`) and gets Meta's id (`store::apply_provider_status`).
+3. Without one, the message ends `unknown`: it was sent once at most, and the tenant decides.
+   If the webhook comes later after all, `unknown` is corrected to what happened.
+
+The same holds for a message taken over from a worker that stopped after choosing a number:
+nobody knows whether its request reached Meta, so it waits for the webhook and is not sent.
+The webhook also covers the opposite race: a status that arrives before msgproxy has recorded
+the answer to its own send finds the message by that id, and the late answer changes nothing
+back.
+
+A free-form text outside the 24-hour customer-service window is not refused when it is sent:
+Meta accepts it and reports the failure afterwards (131047), so the message goes
+`sent → failed` with that reason. Outside the window only a template is delivered. msgproxy
+does not track the window itself: it cannot know of conversations it did not see, and a wrong
+guess would refuse messages Meta would have delivered.
+
 **Deadline.** Every message has `expires_at = created_at + ttl` (default
 `limits.message_ttl_secs`, at most 12 h so pinned retries always fall inside OpenWA's 24 h key
 window). At the deadline a waiting message becomes `failed` (`expired`), or `unknown` if it was
@@ -249,8 +526,9 @@ guard:
 | Where | Guard |
 |---|---|
 | A client retries a request | `Idempotency-Key`: unique per tenant, so concurrent retries queue one message. Without a key: the optional duplicate window (`limits.dedupe_window_secs`). |
-| msgproxy retries a send | The rules above: only the same session, with the same `mp-<message id>` key. |
+| msgproxy retries a send | The rules above: only the same session, with the same `mp-<message id>` key; through the Cloud API, never. |
 | The gateway redelivers a webhook | `webhook_events`: each `X-OpenWA-Idempotency-Key` is applied once. |
+| Meta redelivers a webhook | A status only moves a message forward, so applying it again changes nothing; an inbound message is recorded once per number (`inbound_seen`). |
 | msgproxy redelivers an event to a tenant | Delivery is at least once by design; every delivery of an event carries the same `X-Msgproxy-Event-Id` for the receiver to drop repeats. |
 
 ## Queue
@@ -274,6 +552,13 @@ UPDATE messages SET status = 'sending', locked_until = now + lease, lease_id = g
   FROM due WHERE messages.id = due.id
 RETURNING …
 ```
+
+(In the real statement the due messages and the expired leases are two lateral subqueries, each
+in the order of its own partial index, `messages_tenant_due` and `messages_tenant_leased`, so a
+tenant's lookup stops after one batch of rows however deep its backlog is. The queue cap counts
+the same two indexes. The earlier indexes on all tenants together were dropped: with both
+present the planner could choose the global one and walk every tenant's queue to find one
+tenant's rows.)
 
 **Tenants take turns** (`turn`): a batch takes every tenant's oldest due message first, then
 every tenant's second oldest, and so on until it is full. A tenant with a backlog of any size
@@ -325,6 +610,9 @@ Events for tenants go through a transactional outbox (`src/events.rs`, `src/webh
    zero, `replays + 1`. The event keeps its id and its payload, so a receiver that already has
    it can tell.
 
+Everything that writes a tenant's events locks the endpoint row first and the events after it
+(recording a delivery, disabling or removing the endpoint, a replay), so these cannot deadlock.
+
 Delivery is at least once: an event whose worker died is delivered again when its lease
 expires, and a replay repeats on purpose. The event id is the receiver's key for dropping
 repeats.
@@ -341,6 +629,8 @@ addresses:
   A name that resolves to an internal address later, or to both kinds, does not get through.
 - Redirects are never followed, and no HTTP proxy is used (a proxy would resolve the name
   itself).
+- A name that does not exist and a name that exists only inside the operator's network give
+  the tenant the same error, so the error cannot be used to map the network.
 
 ## Audit log
 
@@ -355,7 +645,9 @@ addresses:
 An API or CLI record is written in the transaction that makes the change: there is no change
 without its record, and no record of a change that was rolled back. Refused requests and reads
 are not recorded (they are in the logs). Message text, API keys and secrets are never written;
-the recipient number is.
+the recipient number is. Of a webhook URL only the origin is kept (a path or query may carry a
+token), and a node's address never appears in a record a tenant can read: failures are
+summarised (`could not connect to the node`).
 
 The client address is the connection's, or, behind `trusted_proxy_hops` reverse proxies, the
 entry that many places from the right of `X-Forwarded-For`. Anything further left was written
@@ -400,11 +692,42 @@ the node's `webhook_secret`:
    `session.status` / `session.disconnected`: update the session's status.
    Other events: acknowledged and ignored.
 
+## Webhooks from Meta
+
+`GET` and `POST /v1/hooks/meta/{node}` (`src/meta_hooks.rs`), for nodes of provider
+`meta-cloud`.
+
+- **Verification.** When the callback URL is entered in the Meta app, Meta asks for it with
+  `hub.mode=subscribe`, the verify token the operator chose and a challenge; msgproxy answers
+  the challenge (as plain text) if the token is the node's, and `403` otherwise.
+- **Signature.** Every notification is signed with the app's secret (the node's
+  `webhook_secret`): `X-Hub-Signature-256: sha256=<HMAC-SHA256 of the raw body>`. Anything
+  else is refused (`401`).
+- **What is read.** The `messages` field: `statuses` (what became of sent messages) and
+  `messages` (what arrived on a number). Template reviews, quality changes and account alerts
+  are acknowledged and ignored; a number's standing is read by the poller.
+- **Always `200`.** Meta treats everything else as not received and delivers again for up to
+  seven days, possibly more than once and out of order, up to a thousand updates in a request
+  of up to 3 MB. So statuses are applied forward only, inbound messages once per number, a
+  whole notification in one transaction, and nothing in a notification's content can turn the
+  answer into an error.
+- **Several accounts, one URL.** A Meta app has one callback URL. An entry for another
+  business account is applied to the node of that account if it belongs to the same app (the
+  same secret signed the request), and ignored otherwise.
+- **Inbound.** Messages from people to a number become `message.received` events in the same
+  shape as from a gateway. A group's message and a notice of the system are not passed on. A
+  user who is known to the business only by an id (Meta's user names) has no `from`; the id is
+  the `chat_id`.
+
 ## Security
 
 - Client keys: `mpk_` + 32 random bytes (hex). Only the SHA-256 is stored.
-- Node API keys and webhook secrets live in the config file, never in the database or logs.
-- The webhook endpoint accepts nothing without a valid signature.
+- Node API keys and webhook secrets live in the config file, or sealed in the database
+  ([Nodes](#nodes)); never in the clear in the database, and never in logs or audit records.
+- The webhook endpoints accept nothing without a valid signature (a gateway's secret, or the
+  Meta app's secret).
+- A Cloud API access token is only ever sent to the node's configured address: redirects are
+  not followed, and the paging links in Meta's answers are not requested.
 - Request bodies are capped at 64 KiB.
 - Webhook signing secrets (`whsec_…`) are stored as given, because signing needs them; they are
   shown once, on creation and on rotation, and never appear in the audit log or in logs.

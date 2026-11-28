@@ -608,5 +608,6 @@ pub fn plan(name: &str) -> PlanRow {
         messages_per_day: None,
         messages_per_month: None,
         max_queued: None,
+        max_sessions: Some(0),
     }
 }

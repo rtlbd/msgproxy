@@ -21,7 +21,8 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 ## Non-goals (for now)
 
 - Running WhatsApp engines itself. wa-gateway does that; msgproxy only talks to its HTTP API.
-- Media, templates, groups. Text to phone numbers first; the rest follows the same path.
+- Media and groups. Text to phone numbers first (and templates, through the official API);
+  the rest follows the same path.
 - A web UI. The API and CLI come first; a dashboard is part of the SaaS milestone.
 
 ## Decisions
@@ -35,7 +36,7 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 | Gateway client | reqwest (rustls) | HTTPS to nodes without OpenSSL |
 | Health input | Polling `GET /api/sessions` on every node, plus signed OpenWA webhooks | Polling needs no inbound reachability from the nodes and catches missed events; webhooks bring delivery receipts and status changes immediately |
 | Idempotency towards OpenWA | `Idempotency-Key: mp-<message id>` on every send | OpenWA keys idempotency per session and key for 24 h; a retry on the same session can never double-send |
-| Secrets | Config file (nodes) + environment (`MSGPROXY_DATABASE_URL`); API keys stored as SHA-256 | Node keys never enter the database; client keys cannot be recovered from a dump |
+| Secrets | Config file (nodes) + environment (`MSGPROXY_DATABASE_URL`); nodes added at runtime have their keys sealed in the database (AES-256-GCM under `MSGPROXY_SECRET_KEY`); API keys stored as SHA-256 | A database dump alone opens no node key; client keys cannot be recovered from it |
 | Config | TOML file | Readable, typed, validated at start |
 
 ## Milestones
@@ -75,15 +76,17 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
       keys, event ids.
 - [x] Audit log: API, CLI and system actions.
 - [x] Graceful shutdown: in-flight sends finish, unstarted work is released.
-- Inbound messages (`message.received`) forwarded to the owning tenant.
-- Automatic registration of msgproxy's webhook on every assigned session.
-- Prometheus metrics (`/metrics`): queue depth, send outcomes, session health.
+- [x] Inbound messages (`message.received`) forwarded to the owning tenant.
+- [x] Automatic registration of msgproxy's webhook on every assigned session.
+- [x] Prometheus metrics (`/metrics`): queue depth, send outcomes, session health.
 
 ### M3: many nodes
 
-- Nodes in the database (add/remove at runtime), per-node health and capacity.
-- Placement: create new sessions on the least-loaded node; QR / pairing-code passthrough.
-- Private networking guide (WireGuard) between msgproxy and nodes.
+- [x] Nodes in the database (add, change, disable, remove at runtime), per-node health and
+      capacity.
+- [x] Placement: create new sessions on the least-loaded node; QR / pairing-code passthrough.
+- [x] Private networking guide (WireGuard) between msgproxy and nodes
+      ([networking.md](networking.md)).
 
 ### M4: SaaS
 
@@ -95,8 +98,15 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 
 ### M5: providers
 
-- Provider abstraction: `openwa` (today) and `meta-cloud` (official WhatsApp Cloud API), selectable
-  per tenant or per pool, so large or marketing traffic can use the official API.
+- [x] Provider abstraction: `openwa` and `meta-cloud` (the official WhatsApp Cloud API). A
+      node has a provider; a business account's phone numbers are sessions like any other, so
+      the provider is chosen by the pool (or the tenant) the numbers are assigned to.
+- [x] Sending through the Cloud API without ever sending twice, although it has no idempotency
+      key: an uncertain attempt is never repeated and is settled by Meta's webhook.
+- [x] Message templates (`POST /v1/messages` with `template`), Meta's webhooks (statuses and
+      inbound messages), number health from the account (status, quality, health status).
+- Not yet: media messages, creating and managing templates through msgproxy, tracking the
+  24-hour customer-service window, reading Meta's account alerts.
 
 ## Risks
 
@@ -108,6 +118,8 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 | One tenant overloads the service | Per-tenant rate limit, quota and queue cap; tenants take turns in the dispatcher and in webhook delivery |
 | A tenant's webhook URL points inside the operator's network | Only public addresses are connected to, checked on the resolved address at every delivery; no redirects, no proxy |
 | OpenWA API changes | All OpenWA specifics live in `src/openwa.rs` and are covered by tests that pin the observed behaviour |
+| The Cloud API has no idempotency key | An attempt whose outcome is not known is never repeated; Meta's status webhook, which carries msgproxy's id of the message, settles it, and without one the message ends `unknown` |
+| Meta changes its API or its error codes | All Cloud API specifics live in `src/meta.rs` and `src/meta_hooks.rs`; the Graph API version is pinned per deployment (`meta_cloud.api_version`); an unknown answer is treated as uncertain, never as "not sent" |
 
 Design details: [architecture.md](architecture.md). API: [api.md](api.md). Running it:
 [operations.md](operations.md).

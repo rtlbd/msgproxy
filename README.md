@@ -1,10 +1,14 @@
 # msgproxy
 
-An API layer in front of [wa-gateway](https://github.com/rtlbd/wa-gateway) (OpenWA). Clients send
-a WhatsApp message **without choosing a number**; msgproxy picks a healthy session (linked device
-connected, recently seen, not cooling down, within its send budget), sends it, follows delivery,
-and fails over to another number only when the gateway proves nothing was sent, so a message is
-never delivered twice.
+An API layer in front of [wa-gateway](https://github.com/rtlbd/wa-gateway) (OpenWA) and of
+Meta's official WhatsApp Cloud API. Clients send a WhatsApp message **without choosing a
+number**; msgproxy picks a healthy session (linked device connected, recently seen, not cooling
+down, within its send budget), sends it, follows delivery, and fails over to another number only
+when the gateway proves nothing was sent, so a message is never delivered twice.
+
+Numbers of the official API are sessions like linked devices: put them in a pool of their own
+and send marketing, large volumes and templates to that pool
+([operations.md](docs/operations.md#the-official-cloud-api)).
 
 ```
 client ──▶ msgproxy ──▶ wa-gateway node 1 (sessions…)
@@ -21,7 +25,7 @@ curl -sS -X POST https://msgproxy.example.com/v1/messages \
 # -> 202 {"id": "…", "status": "queued", …}
 ```
 
-Status: milestones 1 and most of 2 of [the plan](docs/plan.md).
+Status: milestones 1 to 3 of [the plan](docs/plan.md).
 
 | | |
 |---|---|
@@ -29,10 +33,12 @@ Status: milestones 1 and most of 2 of [the plan](docs/plan.md).
 | Tenant isolation | Per-tenant rate limit, plan quotas (messages per day / month), queue cap, fair dispatch |
 | Resilience | Node circuit breaker, session recovery after a node restart, graceful shutdown |
 | No duplicates | `Idempotency-Key`, optional duplicate window, at-most-once towards WhatsApp |
-| Callbacks | Signed tenant webhooks with retries, a delivery log and replay |
+| Callbacks | Signed tenant webhooks with retries, a delivery log and replay; inbound messages |
+| Operations | Webhook registration on the nodes, Prometheus metrics, nodes added and drained at runtime |
+| Self-service | Tenants create sessions (placed on the least-loaded node) and link them by QR or pairing code |
 | Accountability | Audit log of API, CLI and system actions |
 
-Inbound messages, metrics and multi-node management come next.
+The SaaS layer (signup, billing, dashboard) and a second provider come next.
 
 ## Documentation
 
@@ -42,6 +48,7 @@ Inbound messages, metrics and multi-node management come next.
 | [docs/architecture.md](docs/architecture.md) | Data model, health score, routing, **delivery semantics** |
 | [docs/api.md](docs/api.md) | HTTP API reference |
 | [docs/operations.md](docs/operations.md) | Deploy, configure, CLI, sizing, development |
+| [docs/networking.md](docs/networking.md) | Private networking (WireGuard) between msgproxy and its nodes |
 
 ## Quick start (development)
 

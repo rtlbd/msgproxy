@@ -1,6 +1,5 @@
 //! Shared application state.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,7 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::health::HealthPolicy;
-use crate::openwa::NodeClient;
+use crate::metrics::Metrics;
+use crate::nodes::NodeRegistry;
 use crate::ratelimit::RateLimiter;
 use crate::webhooks;
 
@@ -17,10 +17,13 @@ use crate::webhooks;
 pub struct AppState {
     pub db: PgPool,
     pub config: Arc<Config>,
-    pub nodes: Arc<HashMap<String, NodeClient>>,
+    /// The nodes of the configuration file and of the database; reloaded before every poll.
+    pub nodes: Arc<NodeRegistry>,
     pub policy: HealthPolicy,
     /// Per-tenant API rate limit buckets of this process.
     pub limiter: Arc<RateLimiter>,
+    /// This process's counters (`GET /metrics`).
+    pub metrics: Arc<Metrics>,
     /// HTTP client for deliveries to tenant webhook endpoints.
     pub webhook_http: reqwest::Client,
     /// Cancelled when the process is asked to stop: workers finish what they hold and take
@@ -33,10 +36,7 @@ pub struct AppState {
 impl AppState {
     /// Builds the node clients. The configuration must already be validated.
     pub fn new(db: PgPool, config: Config) -> Result<Self, String> {
-        let mut nodes = HashMap::with_capacity(config.nodes.len());
-        for node in &config.nodes {
-            nodes.insert(node.name.clone(), NodeClient::new(node)?);
-        }
+        let nodes = NodeRegistry::new(&config)?;
         Ok(Self {
             db,
             policy: HealthPolicy::new(&config.health, &config.limits),
@@ -44,6 +44,7 @@ impl AppState {
             config: Arc::new(config),
             nodes: Arc::new(nodes),
             limiter: Arc::new(RateLimiter::new()),
+            metrics: Arc::new(Metrics::new()),
             shutdown: CancellationToken::new(),
             draining: Arc::new(AtomicBool::new(false)),
         })

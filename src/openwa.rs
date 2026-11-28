@@ -44,6 +44,35 @@ pub struct RemoteSession {
     pub last_active: Option<OffsetDateTime>,
     #[serde(default)]
     pub restriction: Option<RemoteRestriction>,
+    /// The provider's rating of the number's standing, where it has one. OpenWA has none; the
+    /// Cloud API's is `green`, `yellow` or `red`.
+    #[serde(skip)]
+    pub quality: Option<String>,
+}
+
+impl RemoteSession {
+    /// The session with every text PostgreSQL can store: it refuses the NUL character, which
+    /// JSON allows. A session whose id contains one cannot be addressed and is dropped. Without
+    /// this, one odd session name would make every poll of its node fail at the database.
+    pub fn storable(&self) -> Option<Self> {
+        if self.id.contains('\0') {
+            return None;
+        }
+        let clean = |s: &String| s.replace('\0', "");
+        Some(Self {
+            id: self.id.clone(),
+            name: self.name.as_ref().map(clean),
+            status: clean(&self.status),
+            phone: self.phone.as_ref().map(clean),
+            engine_loaded: self.engine_loaded,
+            last_active: self.last_active,
+            restriction: self.restriction.as_ref().map(|r| RemoteRestriction {
+                kind: clean(&r.kind),
+                expires_at: r.expires_at,
+            }),
+            quality: self.quality.as_ref().map(clean),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -52,6 +81,53 @@ pub struct RemoteRestriction {
     pub kind: String,
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub expires_at: Option<OffsetDateTime>,
+}
+
+/// A webhook registered on a session, as OpenWA lists it. It never returns the secret.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWebhook {
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default = "yes")]
+    pub active: bool,
+    #[serde(default)]
+    pub retry_count: Option<i64>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// A session's QR code for linking, as `GET …/qr` returns it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteQr {
+    /// A PNG as a `data:` URL.
+    pub qr_code: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// A pairing code for linking by phone number, as `POST …/pairing-code` returns it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePairing {
+    pub pairing_code: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// What msgproxy wants registered on a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookSpec {
+    pub url: String,
+    /// Sorted.
+    pub events: Vec<String>,
+    pub secret: String,
+    pub retry_count: i64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -70,6 +146,10 @@ pub enum NodeError {
     },
     #[error("node {node}: invalid response: {detail}")]
     Invalid { node: String, detail: String },
+    /// The node was asked too often and refused to answer for now (a rate limit of the Cloud
+    /// API's management calls). It says nothing about the node's health.
+    #[error("node {node}: asked too often: {detail}")]
+    Throttled { node: String, detail: String },
 }
 
 /// The class of a node's answer to a send. Decides what the dispatcher may do next.
@@ -112,6 +192,31 @@ impl NodeError {
     /// No connection to the node could be opened.
     pub fn is_connect(&self) -> bool {
         matches!(self, NodeError::Transport { source, .. } if source.is_connect())
+    }
+
+    /// The HTTP status the node answered with, if it answered.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            NodeError::Status { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// What went wrong, without the node's address or its answer's text: for anything a tenant
+    /// can read. The `Display` form names the URL and belongs in the operator's log only.
+    pub fn summary(&self) -> String {
+        match self {
+            NodeError::Transport { source, .. } if source.is_connect() => {
+                "could not connect to the node".to_owned()
+            }
+            NodeError::Transport { source, .. } if source.is_timeout() => {
+                "the node did not answer in time".to_owned()
+            }
+            NodeError::Transport { .. } => "the request to the node failed".to_owned(),
+            NodeError::Status { status, .. } => format!("the node answered HTTP {status}"),
+            NodeError::Invalid { .. } => "the node's answer could not be read".to_owned(),
+            NodeError::Throttled { .. } => "the node is being asked too often".to_owned(),
+        }
     }
 }
 
@@ -218,10 +323,14 @@ impl NodeClient {
         let response = match response {
             Ok(r) => r,
             Err(e) => {
+                let connect_failed = e.is_connect();
+                // The outcome's text ends up in the message's `error`, which the tenant reads:
+                // keep the node's address out of it. The class does not depend on the URL.
+                let e = e.without_url();
                 return SendResult {
                     outcome: classify_transport(&e),
                     http_status: None,
-                    connect_failed: e.is_connect(),
+                    connect_failed,
                 };
             }
         };
@@ -238,6 +347,164 @@ impl NodeClient {
             http_status: Some(status.as_u16()),
             connect_failed: false,
         }
+    }
+
+    /// `POST /api/sessions`: creates a session. The name must be unique on the node (3–50
+    /// characters of `[a-zA-Z0-9-]`); a duplicate answers `409`. The session is `created`, not
+    /// started. Needs a key that is not restricted to certain sessions.
+    pub async fn create_session(&self, name: &str) -> Result<RemoteSession, NodeError> {
+        let body = serde_json::json!({ "name": name });
+        let response = self
+            .send(reqwest::Method::POST, self.url(&["sessions"]), Some(&body))
+            .await?;
+        serde_json::from_slice(&response).map_err(|e| NodeError::Invalid {
+            node: self.name.clone(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// `DELETE /api/sessions/{id}`. Already gone counts as done.
+    pub async fn delete_session(&self, remote_id: &str) -> Result<(), NodeError> {
+        match self
+            .send(
+                reqwest::Method::DELETE,
+                self.url(&["sessions", remote_id]),
+                None,
+            )
+            .await
+        {
+            Ok(_) | Err(NodeError::Status { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `GET /api/sessions/{id}/qr`. Answers `400` while there is no QR code to show: the
+    /// session is not started, not ready for one yet, or already linked.
+    pub async fn qr_code(&self, remote_id: &str) -> Result<RemoteQr, NodeError> {
+        self.get_json(self.url(&["sessions", remote_id, "qr"]))
+            .await
+    }
+
+    /// `POST /api/sessions/{id}/pairing-code`. `phone` is digits in international format.
+    pub async fn pairing_code(
+        &self,
+        remote_id: &str,
+        phone: &str,
+    ) -> Result<RemotePairing, NodeError> {
+        let body = serde_json::json!({ "phoneNumber": phone });
+        let response = self
+            .send(
+                reqwest::Method::POST,
+                self.url(&["sessions", remote_id, "pairing-code"]),
+                Some(&body),
+            )
+            .await?;
+        serde_json::from_slice(&response).map_err(|e| NodeError::Invalid {
+            node: self.name.clone(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// `GET /api/sessions/{id}/webhooks`.
+    pub async fn list_webhooks(&self, remote_id: &str) -> Result<Vec<RemoteWebhook>, NodeError> {
+        self.get_json(self.url(&["sessions", remote_id, "webhooks"]))
+            .await
+    }
+
+    /// `POST /api/sessions/{id}/webhooks`. OpenWA does not look for an existing webhook with
+    /// the same URL: every call adds one, so the caller lists first.
+    pub async fn create_webhook(
+        &self,
+        remote_id: &str,
+        spec: &WebhookSpec,
+    ) -> Result<RemoteWebhook, NodeError> {
+        let body = serde_json::json!({
+            "url": spec.url,
+            "events": spec.events,
+            "secret": spec.secret,
+            "retryCount": spec.retry_count,
+        });
+        let response = self
+            .send(
+                reqwest::Method::POST,
+                self.url(&["sessions", remote_id, "webhooks"]),
+                Some(&body),
+            )
+            .await?;
+        serde_json::from_slice(&response).map_err(|e| NodeError::Invalid {
+            node: self.name.clone(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// `PUT /api/sessions/{id}/webhooks/{webhook}`: sets events, secret and retries, and makes
+    /// it active. The secret is always sent, because the node never says what it has.
+    pub async fn update_webhook(
+        &self,
+        remote_id: &str,
+        webhook_id: &str,
+        spec: &WebhookSpec,
+    ) -> Result<(), NodeError> {
+        let body = serde_json::json!({
+            "url": spec.url,
+            "events": spec.events,
+            "secret": spec.secret,
+            "retryCount": spec.retry_count,
+            "active": true,
+        });
+        self.send(
+            reqwest::Method::PUT,
+            self.url(&["sessions", remote_id, "webhooks", webhook_id]),
+            Some(&body),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `DELETE /api/sessions/{id}/webhooks/{webhook}`. Already gone counts as done.
+    pub async fn delete_webhook(&self, remote_id: &str, webhook_id: &str) -> Result<(), NodeError> {
+        match self
+            .send(
+                reqwest::Method::DELETE,
+                self.url(&["sessions", remote_id, "webhooks", webhook_id]),
+                None,
+            )
+            .await
+        {
+            Ok(_) | Err(NodeError::Status { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// One request with the node's key; the body of a `2xx` answer, else the error.
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Vec<u8>, NodeError> {
+        let transport = |source| NodeError::Transport {
+            node: self.name.clone(),
+            source,
+        };
+        let mut request = self
+            .http
+            .request(method, url)
+            .header("X-API-Key", &self.api_key);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(transport)?;
+        let status = response.status();
+        let bytes = response.bytes().await.map_err(transport)?;
+        if !status.is_success() {
+            return Err(NodeError::Status {
+                node: self.name.clone(),
+                status: status.as_u16(),
+                detail: error_detail(status, &bytes),
+            });
+        }
+        Ok(bytes.to_vec())
     }
 
     /// `POST /api/sessions/{id}/start`: launches the session's engine. OpenWA marks every
@@ -592,13 +859,56 @@ mod tests {
     }
 
     #[test]
+    fn text_postgres_cannot_store_is_cleaned_before_it_gets_there() {
+        let json = r#"{"id": "a", "name": "bad\u0000name", "status": "rea\u0000dy",
+                       "phone": "8801\u0000", "engineLoaded": true,
+                       "restriction": {"kind": "x\u0000y"}}"#;
+        let s: RemoteSession = serde_json::from_str(json).unwrap();
+        let clean = s.storable().unwrap();
+        assert_eq!(clean.name.as_deref(), Some("badname"));
+        assert_eq!(clean.status, "ready");
+        assert_eq!(clean.phone.as_deref(), Some("8801"));
+        assert_eq!(clean.restriction.unwrap().kind, "xy");
+        assert!(clean.engine_loaded);
+        // An ordinary session is unchanged.
+        let fine: RemoteSession =
+            serde_json::from_str(r#"{"id": "b", "status": "ready"}"#).unwrap();
+        assert_eq!(fine.storable().as_ref(), Some(&fine));
+        // An id that cannot be stored cannot be used to call the node either.
+        let odd: RemoteSession =
+            serde_json::from_str(r#"{"id": "c\u0000", "status": "ready"}"#).unwrap();
+        assert_eq!(odd.storable(), None);
+    }
+
+    #[test]
+    fn node_errors_have_a_summary_without_addresses() {
+        let status = NodeError::Status {
+            node: "node-1".into(),
+            status: 400,
+            detail: "HTTP 400: Maximum concurrent sessions reached (20)".into(),
+        };
+        assert_eq!(status.summary(), "the node answered HTTP 400");
+        let invalid = NodeError::Invalid {
+            node: "node-1".into(),
+            detail: "expected value at line 1".into(),
+        };
+        assert_eq!(invalid.summary(), "the node's answer could not be read");
+        assert!(!status.is_connect());
+    }
+
+    #[test]
     fn urls_are_built_under_base_path_and_encoded() {
         let cfg = NodeConfig {
             name: "n".into(),
+            provider: crate::config::Provider::OpenWa,
             base_url: "https://wa.example.com/gw/".into(),
             api_key: "k".into(),
             webhook_secret: "0123456789abcdef".into(),
+            account_id: None,
+            verify_token: None,
+            api_version: None,
             timeout_secs: 5,
+            max_sessions: None,
         };
         let client = NodeClient::new(&cfg).unwrap();
         assert_eq!(

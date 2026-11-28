@@ -8,16 +8,39 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::config::Config;
-use crate::health::{self, Assessment};
+use crate::config::{Config, Provider};
+use crate::health::{self, Assessment, HealthPolicy};
+use crate::meta::Content;
+use crate::metrics::Counter;
+use crate::nodes::Gateway;
 use crate::openwa::SendOutcome;
 use crate::router::{self, Candidate};
 use crate::state::AppState;
 use crate::store::{self, Attempt, Claimed, FinalStatus, SessionRow};
 use crate::{breaker, events, phone};
 
+/// The health rules for sessions of a provider. A phone number of the Cloud API is read less
+/// often than a gateway's sessions, has no activity time to go idle by, and has its own send
+/// budget per minute and none per day (Meta's messaging limits apply).
+pub fn policy_for(state: &AppState, provider: Provider) -> HealthPolicy {
+    match provider {
+        Provider::OpenWa => state.policy,
+        Provider::MetaCloud => HealthPolicy {
+            stale_after: health::secs(state.config.meta_cloud.stale_after_secs),
+            max_idle: None,
+            per_minute: state.config.meta_cloud.per_number_per_minute,
+            per_day: i64::MAX,
+        },
+    }
+}
+
 /// Health of a session row, including whether its node is configured in this process.
 pub fn assess_session(state: &AppState, row: &SessionRow, now: OffsetDateTime) -> Assessment {
+    let node = state.nodes.get(&row.node);
+    let policy = policy_for(
+        state,
+        node.as_ref().map_or(Provider::OpenWa, |n| n.provider),
+    );
     let inputs = health::HealthInputs {
         status: row.status.clone(),
         engine_loaded: row.engine_loaded,
@@ -29,12 +52,22 @@ pub fn assess_session(state: &AppState, row: &SessionRow, now: OffsetDateTime) -
         consecutive_failures: row.consecutive_failures,
         sent_last_minute: row.sent_last_minute,
         sent_last_day: row.sent_last_day,
+        quality: row.quality.clone(),
     };
-    let mut assessment = health::assess(&inputs, &state.policy, now);
-    if !state.nodes.contains_key(&row.node) {
-        assessment.eligible = false;
-        assessment.score = 0;
-        assessment.reasons.push("node_not_configured".to_owned());
+    let mut assessment = health::assess(&inputs, &policy, now);
+    match node {
+        None => {
+            assessment.eligible = false;
+            assessment.score = 0;
+            assessment.reasons.push("node_not_configured".to_owned());
+        }
+        // Draining: an operator took the node out of use.
+        Some(node) if !node.enabled => {
+            assessment.eligible = false;
+            assessment.score = 0;
+            assessment.reasons.push("node_disabled".to_owned());
+        }
+        Some(_) => {}
     }
     // The node does not answer: nothing is sent to it until a probe succeeds.
     if row.node_circuit_open {
@@ -67,6 +100,18 @@ fn wait_for_session(config: &Config) -> Duration {
 fn after(now: OffsetDateTime, d: Duration) -> OffsetDateTime {
     now + time::Duration::try_from(d).unwrap_or(time::Duration::MAX)
 }
+
+/// A message's `error` while no session can take it.
+const NO_SESSION: &str = "no_healthy_session";
+/// A message's `error` when it is a template and nothing in its pool can send one.
+const NO_TEMPLATE_SESSION: &str = "no_template_session: a template needs a number of the official API (provider meta-cloud) \
+     in the pool";
+/// A message's `error` while an attempt that cannot be repeated waits to be confirmed.
+const AWAITING_CONFIRMATION: &str =
+    "the last attempt may have been sent: waiting for the provider to confirm it";
+/// A message's `error` when that confirmation never came.
+const UNCONFIRMED: &str = "the last attempt may have been sent: the provider confirmed nothing, and it cannot be \
+     sent again without the risk of sending it twice";
 
 /// Claims one batch and processes it concurrently. Returns how many messages were claimed.
 pub async fn dispatch_once(state: &AppState) -> anyhow::Result<usize> {
@@ -151,19 +196,71 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // A pinned message without its session cannot be retried where it may have gone, and must
+    // not go anywhere else. (Rows of `sessions` are never deleted by msgproxy, but the schema
+    // lets one be deleted by hand, which empties this column.)
+    if pinned && m.session_id.is_none() {
+        finish(
+            state,
+            &m,
+            FinalStatus::Unknown,
+            "the session of an uncertain attempt no longer exists",
+            now,
+        )
+        .await?;
+        return Ok(());
+    }
+
     // Candidates, in the order of docs/architecture.md#routing.
     let fixed = if pinned {
         m.session_id
     } else {
         m.requested_session_id
     };
-    let rows = match fixed {
+    let mut rows: Vec<SessionRow> = match fixed {
         Some(id) => store::tenant_session(db, now, m.tenant_id, id)
             .await?
             .into_iter()
             .collect(),
         None => store::pool_sessions(db, now, m.tenant_id, &m.pool).await?,
     };
+    let provider_of = |row: &SessionRow| state.nodes.get(&row.node).map(|node| node.provider);
+
+    // An attempt through a provider without an idempotency key is never repeated: sending
+    // again could send twice. What became of it is learned from the provider's webhook, which
+    // moves the message on by itself (`store::apply_provider_status`). Until then it waits;
+    // after `confirm_secs` it ends `unknown`.
+    if pinned
+        && let Some(row) = rows.first()
+        && provider_of(row).is_some_and(|provider| !provider.retry_is_idempotent())
+    {
+        if m.prev_status == "sending" {
+            // Taken over from a worker that stopped in the middle: when it made its attempt,
+            // if it made one, is not known. The wait starts now.
+            let confirm = Duration::from_secs(config.meta_cloud.confirm_secs);
+            store::requeue(
+                db,
+                &m,
+                after(now, confirm),
+                true,
+                AWAITING_CONFIRMATION,
+                now,
+            )
+            .await?;
+        } else {
+            finish(state, &m, FinalStatus::Unknown, UNCONFIRMED, now).await?;
+        }
+        return Ok(());
+    }
+
+    // A template can only go through a session whose provider has templates.
+    if m.template.is_some() {
+        rows.retain(|row| provider_of(row).is_none_or(Provider::sends_templates));
+        if rows.is_empty() && !pinned {
+            finish(state, &m, FinalStatus::Failed, NO_TEMPLATE_SESSION, now).await?;
+            return Ok(());
+        }
+    }
     let candidates: Vec<Candidate> = rows
         .iter()
         .map(|row| Candidate {
@@ -181,7 +278,7 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         let error = if pinned {
             "waiting for the session of an uncertain attempt"
         } else {
-            "no_healthy_session"
+            NO_SESSION
         };
         let next = after(now, wait_for_session(config));
         store::requeue(db, &m, next, pinned, error, now).await?;
@@ -191,10 +288,13 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         .into_iter()
         .find(|r| r.id == choice.session_id())
         .expect("router chose one of the candidates");
-    let client = state
-        .nodes
-        .get(&session.node)
-        .expect("eligible sessions have a configured node");
+    // The node may have been removed between the assessment and here (nodes change at
+    // runtime): then the session is simply not usable right now.
+    let Some(node) = state.nodes.get(&session.node).filter(|node| node.enabled) else {
+        let next = after(now, wait_for_session(config));
+        store::requeue(db, &m, next, pinned, NO_SESSION, now).await?;
+        return Ok(());
+    };
 
     if state.shutdown.is_cancelled() {
         // Shutting down and nothing has been sent for this claim: hand the message back
@@ -211,44 +311,82 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
     let attempt = m.attempts + 1;
 
     let started_at = OffsetDateTime::now_utc();
-    let idempotency_key = format!("mp-{}", m.id);
-    let mut result = client
-        .send_text(
-            &session.remote_id,
-            &phone::chat_id(&m.recipient),
-            &m.body,
-            &idempotency_key,
-        )
-        .await;
-    if let SendOutcome::CheckEngine { detail } = &result.outcome {
-        // A 400 with no engine on the node cannot have reached WhatsApp. With an engine, it was
-        // refused. If the node cannot say, stay on this session.
-        let checked = client.get_session(&session.remote_id).await;
-        if let Err(e) = &checked
-            && e.is_connect()
-            && let Err(db) =
-                breaker::record_failure(state, &session.node, &e.to_string(), false, now).await
-        {
-            tracing::error!(node = %session.node, error = %db, "recording a node failure failed");
+    let content = match &m.template {
+        Some(template) => Content::Template(&template.0),
+        None => Content::Text(&m.body),
+    };
+    let mut result = match (&node.gateway, content) {
+        (Gateway::OpenWa(client), Content::Text(text)) => {
+            let idempotency_key = format!("mp-{}", m.id);
+            let chat_id = phone::chat_id(&m.recipient);
+            let mut result = client
+                .send_text(&session.remote_id, &chat_id, text, &idempotency_key)
+                .await;
+            if let SendOutcome::CheckEngine { detail } = &result.outcome {
+                // A 400 with no engine on the node cannot have reached WhatsApp. With an
+                // engine, it was refused. If the node cannot say, stay on this session.
+                let checked = client.get_session(&session.remote_id).await;
+                if let Err(e) = &checked
+                    && e.is_connect()
+                    && let Err(db) =
+                        breaker::record_failure(state, &session.node, &e.to_string(), false, now)
+                            .await
+                {
+                    tracing::error!(node = %session.node, error = %db,
+                        "recording a node failure failed");
+                }
+                if let Ok(remote) = &checked
+                    && let Some(remote) = remote.storable()
+                {
+                    // Fresh state from the node: record it now rather than at the next poll.
+                    store::refresh_remote_session(
+                        db,
+                        &session.node,
+                        &remote,
+                        OffsetDateTime::now_utc(),
+                    )
+                    .await?;
+                }
+                result.outcome = match checked {
+                    Ok(remote) if !remote.engine_loaded => SendOutcome::NotSent {
+                        detail: format!("{detail} (session has no engine)"),
+                        retry_after: None,
+                    },
+                    Ok(_) => SendOutcome::Rejected {
+                        detail: detail.clone(),
+                    },
+                    Err(e) => SendOutcome::Ambiguous {
+                        detail: format!("{detail} (engine state unknown: {})", e.summary()),
+                        retry_after: None,
+                        blame_session: true,
+                    },
+                };
+            }
+            result
         }
-        if let Ok(remote) = &checked {
-            // Fresh state from the node: record it now rather than at the next poll.
-            store::upsert_remote_session(db, &session.node, remote, OffsetDateTime::now_utc())
-                .await?;
+        // Cannot happen: templates are only routed to sessions whose provider has them. If it
+        // did, nothing was sent, and no other session of this kind could send it either.
+        (Gateway::OpenWa(_), Content::Template(_)) => crate::openwa::SendResult {
+            outcome: SendOutcome::Rejected {
+                detail: NO_TEMPLATE_SESSION.to_owned(),
+            },
+            http_status: None,
+            connect_failed: false,
+        },
+        // The message's id travels with it and comes back in the status webhooks: that is
+        // what settles an attempt whose answer never arrived.
+        (Gateway::MetaCloud(client), content) => {
+            client
+                .send(&session.remote_id, &m.recipient, content, &m.id.to_string())
+                .await
         }
-        result.outcome = match checked {
-            Ok(remote) if !remote.engine_loaded => SendOutcome::NotSent {
-                detail: format!("{detail} (session has no engine)"),
-                retry_after: None,
-            },
-            Ok(_) => SendOutcome::Rejected {
-                detail: detail.clone(),
-            },
-            Err(e) => SendOutcome::Ambiguous {
-                detail: format!("{detail} (engine state unknown: {e})"),
-                retry_after: None,
-                blame_session: true,
-            },
+    };
+    if matches!(result.outcome, SendOutcome::CheckEngine { .. }) {
+        // Only OpenWA answers that way, and it is resolved above.
+        result.outcome = SendOutcome::Ambiguous {
+            detail: "the node's answer could not be classified".to_owned(),
+            retry_after: None,
+            blame_session: true,
         };
     }
     let finished_at = OffsetDateTime::now_utc();
@@ -278,6 +416,13 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         SendOutcome::Unknown { detail } => ("unknown", Some(detail.as_str())),
         SendOutcome::CheckEngine { .. } => unreachable!("resolved above"),
     };
+    state.metrics.inc(
+        Counter::SendAttempts,
+        &[("node", &session.node), ("outcome", label)],
+    );
+    state
+        .metrics
+        .observe_send(&session.node, (finished_at - started_at).as_seconds_f64());
     store::insert_attempt(
         db,
         &Attempt {
@@ -304,6 +449,11 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
                 events::message_changed(&mut tx, m.tenant_id, m.id, "message.sent", now).await?;
             }
             tx.commit().await?;
+            if applied {
+                state
+                    .metrics
+                    .inc(Counter::MessagesEnded, &[("status", "sent")]);
+            }
             store::record_session_success(db, session.id, now).await?;
             store::bind_contact(db, m.tenant_id, &m.recipient, session.id, now).await?;
             applied
@@ -335,7 +485,14 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
             if blame_session {
                 blame(state, session.id, retry_after, now).await?;
             }
-            let delay = retry_delay(config, attempt).max(retry_after.unwrap_or_default());
+            let delay = if node.provider.retry_is_idempotent() {
+                // Retried on this session, with the same key.
+                retry_delay(config, attempt).max(retry_after.unwrap_or_default())
+            } else {
+                // Not retried at all: this is how long the provider's webhook has to settle
+                // it (see the top of this function).
+                Duration::from_secs(config.meta_cloud.confirm_secs)
+            };
             store::requeue(db, &m, after(now, delay), true, &detail, now).await?
         }
         SendOutcome::Unknown { detail } => {
@@ -369,6 +526,11 @@ async fn finish(
         events::message_changed(&mut tx, m.tenant_id, m.id, kind, now).await?;
     }
     tx.commit().await?;
+    if applied {
+        state
+            .metrics
+            .inc(Counter::MessagesEnded, &[("status", status.as_str())]);
+    }
     Ok(applied)
 }
 

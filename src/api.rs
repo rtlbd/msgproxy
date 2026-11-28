@@ -11,6 +11,7 @@ use axum::{Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use time::OffsetDateTime;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -22,19 +23,24 @@ use crate::config::{self, MAX_MESSAGE_TTL_SECS, MIN_MESSAGE_TTL_SECS};
 use crate::dispatcher::assess_session;
 use crate::error::ApiError;
 use crate::health::secs;
+use crate::metrics::Counter;
 use crate::state::AppState;
 use crate::store::{
     self, AcceptLimits, Acceptance, Accepted, AuditFilter, AuditRow, DeliveryRow, EndpointRow,
     EventFilter, EventRow, MessageView, NewMessage, QuotaPeriod, ReplayFilter,
 };
-use crate::{events, hooks, phone, quota, webhooks};
+use crate::{events, hooks, meta_hooks, phone, provisioning, quota, webhooks};
 
 /// Largest request body accepted.
 pub const BODY_LIMIT: usize = 64 * 1024;
+/// Largest webhook body accepted from a node.
+pub const HOOK_BODY_LIMIT: usize = 1024 * 1024;
+/// Largest webhook body accepted from Meta: its notifications are up to 3 MB.
+pub const META_HOOK_BODY_LIMIT: usize = 3 * 1024 * 1024;
 /// Longest text, in characters (OpenWA's limit for `send-text`).
 pub const TEXT_MAX_CHARS: usize = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_POOL: &str = "default";
+pub const DEFAULT_POOL: &str = "default";
 
 /// Most records or events one page returns, and how many when `limit` is not given.
 const PAGE_MAX: i64 = 100;
@@ -47,7 +53,20 @@ pub fn router(state: AppState) -> Router {
     let tenant_routes = Router::new()
         .route("/v1/messages", post(send_message))
         .route("/v1/messages/{id}", get(get_message))
-        .route("/v1/sessions", get(list_sessions))
+        .route(
+            "/v1/sessions",
+            get(list_sessions).post(provisioning::create_session),
+        )
+        .route(
+            "/v1/sessions/{id}",
+            get(provisioning::get_session).delete(provisioning::delete_session),
+        )
+        .route("/v1/sessions/{id}/start", post(provisioning::start_session))
+        .route("/v1/sessions/{id}/qr", get(provisioning::session_qr))
+        .route(
+            "/v1/sessions/{id}/pairing-code",
+            post(provisioning::pairing_code),
+        )
         .route("/v1/usage", get(get_usage))
         .route(
             "/v1/webhook",
@@ -66,7 +85,18 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/v1/hooks/openwa/{node}", post(hooks::openwa_webhook))
+        .route("/metrics", get(metrics))
+        .route(
+            "/v1/hooks/openwa/{node}",
+            // Inbound messages can be larger than anything a client sends.
+            post(hooks::openwa_webhook).layer(DefaultBodyLimit::max(HOOK_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/hooks/meta/{node}",
+            get(meta_hooks::verify)
+                .post(meta_hooks::notify)
+                .layer(DefaultBodyLimit::max(META_HOOK_BODY_LIMIT)),
+        )
         .merge(tenant_routes)
         .fallback(|| async { ApiError::NotFound("no such route") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -100,19 +130,104 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
+/// `GET /metrics` for a Prometheus scraper. Exists only when `metrics.token` is configured, and
+/// then only for a request that carries it: the numbers describe the whole service.
+async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(expected) = state.config.metrics.token.as_deref() else {
+        return ApiError::NotFound("no such route").into_response();
+    };
+    let given = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    // Constant time, so the answer's timing says nothing about the token.
+    let authorised =
+        given.is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())));
+    if !authorised {
+        return ApiError::Unauthorized.into_response();
+    }
+    let body = crate::metrics::gather(&state).await;
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static(crate::metrics::CONTENT_TYPE),
+        )],
+        body,
+    )
+        .into_response()
+}
+
 // ---- messages ---------------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
     pub to: String,
-    pub text: String,
+    /// The text of the message. Exactly one of `text` and `template` is given.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// A message template of the official API, with its parameters.
+    #[serde(default)]
+    pub template: Option<TemplateRequest>,
     #[serde(default)]
     pub session: Option<Uuid>,
     #[serde(default)]
     pub pool: Option<String>,
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
+}
+
+/// A message template to send: one approved for the business account of the number it goes
+/// through.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateRequest {
+    pub name: String,
+    /// The template's language, as it was created: `en`, `en_US`, `bn`, …
+    pub language: String,
+    /// The parameters, in the Cloud API's own form (`[{"type": "body", "parameters": […]}]`).
+    /// msgproxy passes them on as they are.
+    #[serde(default)]
+    pub components: Option<Vec<serde_json::Value>>,
+}
+
+/// Most components a template message may carry (header, body, and buttons).
+const TEMPLATE_COMPONENTS_MAX: usize = 32;
+
+/// Checks a template request and returns it in the form it is stored and sent in.
+pub fn checked_template(template: &TemplateRequest) -> Result<serde_json::Value, ApiError> {
+    let bad = |message: &str| ApiError::invalid("invalid_template", message);
+    let word = |s: &str, max: usize| {
+        !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    if !word(&template.name, 512) {
+        return Err(bad(
+            "`template.name` must be the template's name: letters, digits and _",
+        ));
+    }
+    if !word(&template.language, 16) {
+        return Err(bad(
+            "`template.language` must be a language code such as en or en_US",
+        ));
+    }
+    let components = template.components.as_deref().unwrap_or_default();
+    if components.len() > TEMPLATE_COMPONENTS_MAX || components.iter().any(|c| !c.is_object()) {
+        return Err(bad(
+            "`template.components` must be a list of at most 32 objects",
+        ));
+    }
+    let stored = json!({
+        "name": template.name,
+        "language": template.language,
+        "components": components,
+    });
+    // PostgreSQL cannot store it, and no template parameter needs it.
+    if hooks::without_nul(stored.clone()) != stored {
+        return Err(bad("`template` must not contain the NUL character"));
+    }
+    Ok(stored)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,6 +241,8 @@ pub struct MessageResponse {
     pub provider_message_id: Option<String>,
     pub error: Option<String>,
     pub idempotency_key: Option<String>,
+    /// The name of the message template, for a message that is one; `null` for a text.
+    pub template: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -157,6 +274,7 @@ impl From<MessageView> for MessageResponse {
             provider_message_id: v.provider_message_id,
             error: v.last_error,
             idempotency_key: v.idempotency_key,
+            template: v.template,
             created_at: v.created_at,
             updated_at: v.updated_at,
             sent_at: v.sent_at,
@@ -183,6 +301,16 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     Ok(Some(key.to_owned()))
 }
 
+/// The error for a JSON body that could not be taken: too large is `413`, anything else
+/// (not JSON, a missing or unknown field) is `422 invalid_body`.
+pub fn bad_body(rejection: JsonRejection) -> ApiError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        ApiError::TooLarge { limit: BODY_LIMIT }
+    } else {
+        ApiError::invalid("invalid_body", rejection.body_text())
+    }
+}
+
 /// Set on a `200` that returns an existing message instead of queueing a new one.
 const REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");
 
@@ -193,7 +321,7 @@ async fn send_message(
     headers: HeaderMap,
     body: Result<Json<SendRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
+    let Json(req) = body.map_err(bad_body)?;
     let key = idempotency_key(&headers)?;
 
     let recipient = phone::normalize(&req.to).ok_or_else(|| {
@@ -202,14 +330,32 @@ async fn send_message(
             "`to` must be a phone number in international format, e.g. 8801712345678",
         )
     })?;
-    if req.text.trim().is_empty() {
-        return Err(ApiError::invalid("invalid_text", "`text` is empty"));
-    }
-    if req.text.chars().count() > TEXT_MAX_CHARS {
-        return Err(ApiError::invalid(
-            "invalid_text",
-            format!("`text` is longer than {TEXT_MAX_CHARS} characters"),
-        ));
+    let (text, template) = match (&req.text, &req.template) {
+        (Some(text), None) => (text.as_str(), None),
+        (None, Some(template)) => ("", Some(checked_template(template)?)),
+        _ => {
+            return Err(ApiError::invalid(
+                "invalid_content",
+                "give `text` or `template`, exactly one of them",
+            ));
+        }
+    };
+    if template.is_none() {
+        if text.trim().is_empty() {
+            return Err(ApiError::invalid("invalid_text", "`text` is empty"));
+        }
+        if text.chars().count() > TEXT_MAX_CHARS {
+            return Err(ApiError::invalid(
+                "invalid_text",
+                format!("`text` is longer than {TEXT_MAX_CHARS} characters"),
+            ));
+        }
+        if text.contains('\0') {
+            return Err(ApiError::invalid(
+                "invalid_text",
+                "`text` must not contain the NUL character",
+            ));
+        }
     }
     if req.session.is_some() && req.pool.is_some() {
         return Err(ApiError::invalid(
@@ -235,21 +381,43 @@ async fn send_message(
     }
 
     let now = OffsetDateTime::now_utc();
-    if let Some(session) = req.session
-        && store::tenant_session(&state.db, now, tenant.tenant_id, session)
-            .await?
-            .is_none()
-    {
-        return Err(ApiError::invalid(
-            "unknown_session",
-            "no such session for this tenant",
-        ));
+    let requested = match req.session {
+        Some(session) => Some(
+            store::tenant_session(&state.db, now, tenant.tenant_id, session)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::invalid("unknown_session", "no such session for this tenant")
+                })?,
+        ),
+        None => None,
+    };
+    // A template exists only on the official API: say so now, rather than accept a message
+    // that nothing the tenant has could send.
+    if template.is_some() {
+        let rows = match requested {
+            Some(row) => vec![row],
+            None => store::pool_sessions(&state.db, now, tenant.tenant_id, pool).await?,
+        };
+        let sendable = rows.iter().any(|row| {
+            state
+                .nodes
+                .get(&row.node)
+                .is_some_and(|node| node.provider.sends_templates())
+        });
+        if !sendable {
+            return Err(ApiError::invalid(
+                "template_not_supported",
+                "a template needs a number of the official API (provider meta-cloud): this \
+                 pool, or this session, has none",
+            ));
+        }
     }
 
     // What makes two requests "the same" for the Idempotency-Key and the duplicate window.
     let canonical = json!({
         "to": recipient,
         "text": req.text,
+        "template": template,
         "session": req.session,
         "pool": pool,
         "ttl_seconds": ttl,
@@ -270,7 +438,8 @@ async fn send_message(
                 idempotency_key: key.as_deref(),
                 request_hash: &request_hash,
                 recipient: &recipient,
-                body: &req.text,
+                body: text,
+                template: template.as_ref(),
                 pool,
                 requested_session_id: req.session,
                 now,
@@ -293,12 +462,14 @@ async fn send_message(
                 action: "message.create",
                 target_type: Some("message"),
                 target_id: Some(&message_id),
-                // Who it went to and how it was routed; never the text.
+                // Who it went to and how it was routed; never the text, nor a template's
+                // parameters.
                 detail: &json!({
                     "to": recipient,
                     "pool": pool,
                     "session": req.session,
                     "idempotency_key": key,
+                    "template": template.as_ref().map(|t| &t["name"]),
                 }),
                 ip: ip.as_deref(),
                 request_id: Some(&ctx.request_id),
@@ -307,7 +478,10 @@ async fn send_message(
     )
     .await?;
     let (id, status) = match accepted {
-        Accepted::New(id) => (id, StatusCode::ACCEPTED),
+        Accepted::New(id) => {
+            state.metrics.inc(Counter::MessagesAccepted, &[]);
+            (id, StatusCode::ACCEPTED)
+        }
         Accepted::Replayed {
             id,
             request_hash: h,
@@ -318,6 +492,9 @@ async fn send_message(
             let left = quota::resets_at(period, now) - now;
             tracing::info!(tenant_id = %tenant.tenant_id, period = period.as_str(), limit,
                 "message refused: quota used up");
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "quota_exceeded")]);
             return Err(ApiError::QuotaExceeded {
                 period: period.as_str(),
                 limit,
@@ -326,6 +503,9 @@ async fn send_message(
         }
         Accepted::QueueFull { limit } => {
             tracing::info!(tenant_id = %tenant.tenant_id, limit, "message refused: queue full");
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "queue_full")]);
             return Err(ApiError::QueueFull { limit });
         }
     };
@@ -361,17 +541,27 @@ async fn get_message(
 pub struct SessionResponse {
     pub id: Uuid,
     pub node: String,
+    /// `openwa` (a linked device on a gateway) or `meta-cloud` (a number of the official
+    /// API); `null` while the session's node is not configured here.
+    pub provider: Option<&'static str>,
     pub remote_id: String,
     pub pool: String,
     pub name: Option<String>,
     pub phone: Option<String>,
     pub status: String,
+    /// The provider's rating of the number, where it has one: `green`, `yellow` or `red`.
+    pub quality: Option<String>,
     pub engine_loaded: bool,
     pub eligible: bool,
     pub score: u8,
     pub reasons: Vec<String>,
     /// msgproxy is starting the session again after its node came back.
     pub recovering: bool,
+    /// msgproxy's webhook is registered on the node for this session: receipts and inbound
+    /// messages arrive. `false` when msgproxy does not register it itself, or could not yet.
+    pub webhook_registered: bool,
+    /// The tenant created the session through the API and may link, restart and delete it.
+    pub self_service: bool,
     pub consecutive_failures: i32,
     pub sent_last_minute: i64,
     pub sent_last_day: i64,
@@ -385,6 +575,38 @@ pub struct SessionResponse {
     pub last_success_at: Option<OffsetDateTime>,
 }
 
+impl SessionResponse {
+    /// A session as the tenant sees it, with its health as of `now`.
+    pub fn new(state: &AppState, row: store::SessionRow, now: OffsetDateTime) -> Self {
+        let a = assess_session(state, &row, now);
+        Self {
+            id: row.id,
+            provider: state.nodes.get(&row.node).map(|n| n.provider.as_str()),
+            quality: row.quality,
+            node: row.node,
+            remote_id: row.remote_id,
+            pool: row.pool,
+            name: row.name,
+            phone: row.phone,
+            status: row.status,
+            engine_loaded: row.engine_loaded,
+            eligible: a.eligible,
+            score: a.score,
+            reasons: a.reasons,
+            recovering: row.recovery_started_at.is_some(),
+            webhook_registered: row.hook_checked_at.is_some() && row.hook_error.is_none(),
+            self_service: row.self_service,
+            consecutive_failures: row.consecutive_failures,
+            sent_last_minute: row.sent_last_minute,
+            sent_last_day: row.sent_last_day,
+            cooldown_until: row.cooldown_until.filter(|until| *until > now),
+            last_active_at: row.last_active_at,
+            last_seen_at: row.last_seen_at,
+            last_success_at: row.last_success_at,
+        }
+    }
+}
+
 async fn list_sessions(
     State(state): State<AppState>,
     tenant: Tenant,
@@ -393,30 +615,7 @@ async fn list_sessions(
     let rows = store::tenant_sessions(&state.db, now, tenant.tenant_id).await?;
     let sessions: Vec<SessionResponse> = rows
         .into_iter()
-        .map(|row| {
-            let a = assess_session(&state, &row, now);
-            SessionResponse {
-                id: row.id,
-                node: row.node,
-                remote_id: row.remote_id,
-                pool: row.pool,
-                name: row.name,
-                phone: row.phone,
-                status: row.status,
-                engine_loaded: row.engine_loaded,
-                eligible: a.eligible,
-                score: a.score,
-                reasons: a.reasons,
-                recovering: row.recovery_started_at.is_some(),
-                consecutive_failures: row.consecutive_failures,
-                sent_last_minute: row.sent_last_minute,
-                sent_last_day: row.sent_last_day,
-                cooldown_until: row.cooldown_until.filter(|until| *until > now),
-                last_active_at: row.last_active_at,
-                last_seen_at: row.last_seen_at,
-                last_success_at: row.last_success_at,
-            }
-        })
+        .map(|row| SessionResponse::new(&state, row, now))
         .collect();
     Ok(Json(json!({ "sessions": sessions })))
 }
@@ -445,6 +644,10 @@ async fn get_usage(
     )
     .await?;
     let waiting = store::waiting_count(&state.db, tenant.tenant_id).await?;
+    let sessions = {
+        let mut conn = state.db.acquire().await?;
+        store::tenant_session_count(&mut conn, tenant.tenant_id).await?
+    };
     let plan = &tenant.plan;
     Ok(Json(json!({
         "plan": plan.name,
@@ -465,6 +668,7 @@ async fn get_usage(
             },
         },
         "queue": { "waiting": waiting, "limit": plan.max_queued },
+        "sessions": { "used": sessions, "limit": plan.max_sessions },
     })))
 }
 
@@ -558,7 +762,7 @@ async fn put_webhook(
     ctx: RequestContext,
     body: Result<Json<WebhookRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<WebhookResponse>), ApiError> {
-    let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
+    let Json(req) = body.map_err(bad_body)?;
     let url = webhooks::validate_url(&req.url, &state.config.webhooks)
         .map_err(|reason| ApiError::invalid("invalid_url", reason))?;
     let types = checked_event_types(req.events)?;
@@ -581,7 +785,8 @@ async fn put_webhook(
         actor: &tenant.actor(),
         tenant_id: Some(tenant.tenant_id),
         action: "webhook.set",
-        target: Some(("webhook", url.as_str())),
+        // The origin only: a path or query may carry a token, and the record is kept.
+        target: Some(("webhook", &webhooks::origin_of(url.as_str()))),
         detail: json!({ "events": types, "enabled": enabled, "created": created }),
         ip: ctx.ip_text().as_deref(),
         request_id: Some(&ctx.request_id),
@@ -620,7 +825,7 @@ async fn rotate_webhook_secret(
         actor: &tenant.actor(),
         tenant_id: Some(tenant.tenant_id),
         action: "webhook.rotate_secret",
-        target: Some(("webhook", &row.url)),
+        target: Some(("webhook", &webhooks::origin_of(&row.url))),
         detail: json!({}),
         ip: ctx.ip_text().as_deref(),
         request_id: Some(&ctx.request_id),
@@ -851,12 +1056,13 @@ async fn get_event(
     Ok(Json(EventResponse::new(row, Some(log))))
 }
 
-/// A replay needs somewhere to send to.
+/// A replay needs somewhere to send to. The endpoint row stays locked for the transaction:
+/// every writer of a tenant's events locks the endpoint first (`store::endpoint_for_update`).
 async fn endpoint_for_replay(
     conn: &mut sqlx::PgConnection,
     tenant_id: Uuid,
 ) -> Result<EndpointRow, ApiError> {
-    let endpoint = store::endpoint(&mut *conn, tenant_id)
+    let endpoint = store::endpoint_for_update(&mut *conn, tenant_id)
         .await?
         .ok_or_else(|| {
             ApiError::conflict(
@@ -1016,7 +1222,7 @@ async fn replay_events(
     ctx: RequestContext,
     body: Result<Json<ReplayRequest>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
+    let Json(req) = body.map_err(bad_body)?;
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
     let after = replay_position(&mut tx, tenant.tenant_id, req.after).await?;
