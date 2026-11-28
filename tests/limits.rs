@@ -782,6 +782,188 @@ async fn the_queue_cap_and_the_claims_read_only_their_partial_indexes(db: PgPool
 }
 
 #[sqlx::test]
+async fn a_status_from_a_provider_finds_its_message_through_an_index(db: PgPool) {
+    // Meta reports every message several times (sent, delivered, read), up to a thousand
+    // statuses in one request. Each must find its message without reading the table.
+    let h = harness(db).await;
+    let session: Uuid = sqlx::query_scalar(
+        "INSERT INTO sessions (id, node, remote_id, tenant_id, status) \
+         VALUES (gen_random_uuid(), 'meta-1', '106540352242922', $1, 'ready') RETURNING id",
+    )
+    .bind(h.tenant_id)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, request_hash, recipient, body, status, session_id, \
+                               provider_message_id, next_attempt_at, created_at, updated_at, \
+                               expires_at) \
+         SELECT gen_random_uuid(), $1, '\\x00', '8801712345678', 'x', \
+                CASE WHEN n % 50 = 0 THEN 'unknown' ELSE 'sent' END, $2, \
+                CASE WHEN n % 50 = 0 THEN NULL ELSE 'wamid.' || n END, \
+                now(), now(), now(), now() FROM generate_series(1, 20000) n",
+    )
+    .bind(h.tenant_id)
+    .bind(session)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE messages")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+
+    // With the planner left to itself: no setting pushes it towards an index here.
+    for own_id in [Some(Uuid::new_v4()), None] {
+        let explain = sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (COSTS OFF) {}",
+            store::APPLY_PROVIDER_STATUS_SQL
+        ));
+        let plan: Vec<String> = sqlx::query_scalar(explain)
+            .bind(session)
+            .bind("wamid.777")
+            .bind(own_id)
+            .bind("delivered")
+            .bind(None::<&str>)
+            .bind(OffsetDateTime::now_utc())
+            .bind(vec!["sent".to_owned()])
+            .fetch_all(&h.state.db)
+            .await
+            .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("messages_provider"), "{plan}");
+        assert!(!plan.contains("Seq Scan"), "{plan}");
+        if own_id.is_some() {
+            assert!(plan.contains("messages_pkey"), "{plan}");
+        }
+    }
+
+    // And it does what it says: by the provider's id, forward only; by msgproxy's own id,
+    // only a message whose send was never confirmed, on this session.
+    let apply = |provider_id: &'static str, own: Option<Uuid>, status: &'static str| {
+        let db = h.state.db.clone();
+        async move {
+            let mut tx = db.begin().await.unwrap();
+            let moved = store::apply_provider_status(
+                &mut tx,
+                &store::ProviderStatus {
+                    session_id: session,
+                    provider_message_id: provider_id,
+                    message_id: own,
+                    status,
+                    error: None,
+                },
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            moved.len()
+        }
+    };
+    assert_eq!(apply("wamid.777", None, "delivered").await, 1);
+    assert_eq!(apply("wamid.777", None, "delivered").await, 0, "once");
+    assert_eq!(apply("wamid.777", None, "sent").await, 0, "never backwards");
+    assert_eq!(apply("wamid.777", None, "read").await, 1);
+    let unconfirmed: Uuid =
+        sqlx::query_scalar("SELECT id FROM messages WHERE status = 'unknown' LIMIT 1")
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!(apply("wamid.NEW", Some(unconfirmed), "sent").await, 1);
+    assert_eq!(
+        apply("wamid.OTHER", Some(unconfirmed), "sent").await,
+        0,
+        "settled once"
+    );
+    assert_eq!(
+        apply("wamid.NEW", None, "delivered").await,
+        1,
+        "now by the provider's id"
+    );
+}
+
+#[sqlx::test]
+async fn a_text_request_keeps_its_idempotency_across_the_upgrade(db: PgPool) {
+    // A message accepted by the release before templates: its request hash was made from
+    // `to`, `text`, `session`, `pool` and `ttl_seconds`, and nothing else.
+    use sha2::{Digest, Sha256};
+    let h = harness(db).await;
+    let before = json!({
+        "to": "8801712345678", "text": "Your order has shipped", "session": null,
+        "pool": "default", "ttl_seconds": 3600,
+    });
+    let hash = Sha256::digest(serde_json::to_vec(&before).unwrap());
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, idempotency_key, request_hash, recipient, body, \
+                               status, next_attempt_at, created_at, updated_at, expires_at) \
+         VALUES ($1, $2, 'order-1042', $3, '8801712345678', 'Your order has shipped', 'sent', \
+                 now(), now(), now(), now() + interval '1 hour')",
+    )
+    .bind(id)
+    .bind(h.tenant_id)
+    .bind(hash.as_slice())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    // The client retries the same request after the upgrade: it gets its message, not a
+    // refusal for "a different request", and nothing is sent again.
+    let (status, body) = h
+        .call(
+            "POST",
+            "/v1/messages",
+            Some(&h.key),
+            &[("idempotency-key", "order-1042")],
+            Some(json!({ "to": "+880 1712-345678", "text": "Your order has shipped" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], id.to_string());
+    assert_eq!(h.count("SELECT count(*) FROM messages").await, 1);
+
+    // One build in between hashed a text request with `"template": null` in it. What it
+    // accepted is recognised too; a request that really differs still is not.
+    let mut between = before.clone();
+    between["template"] = Value::Null;
+    between["text"] = json!("Your invoice is ready");
+    let hash = Sha256::digest(serde_json::to_vec(&between).unwrap());
+    let second = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, idempotency_key, request_hash, recipient, body, \
+                               status, next_attempt_at, created_at, updated_at, expires_at) \
+         VALUES ($1, $2, 'invoice-7', $3, '8801712345678', 'Your invoice is ready', 'sent', \
+                 now(), now(), now(), now() + interval '1 hour')",
+    )
+    .bind(second)
+    .bind(h.tenant_id)
+    .bind(hash.as_slice())
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    let retry = |text: &'static str| {
+        let h = &h;
+        async move {
+            h.call(
+                "POST",
+                "/v1/messages",
+                Some(&h.key),
+                &[("idempotency-key", "invoice-7")],
+                Some(json!({ "to": "8801712345678", "text": text })),
+            )
+            .await
+        }
+    };
+    let (status, body) = retry("Your invoice is ready").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], second.to_string());
+    let (status, body) = retry("Something else").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "idempotency_key_reused");
+    assert_eq!(h.count("SELECT count(*) FROM messages").await, 2);
+}
+
+#[sqlx::test]
 async fn an_expired_lease_is_claimed_in_its_tenants_turn(db: PgPool) {
     // The claim reads due messages and expired leases separately; together they still take
     // turns per tenant, oldest first.

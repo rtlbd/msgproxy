@@ -580,6 +580,11 @@ Upgrading to the release with providers (migration `0015`):
 - Configure a `meta-cloud` node only **after every instance runs this release**: an instance of
   an earlier release does not know the provider, and could take a template for a text.
 
+If a start during an upgrade stops with `deadlock detected`, start again. A migration that
+changes more than one table (`0013` and `0015` do) takes its locks while the instances still running
+take theirs, and PostgreSQL may end the migration to let them pass; nothing was changed, and
+the next start applies it.
+
 ## Development
 
 ```bash

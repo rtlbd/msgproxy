@@ -12,7 +12,7 @@ use crate::config::{Config, Provider};
 use crate::health::{self, Assessment, HealthPolicy};
 use crate::meta::Content;
 use crate::metrics::Counter;
-use crate::nodes::Gateway;
+use crate::nodes::{Gateway, Node};
 use crate::openwa::SendOutcome;
 use crate::router::{self, Candidate};
 use crate::state::AppState;
@@ -36,11 +36,18 @@ pub fn policy_for(state: &AppState, provider: Provider) -> HealthPolicy {
 
 /// Health of a session row, including whether its node is configured in this process.
 pub fn assess_session(state: &AppState, row: &SessionRow, now: OffsetDateTime) -> Assessment {
-    let node = state.nodes.get(&row.node);
-    let policy = policy_for(
-        state,
-        node.as_ref().map_or(Provider::OpenWa, |n| n.provider),
-    );
+    assess_session_on(state, state.nodes.get(&row.node).as_deref(), row, now)
+}
+
+/// [`assess_session`] with the session's node as the caller read it. `process` reads the nodes
+/// once and decides everything about one message from that one reading.
+pub fn assess_session_on(
+    state: &AppState,
+    node: Option<&Node>,
+    row: &SessionRow,
+    now: OffsetDateTime,
+) -> Assessment {
+    let policy = policy_for(state, node.map_or(Provider::OpenWa, |n| n.provider));
     let inputs = health::HealthInputs {
         status: row.status.clone(),
         engine_loaded: row.engine_loaded,
@@ -224,7 +231,12 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
             .collect(),
         None => store::pool_sessions(db, now, m.tenant_id, &m.pool).await?,
     };
-    let provider_of = |row: &SessionRow| state.nodes.get(&row.node).map(|node| node.provider);
+    // The nodes as they are now, read once: which provider a session has, whether it may be
+    // used and through which gateway it is sent are all decided from this one reading. (Nodes
+    // change at runtime. Were the provider looked up again further down, a node that appears
+    // in between could have its number treated as retryable here and used there.)
+    let nodes = state.nodes.snapshot();
+    let provider_of = |row: &SessionRow| nodes.get(&row.node).map(|node| node.provider);
 
     // An attempt through a provider without an idempotency key is never repeated: sending
     // again could send twice. What became of it is learned from the provider's webhook, which
@@ -265,7 +277,7 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         .iter()
         .map(|row| Candidate {
             id: row.id,
-            assessment: assess_session(state, row, now),
+            assessment: assess_session_on(state, nodes.get(&row.node).map(|n| &**n), row, now),
             sent_last_minute: row.sent_last_minute,
             last_used_at: row.last_used_at,
         })
@@ -290,7 +302,11 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         .expect("router chose one of the candidates");
     // The node may have been removed between the assessment and here (nodes change at
     // runtime): then the session is simply not usable right now.
-    let Some(node) = state.nodes.get(&session.node).filter(|node| node.enabled) else {
+    let Some(node) = nodes
+        .get(&session.node)
+        .filter(|node| node.enabled)
+        .cloned()
+    else {
         let next = after(now, wait_for_session(config));
         store::requeue(db, &m, next, pinned, NO_SESSION, now).await?;
         return Ok(());
@@ -485,15 +501,19 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
             if blame_session {
                 blame(state, session.id, retry_after, now).await?;
             }
-            let delay = if node.provider.retry_is_idempotent() {
+            let (delay, error) = if node.provider.retry_is_idempotent() {
                 // Retried on this session, with the same key.
-                retry_delay(config, attempt).max(retry_after.unwrap_or_default())
+                let delay = retry_delay(config, attempt).max(retry_after.unwrap_or_default());
+                (delay, detail)
             } else {
                 // Not retried at all: this is how long the provider's webhook has to settle
                 // it (see the top of this function).
-                Duration::from_secs(config.meta_cloud.confirm_secs)
+                (
+                    Duration::from_secs(config.meta_cloud.confirm_secs),
+                    format!("{AWAITING_CONFIRMATION} ({detail})"),
+                )
             };
-            store::requeue(db, &m, after(now, delay), true, &detail, now).await?
+            store::requeue(db, &m, after(now, delay), true, &error, now).await?
         }
         SendOutcome::Unknown { detail } => {
             finish(state, &m, FinalStatus::Unknown, &detail, now).await?

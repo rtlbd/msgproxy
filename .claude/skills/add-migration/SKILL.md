@@ -20,6 +20,11 @@ advisory lock so only one instance runs them.
    - Large tables: `CREATE INDEX CONCURRENTLY` cannot run in a transaction. Put it in its own
      migration file whose first line is `-- no-transaction`.
    - Dropping a column: first ship code that no longer reads it, then drop it in a later release.
+   - **One existing table per migration.** `ALTER TABLE` takes the strongest lock. A
+     migration that alters `nodes` and then `sessions` takes them in the opposite order to
+     queries that join `sessions` to `nodes`, and PostgreSQL resolves that deadlock by ending
+     one of the two: the migration (the start fails) or a request. Creating a new table next
+     to an `ALTER` of one existing table is fine.
 4. **Tenant ownership.** Every table that holds customer data gets
    `tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE CASCADE` (or is reachable only
    through such a table), and its queries filter by tenant.
@@ -32,7 +37,9 @@ advisory lock so only one instance runs them.
    migrations add: never rename or drop what the previous release reads, and never make a new
    column required for its inserts.
 7. **Indexes are part of the plan.** A query that must stay cheap as a table grows gets a test
-   of its plan (`tests/limits.rs`, `the_queue_cap_and_the_claims_read_only_their_partial_indexes`).
+   of its plan (`tests/limits.rs`, `the_queue_cap_and_the_claims_read_only_their_partial_indexes`
+   and `a_status_from_a_provider_finds_its_message_through_an_index`). A condition that sits
+   outside an `OR` (a join key, say) does not help either arm to an index: repeat it in each.
    A predicate has to *imply* a partial index's `WHERE` for the planner to use it:
    `status IN ('a', 'b')` does not imply `status = 'a'`. Drop an index that a new one replaces
    (`DROP INDEX CONCURRENTLY`, own `-- no-transaction` file): left in place, the planner may

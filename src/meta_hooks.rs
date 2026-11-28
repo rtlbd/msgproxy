@@ -161,8 +161,15 @@ pub async fn notify(
             let Some(number) = text(&value["metadata"]["phone_number_id"]).filter(usable) else {
                 continue;
             };
-            for status in list(&value["statuses"]) {
-                apply_status(&mut tx, &target.name, number, status, now, &mut applied).await?;
+            // Statuses are about messages sent through this number: found once, and every
+            // lookup of a message names it (a number msgproxy never saw sent nothing).
+            let statuses = list(&value["statuses"]);
+            if !statuses.is_empty()
+                && let Some(session) = store::session_id(&mut tx, &target.name, number).await?
+            {
+                for status in statuses {
+                    apply_status(&mut tx, session, status, now, &mut applied).await?;
+                }
             }
             for message in list(&value["messages"]) {
                 let forwarded = receive(
@@ -273,8 +280,7 @@ fn failure_text(status: &Value) -> String {
 /// Applies one entry of `statuses`: what became of a message msgproxy sent.
 async fn apply_status(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    node: &str,
-    number: &str,
+    session_id: Uuid,
     status: &Value,
     now: OffsetDateTime,
     applied: &mut Applied,
@@ -294,8 +300,7 @@ async fn apply_status(
     let moved = store::apply_provider_status(
         tx,
         &ProviderStatus {
-            node,
-            remote_session_id: number,
+            session_id,
             provider_message_id: id,
             // What msgproxy sent along with the message, to recognise it by.
             message_id: text(&status["biz_opaque_callback_data"])
@@ -331,13 +336,18 @@ pub fn inbound_message(message: &Value, contacts: &Value) -> Option<InboundMessa
     // The sender: a phone number, or (for a user who goes by a user name) only an id.
     let from = text(&message["from"]).filter(|f| !f.is_empty());
     let user_id = text(&message["from_user_id"]).filter(|f| !f.is_empty());
+    // The sender's entry among the contacts; when the notification has one contact only, it
+    // is the sender's whether or not its ids are given the same way.
     let contact = list(contacts)
         .iter()
         .find(|c| {
             (from.is_some() && text(&c["wa_id"]) == from)
                 || (user_id.is_some() && text(&c["user_id"]) == user_id)
         })
-        .or_else(|| list(contacts).first());
+        .or_else(|| match list(contacts) {
+            [only] => Some(only),
+            _ => None,
+        });
     let part = &message[kind];
     let media = matches!(kind, "image" | "video" | "audio" | "document" | "sticker");
     let body = match kind {
@@ -537,6 +547,24 @@ mod tests {
         assert_eq!(passed["from"], Value::Null, "no phone number is known");
         assert_eq!(passed["chat_id"], "US.13491208655302741918");
         assert_eq!(passed["sender_name"], "Sheena Nelson");
+    }
+
+    #[test]
+    fn a_name_is_only_given_to_the_sender_it_belongs_to() {
+        let message = json!({
+            "from": "16505551234", "id": "wamid.X", "timestamp": "1", "type": "text",
+            "text": { "body": "x" }
+        });
+        let name =
+            |contacts: Value| event(message.clone(), &contacts).unwrap()["sender_name"].clone();
+        let other = json!({ "profile": { "name": "Somebody Else" }, "wa_id": "16505550000" });
+        let sender = json!({ "profile": { "name": "Sheena Nelson" }, "wa_id": "16505551234" });
+        assert_eq!(name(json!([other, sender])), "Sheena Nelson");
+        // One contact is the sender's, however its id is written (Meta may rewrite numbers).
+        assert_eq!(name(json!([other])), "Somebody Else");
+        // Several, none of them the sender's: nobody's name is better than a wrong one.
+        assert_eq!(name(json!([other, other])), Value::Null);
+        assert_eq!(name(json!([])), Value::Null);
     }
 
     #[test]

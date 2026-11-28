@@ -1595,6 +1595,22 @@ pub async fn reopen_node_circuit(
         == 1)
 }
 
+/// A reading of the node that did not succeed may be tried again at `again_at`, before the
+/// interval is over.
+pub async fn retry_node_poll(
+    db: &PgPool,
+    name: &str,
+    again_at: OffsetDateTime,
+    interval: time::Duration,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE nodes SET poll_claimed_at = LEAST(poll_claimed_at, $2) WHERE name = $1")
+        .bind(name)
+        .bind(again_at - interval)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// What a node's row said just before a successful poll reset it.
 #[derive(Debug, Clone, Copy, FromRow)]
 pub struct NodeBefore {
@@ -2549,8 +2565,8 @@ pub async fn event_deliveries(db: &PgPool, event_id: Uuid) -> sqlx::Result<Vec<D
 /// What a provider's webhook says became of a message sent through one of its numbers.
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderStatus<'a> {
-    pub node: &'a str,
-    pub remote_session_id: &'a str,
+    /// The session (number) the webhook is about ([`session_id`]).
+    pub session_id: Uuid,
     /// The provider's id of the message.
     pub provider_message_id: &'a str,
     /// msgproxy's own id of the message, when the webhook carries it back (it was sent along
@@ -2561,6 +2577,36 @@ pub struct ProviderStatus<'a> {
     /// Why, for `failed`.
     pub error: Option<&'a str>,
 }
+
+/// msgproxy's id of a node's session, assigned or not.
+pub async fn session_id(
+    tx: &mut Transaction<'_, Postgres>,
+    node: &str,
+    remote_id: &str,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar("SELECT id FROM sessions WHERE node = $1 AND remote_id = $2")
+        .bind(node)
+        .bind(remote_id)
+        .fetch_optional(&mut **tx)
+        .await
+}
+
+/// [`apply_provider_status`]. `$1` the session, `$2` the provider's message id, `$3`
+/// msgproxy's message id, `$4` the status, `$5` the error, `$6` now, `$7` the statuses the
+/// message may come from. Each arm names the session, so each reads an index: the provider's
+/// id through `messages_provider (session_id, provider_message_id)`, msgproxy's through the
+/// primary key. (A plan test keeps it that way: `tests/limits.rs`.)
+pub const APPLY_PROVIDER_STATUS_SQL: &str = "UPDATE messages m \
+            SET status = $4, \
+                provider_message_id = COALESCE(m.provider_message_id, $2), \
+                sent_at = CASE WHEN $4 = 'failed' THEN m.sent_at ELSE COALESCE(m.sent_at, $6) END, \
+                last_error = CASE WHEN $4 = 'failed' THEN $5 END, \
+                locked_until = NULL, lease_id = NULL, updated_at = $6 \
+          WHERE (m.session_id = $1 AND m.provider_message_id = $2 AND m.status = ANY($7)) \
+             OR (m.id = $3 AND m.session_id = $1 AND m.provider_message_id IS NULL \
+                 AND (m.status IN ('sending', 'unknown') \
+                      OR (m.status = 'queued' AND m.pinned))) \
+         RETURNING m.tenant_id, m.id";
 
 /// Applies a status from a provider's webhook. Returns `(tenant, message)` of what moved.
 ///
@@ -2587,31 +2633,16 @@ pub async fn apply_provider_status(
         _ => &[],
     };
     let from: Vec<String> = from.iter().map(|s| (*s).to_owned()).collect();
-    sqlx::query_as(
-        "UPDATE messages m \
-            SET status = $5, \
-                provider_message_id = COALESCE(m.provider_message_id, $3), \
-                sent_at = CASE WHEN $5 = 'failed' THEN m.sent_at ELSE COALESCE(m.sent_at, $7) END, \
-                last_error = CASE WHEN $5 = 'failed' THEN $6 END, \
-                locked_until = NULL, lease_id = NULL, updated_at = $7 \
-           FROM sessions s \
-          WHERE s.node = $1 AND s.remote_id = $2 AND m.session_id = s.id \
-            AND ((m.provider_message_id = $3 AND m.status = ANY($8)) \
-              OR (m.id = $4 AND m.provider_message_id IS NULL \
-                  AND (m.status IN ('sending', 'unknown') \
-                       OR (m.status = 'queued' AND m.pinned)))) \
-         RETURNING m.tenant_id, m.id",
-    )
-    .bind(s.node)
-    .bind(s.remote_session_id)
-    .bind(s.provider_message_id)
-    .bind(s.message_id)
-    .bind(s.status)
-    .bind(s.error)
-    .bind(now)
-    .bind(from)
-    .fetch_all(&mut **tx)
-    .await
+    sqlx::query_as(APPLY_PROVIDER_STATUS_SQL)
+        .bind(s.session_id)
+        .bind(s.provider_message_id)
+        .bind(s.message_id)
+        .bind(s.status)
+        .bind(s.error)
+        .bind(now)
+        .bind(from)
+        .fetch_all(&mut **tx)
+        .await
 }
 
 /// An event held by one delivery worker, with where and how to send it.

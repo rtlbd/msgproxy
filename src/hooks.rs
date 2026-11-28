@@ -346,7 +346,9 @@ pub async fn openwa_webhook(
             state.nodes.get(&node)
         }
     };
-    let Some(node_config) = known else {
+    // A gateway's webhooks, signed with a gateway's secret. A business account of the Cloud
+    // API has its own route and its own format (`meta_hooks`).
+    let Some(node_config) = known.filter(|node| node.openwa().is_some()) else {
         return Err(ApiError::NotFound("unknown node"));
     };
     let signature = headers

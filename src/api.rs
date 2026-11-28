@@ -414,15 +414,31 @@ async fn send_message(
     }
 
     // What makes two requests "the same" for the Idempotency-Key and the duplicate window.
-    let canonical = json!({
+    let mut canonical = json!({
         "to": recipient,
         "text": req.text,
-        "template": template,
         "session": req.session,
         "pool": pool,
         "ttl_seconds": ttl,
     });
+    // Only for a template: a text request must hash as it always did, or a client retrying
+    // across an upgrade would find its Idempotency-Key "used for a different request".
+    if let Some(template) = &template {
+        canonical["template"] = template.clone();
+    }
     let request_hash = Sha256::digest(serde_json::to_vec(&canonical).map_err(anyhow::Error::from)?);
+    // One build hashed a text request with `"template": null` in it. A message it accepted
+    // is the same request when it is retried now.
+    let also_same = match &template {
+        Some(_) => None,
+        None => {
+            let mut with_null = canonical.clone();
+            with_null["template"] = serde_json::Value::Null;
+            Some(Sha256::digest(
+                serde_json::to_vec(&with_null).map_err(anyhow::Error::from)?,
+            ))
+        }
+    };
 
     let id = Uuid::new_v4();
     let message_id = id.to_string();
@@ -485,7 +501,11 @@ async fn send_message(
         Accepted::Replayed {
             id,
             request_hash: h,
-        } if h == request_hash.as_slice() => (id, StatusCode::OK),
+        } if h == request_hash.as_slice()
+            || also_same.is_some_and(|other| h == other.as_slice()) =>
+        {
+            (id, StatusCode::OK)
+        }
         Accepted::Replayed { .. } => return Err(ApiError::IdempotencyKeyReused),
         Accepted::Duplicate(id) => (id, StatusCode::OK),
         Accepted::QuotaExceeded { period, limit } => {

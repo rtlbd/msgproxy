@@ -30,7 +30,7 @@ use crate::openwa::{NodeError, RemoteRestriction, RemoteSession, SendOutcome, Se
 const DETAIL_MAX: usize = 300;
 /// Phone numbers asked for per page, and the most pages read in one listing.
 const PAGE_SIZE: &str = "100";
-const MAX_PAGES: usize = 20;
+const MAX_PAGES: usize = 100;
 /// The fields read of every phone number.
 const NUMBER_FIELDS: &str = "id,display_phone_number,verified_name,quality_rating,status,\
                              code_verification_status,platform_type,health_status";
@@ -298,10 +298,14 @@ impl MetaClient {
             let paging = page.paging.unwrap_or_default();
             after = paging.cursors.and_then(|c| c.after);
             if paging.next.is_none() || after.is_none() || got == 0 {
-                break;
+                return Ok(numbers);
             }
         }
-        Ok(numbers)
+        // A listing that was cut short would make every number after the cut look removed.
+        Err(NodeError::Invalid {
+            node: self.name.clone(),
+            detail: format!("the account lists more than {MAX_PAGES} pages of phone numbers"),
+        })
     }
 
     /// The business account's phone numbers as sessions.
@@ -419,6 +423,8 @@ struct GraphError {
     #[serde(default)]
     code: Option<i64>,
     #[serde(default)]
+    error_subcode: Option<i64>,
+    #[serde(default)]
     error_data: Option<ErrorData>,
 }
 
@@ -442,26 +448,33 @@ enum Refusal {
 }
 
 /// The class of a Cloud API error code. Meta's guidance is to go by the code, not by the HTTP
-/// status (which its documentation no longer lists). The table, with each code's meaning, is
-/// in `docs/architecture.md#delivery-semantics`.
-fn refusal(code: i64, status: StatusCode) -> Refusal {
+/// status (which its documentation no longer lists), so the status plays no part here. The
+/// table, with each code's meaning, is in `docs/architecture.md#delivery-semantics`.
+fn refusal(code: i64, subcode: Option<i64>) -> Refusal {
     match code {
+        // "Object with ID … does not exist, or missing permissions": the Graph API's answer
+        // for a phone number that was removed, or that the token does not cover. That is
+        // about the number, although the code (100) is otherwise about the request.
+        100 if subcode == Some(33) => Refusal::Session,
         // The message: a parameter (100, 131008, 131009, 135000), the recipient (131021 is the
         // sender itself, 131026 cannot receive it, 131030 is not on a test number's list,
         // 130472 is in an experiment, 131050 stopped marketing messages), the
         // customer-service window (131047), the per-recipient marketing limit (131049), the
         // message's type or media (131051, 131052, 131053), and templates (132000 to 132999:
         // not found, parameters, paused, disabled).
+        //
+        // Also here: too many messages from this number to this one recipient (131056, the
+        // pair rate limit). It is a limit, but one recipient's: treated as the number's, it
+        // would cool the number down for everybody because of one busy chat.
         100 | 130472 | 131008 | 131009 | 131021 | 131026 | 131030 | 131047 | 131049 | 131050
-        | 131051 | 131052 | 131053 | 135000 => Refusal::Message,
+        | 131051 | 131052 | 131053 | 131056 | 135000 => Refusal::Message,
         132000..=132999 => Refusal::Message,
         // Meta's own trouble: an unknown error (1, 131000), a service that is temporarily
         // unavailable (2, 131016, 133004). Nothing says the message was not handed on first.
         1 | 2 | 131000 | 131016 | 133004 => Refusal::Uncertain,
         // Who is sending, checked before anything is sent: the token (0, 190), permissions
         // (3, 10, 200 to 299), policy (368), rate limits of the app (4), the account (80007),
-        // the number (130429), the pair of sender and recipient (131056) and spam protection
-        // (131048), the account or the number itself (131005, 131031, 131042, 131045, 131057,
+        // the number (130429) and spam protection (131048), the account or the number itself (131005, 131031, 131042, 131045, 131057,
         // 131064, 133000 to 133999: not registered, …).
         0
         | 3
@@ -477,13 +490,11 @@ fn refusal(code: i64, status: StatusCode) -> Refusal {
         | 131042
         | 131045
         | 131048
-        | 131056
         | 131057
         | 131064
         | 133000..=133999 => Refusal::Session,
-        // A code this version does not know. A client error is a refusal; anything else
-        // proves nothing.
-        _ if status.is_client_error() => Refusal::Session,
+        // A code this version does not know says nothing it can rely on: not that the
+        // message was refused before it was sent, and not that it went out.
         _ => Refusal::Uncertain,
     }
 }
@@ -519,14 +530,13 @@ pub fn classify(status: StatusCode, body: &[u8], retry_after: Option<Duration>) 
         };
     }
     let detail = error_detail(status, body);
-    let code = serde_json::from_slice::<ErrorBody>(body)
+    let error = serde_json::from_slice::<ErrorBody>(body)
         .ok()
-        .and_then(|b| b.error)
-        .and_then(|e| e.code);
-    let Some(code) = code else {
+        .and_then(|b| b.error);
+    let Some((code, subcode)) = error.and_then(|e| Some((e.code?, e.error_subcode))) else {
         return uncertain(detail);
     };
-    match refusal(code, status) {
+    match refusal(code, subcode) {
         Refusal::Message => SendOutcome::Rejected { detail },
         Refusal::Session => SendOutcome::NotSent {
             detail,
@@ -653,7 +663,7 @@ mod tests {
         // tenant could send this message either.
         for code in [
             100, 130472, 131008, 131009, 131021, 131026, 131030, 131047, 131049, 131050, 131051,
-            131052, 131053, 132000, 132001, 132005, 132007, 132012, 132015, 132016, 135000,
+            131052, 131053, 131056, 132000, 132001, 132005, 132007, 132012, 132015, 132016, 135000,
         ] {
             for status in [400, 404, 500] {
                 assert!(
@@ -672,7 +682,7 @@ mod tests {
         // Checked before anything is sent: the token, permissions, limits, the number itself.
         for code in [
             0, 3, 4, 10, 190, 200, 299, 368, 80007, 130429, 131005, 131031, 131042, 131045, 131048,
-            131056, 131057, 131064, 133000, 133010, 133016,
+            131057, 131064, 133000, 133010, 133016,
         ] {
             for status in [400, 401, 403, 429, 500] {
                 assert!(
@@ -729,15 +739,34 @@ mod tests {
                 String::from_utf8_lossy(body)
             );
         }
-        // A code this version does not know: a client error is a refusal, anything else is not
-        // known to be one.
+        // A code this version does not know proves nothing either, whatever the HTTP status:
+        // Meta says to go by the code, and this one says nothing yet.
+        for status in [400, 403, 429, 500] {
+            assert!(
+                matches!(
+                    outcome(status, &error(987_654, "new")),
+                    SendOutcome::Ambiguous { .. }
+                ),
+                "an unknown code with HTTP {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_that_is_gone_at_meta_is_the_senders_problem_not_the_messages() {
+        // Code 100 is "invalid parameter", which is about the message. With subcode 33 it is
+        // the Graph API saying that the phone number id does not exist or is not the token's
+        // to use: another number can send the message.
+        let gone = br#"{"error":{"message":"Unsupported post request. Object with ID '106540352242922' does not exist, cannot be loaded due to missing permissions, or does not support this operation.","type":"GraphMethodException","code":100,"error_subcode":33,"fbtrace_id":"A"}}"#;
+        assert!(matches!(outcome(400, gone), SendOutcome::NotSent { .. }));
+        let parameter = br#"{"error":{"message":"(#100) Invalid parameter","type":"OAuthException","code":100,"error_subcode":2494010}}"#;
         assert!(matches!(
-            outcome(400, &error(987_654, "new")),
-            SendOutcome::NotSent { .. }
+            outcome(400, parameter),
+            SendOutcome::Rejected { .. }
         ));
         assert!(matches!(
-            outcome(500, &error(987_654, "new")),
-            SendOutcome::Ambiguous { .. }
+            outcome(400, &error(100, "invalid")),
+            SendOutcome::Rejected { .. }
         ));
     }
 
