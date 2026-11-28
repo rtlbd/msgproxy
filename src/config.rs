@@ -1041,6 +1041,40 @@ mod tests {
     }
 
     #[test]
+    fn the_minimal_config_is_enough_to_start() {
+        // With the database from the environment, as in compose.prod.yaml.
+        let mut c = Config::parse(include_str!("../config.minimal.toml")).unwrap();
+        assert!(
+            c.database_url.is_none(),
+            "it comes from MSGPROXY_DATABASE_URL"
+        );
+        assert!(
+            c.validate().is_err(),
+            "and without one there is nothing to start on"
+        );
+        c.database_url = Some("postgres://msgproxy:secret@postgres:5432/msgproxy".into());
+        c.validate().unwrap();
+        assert_eq!(c.nodes.len(), 1);
+        assert_eq!(c.nodes[0].provider, Provider::OpenWa);
+        // Everything it does not say is the default.
+        let d = Config::parse("database_url = \"postgres://x\"").unwrap();
+        assert_eq!(c.listen, d.listen);
+        assert_eq!(format!("{:?}", c.health), format!("{:?}", d.health));
+        assert_eq!(format!("{:?}", c.dispatcher), format!("{:?}", d.dispatcher));
+        // The database line it shows for running without Docker is a valid one.
+        let shown = include_str!("../config.minimal.toml")
+            .lines()
+            .find_map(|line| line.strip_prefix("# database_url = "))
+            .expect("the file shows how to name the database");
+        let with_database = Config::parse(&format!(
+            "database_url = {shown}\n{}",
+            include_str!("../config.minimal.toml")
+        ))
+        .unwrap();
+        with_database.validate().unwrap();
+    }
+
+    #[test]
     fn the_example_config_is_valid() {
         let c = Config::parse(include_str!("../config.example.toml")).unwrap();
         c.validate().unwrap();

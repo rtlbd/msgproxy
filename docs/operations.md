@@ -9,62 +9,55 @@
 
 ## Run with Docker Compose
 
-```yaml
-# compose.yaml on the msgproxy host
-services:
-  postgres:
-    image: postgres:17-alpine
-    environment:
-      POSTGRES_USER: msgproxy
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
-      POSTGRES_DB: msgproxy
-    volumes: [pgdata:/var/lib/postgresql/data]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U msgproxy -d msgproxy"]
-      interval: 5s
-      retries: 10
+The repository has what one host needs: `compose.prod.yaml` (msgproxy and its PostgreSQL),
+`.env.example` and `config.minimal.toml`.
 
-  msgproxy:
-    image: msgproxy:latest          # build with: docker build -t msgproxy:latest .
-    depends_on:
-      postgres: { condition: service_healthy }
-    environment:
-      MSGPROXY_DATABASE_URL: postgres://msgproxy:${POSTGRES_PASSWORD}@postgres:5432/msgproxy
-      # Only for nodes added at runtime (`node add`); see "Nodes at runtime".
-      MSGPROXY_SECRET_KEY: ${MSGPROXY_SECRET_KEY:-}
-    volumes:
-      - ./config.toml:/etc/msgproxy/config.toml:ro
-    ports: ["127.0.0.1:8080:8080"]  # put TLS (nginx, Cloudflare) in front for clients
-    stop_grace_period: 50s          # > shutdown.drain_delay_secs + shutdown.grace_secs
-    read_only: true
-    security_opt: [no-new-privileges:true]
-    cap_drop: [ALL]
-
-volumes:
-  pgdata:
+```bash
+cp .env.example .env && chmod 600 .env   # set POSTGRES_PASSWORD (openssl rand -hex 24)
+cp config.minimal.toml config.toml       # set the node's address, key and webhook secret
+chmod 644 config.toml                    # see below
+docker compose -f compose.prod.yaml up -d
+docker compose -f compose.prod.yaml ps   # both services: running (healthy)
 ```
 
-Put `POSTGRES_PASSWORD` (and `MSGPROXY_SECRET_KEY`, if used) in a `.env` file next to
-`compose.yaml`, readable by you only.
+| File | |
+|---|---|
+| `compose.prod.yaml` | PostgreSQL 17 with a volume, and msgproxy: restarted unless stopped, read-only, without capabilities, listening on `127.0.0.1:8080` of the host. Put TLS (nginx, Caddy, Cloudflare) in front for clients. |
+| `.env` | `POSTGRES_PASSWORD` (required). Optional: `MSGPROXY_VERSION` (an image version; default `latest`), `MSGPROXY_SECRET_KEY` (only for nodes added with `node add`), `MSGPROXY_BIND` (default `127.0.0.1:8080`). Not committed; keep it private. |
+| `config.toml` | From `config.minimal.toml` (one node, everything else by default) or `config.example.toml` (every setting). Not committed. |
 
 The image runs as a non-root user (uid 65532), so `config.toml` must be readable by it
 (`chmod 644`, or `640` with group 65532); otherwise the container stops at once with
 `Permission denied`. It contains node secrets: keep the host directory private.
 
-The image is built by CI on every change but not published anywhere: build it on the host
-(`docker build -t msgproxy:latest .`), or push it to your own registry and name it in `image:`.
-
 `msgproxy serve` applies pending migrations at start; `msgproxy migrate` does only that.
 Several instances can run against one database (the queue uses row locks).
+
+### The image
+
+`ghcr.io/rtlbd/msgproxy` is published by `.github/workflows/release.yml` for every release tag
+([Releasing](#releasing)): `:0.2.0` for the release, `:0.2` and `:latest` moving with it. Pin a
+version in `.env` (`MSGPROXY_VERSION=0.2.0`) to upgrade when you choose to:
+
+```bash
+docker compose -f compose.prod.yaml pull && docker compose -f compose.prod.yaml up -d
+```
+
+A package on ghcr.io starts out private. Either make it public (the package's settings on
+GitHub), or log the host in once with a token that may read packages:
+`docker login ghcr.io -u <user>` (a personal access token with `read:packages`).
+
+To run a build of your own instead of a published one:
+`docker build -t ghcr.io/rtlbd/msgproxy:latest .` on the host.
 
 ## First setup
 
 ```bash
-MP="docker compose exec msgproxy /usr/local/bin/msgproxy"
+MP="docker compose -f compose.prod.yaml exec msgproxy msgproxy"
 # A variable set in your shell does not reach the container. Where a command below is given
 # one (a node's API key, your name for the audit log), pass it with -e:
-#   docker compose exec -e MSGPROXY_OPERATOR=$USER -e MSGPROXY_NODE_API_KEY=… msgproxy \
-#     /usr/local/bin/msgproxy node add …
+#   docker compose -f compose.prod.yaml exec -e MSGPROXY_OPERATOR=$USER \
+#     -e MSGPROXY_NODE_API_KEY=… msgproxy msgproxy node add …
 
 $MP tenant create acme
 $MP key create --tenant acme --name billing-service     # prints mpk_… once
@@ -118,7 +111,7 @@ Other commands:
 Every command that changes something writes an audit record with the operator's name: the user
 who ran `sudo`, else the logged-in user. In a container there is often no such user: pass
 `--operator <name>` or set `MSGPROXY_OPERATOR`, for example
-`docker compose exec -e MSGPROXY_OPERATOR=$USER msgproxy …`.
+`docker compose -f compose.prod.yaml exec -e MSGPROXY_OPERATOR=$USER msgproxy …`.
 
 ## Plans: rate limits and quotas
 
@@ -254,10 +247,11 @@ Nodes in `config.toml` need a restart to change. A node can also be added while 
 export MSGPROXY_SECRET_KEY=$(openssl rand -hex 32)      # once; give it to every instance
 
 MSGPROXY_NODE_API_KEY=… $MP node add node-3 --base-url http://10.77.0.13:2785 --max-sessions 40
-# In Docker: the secret key is the service's (`MSGPROXY_SECRET_KEY` in compose.yaml's
-# `environment`, from `.env`), and the node's key is passed into the container:
-#   docker compose exec -e MSGPROXY_NODE_API_KEY=… msgproxy /usr/local/bin/msgproxy \
-#     node add node-3 --base-url http://10.77.0.13:2785 --max-sessions 40
+# In Docker: the secret key is the service's (`MSGPROXY_SECRET_KEY` in `.env`; run
+# `docker compose -f compose.prod.yaml up -d` after setting it), and the node's key is
+# passed into the container:
+#   docker compose -f compose.prod.yaml exec -e MSGPROXY_NODE_API_KEY=… msgproxy \
+#     msgproxy node add node-3 --base-url http://10.77.0.13:2785 --max-sessions 40
 $MP node list
 # NODE    SOURCE    IN USE  SESSIONS  CIRCUIT  …
 # node-1  config    yes     38/40     closed
@@ -602,6 +596,30 @@ If a start during an upgrade stops with `deadlock detected`, start again. A migr
 changes more than one table (`0013` and `0015` do) takes its locks while the instances still running
 take theirs, and PostgreSQL may end the migration to let them pass; nothing was changed, and
 the next start applies it.
+
+## Releasing
+
+A release is a tag `vX.Y.Z` on a commit of `main` whose `Cargo.toml` has that version:
+
+```bash
+# 1. Set the version: `version = "0.2.0"` in Cargo.toml, then `cargo check` (it updates
+#    Cargo.lock). Commit both, through a pull request as any change.
+# 2. Tag the merged commit and push the tag:
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+`.github/workflows/release.yml` then runs the whole CI for that commit and, only if it passes,
+builds the image, checks that it says `msgproxy 0.2.0`, and pushes it to ghcr.io as
+`ghcr.io/rtlbd/msgproxy:0.2.0`, `:0.2` and `:latest`.
+
+- The tag must be the version in `Cargo.toml`; a tag that is not stops before anything is built.
+- A pre-release (`v0.2.0-rc.1`, with `version = "0.2.0-rc.1"`) publishes only its own version:
+  `latest` and `0.2` stay where they are.
+- A published version is not replaced (the workflow refuses a version that is already on
+  ghcr.io): to fix a release, release the next version.
+- `.github/release-tags.sh` is what decides the names; run it by hand to see what a tag would
+  publish: `GITHUB_REF_NAME=v0.2.0 GITHUB_REPOSITORY=rtlbd/msgproxy .github/release-tags.sh`.
+- The image is built for `linux/amd64`.
 
 ## Development
 

@@ -18,6 +18,8 @@ on:
     # Weekly Monday 06:00 UTC: re-check dependencies against new RustSec advisories.
     - cron: "0 6 * * 1"
   workflow_dispatch:
+  # The release workflow runs all of this for a tag before it publishes anything.
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.ref }}

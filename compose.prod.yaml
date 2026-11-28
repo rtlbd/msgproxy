@@ -1,0 +1,59 @@
+# msgproxy and its PostgreSQL on one host.
+#
+#   cp .env.example .env                  # set POSTGRES_PASSWORD
+#   cp config.minimal.toml config.toml    # set the node's address, key and webhook secret
+#   chmod 644 config.toml                 # the container's user (uid 65532) must read it
+#   docker compose -f compose.prod.yaml up -d
+#
+# The image is published to ghcr.io for every release tag (.github/workflows/release.yml).
+# To run a build of your own instead:
+#   docker build -t ghcr.io/rtlbd/msgproxy:latest .
+#
+# The admin CLI runs in the container:
+#   docker compose -f compose.prod.yaml exec msgproxy msgproxy tenant create acme
+#
+# docs/operations.md has the rest.
+name: msgproxy
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: msgproxy
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: msgproxy
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U msgproxy -d msgproxy"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  msgproxy:
+    image: ghcr.io/rtlbd/msgproxy:${MSGPROXY_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      MSGPROXY_DATABASE_URL: postgres://msgproxy:${POSTGRES_PASSWORD}@postgres:5432/msgproxy
+      # Only for nodes added at runtime (`msgproxy node add`).
+      MSGPROXY_SECRET_KEY: ${MSGPROXY_SECRET_KEY:-}
+    volumes:
+      - ./config.toml:/etc/msgproxy/config.toml:ro
+    ports:
+      # Loopback only: put TLS (nginx, Caddy, Cloudflare) in front for clients.
+      - "${MSGPROXY_BIND:-127.0.0.1:8080}:8080"
+    # Longer than shutdown.drain_delay_secs + shutdown.grace_secs, so sends in flight finish.
+    stop_grace_period: 50s
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    logging: *logging
+
+volumes:
+  pgdata:
