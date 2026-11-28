@@ -424,14 +424,16 @@ Upgrading from the first release (migration `0001` only) to this one:
   is off, and session recovery only acts after a node outage.
 - The old and the new version can serve side by side during the switch.
 
-From this release on, a database that a newer version has migrated further is accepted, because
-migrations only ever add. An old instance can therefore restart in the middle of a rolling
-upgrade, and a release can be rolled back without restoring the database. (The very first
-release did not have this: once the database is migrated it cannot be started again.)
-
 Upgrading to the release with inbound messages, webhook registration and metrics (migrations
 `0009`–`0012`):
 
+- This is the first release that accepts a database which a newer version has migrated further
+  (migrations only ever add). From here on an old instance can restart in the middle of a
+  rolling upgrade, and a release can be rolled back without restoring the database.
+- The releases before it (migrations up to `0008`) do not have this. An instance of them that is
+  already running keeps serving during the switch, but once the database is migrated it cannot
+  be **started** again: it stops with `migration … was previously applied but is missing in the
+  resolved migrations`. Going back across this upgrade means restoring the backup.
 - `0010` and `0011` drop two indexes on `messages` (`CONCURRENTLY`, no lock) that the tenant-wise
   ones replaced.
 - A tenant endpoint that takes **all** event types (the default) now also gets
