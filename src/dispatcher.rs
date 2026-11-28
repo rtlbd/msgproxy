@@ -1,0 +1,338 @@
+//! Dispatcher: claims due messages, routes each to a session, sends it and applies the outcome.
+//! The rules are in `docs/architecture.md#delivery-semantics`.
+
+use std::time::Duration;
+
+use time::OffsetDateTime;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::health::{self, Assessment};
+use crate::openwa::SendOutcome;
+use crate::phone;
+use crate::router::{self, Candidate};
+use crate::state::AppState;
+use crate::store::{self, Attempt, Claimed, FinalStatus, SessionRow};
+
+/// Health of a session row, including whether its node is configured in this process.
+pub fn assess_session(state: &AppState, row: &SessionRow, now: OffsetDateTime) -> Assessment {
+    let inputs = health::HealthInputs {
+        status: row.status.clone(),
+        engine_loaded: row.engine_loaded,
+        last_seen_at: row.last_seen_at,
+        last_active_at: row.last_active_at,
+        restriction_kind: row.restriction_kind.clone(),
+        restriction_expires_at: row.restriction_expires_at,
+        cooldown_until: row.cooldown_until,
+        consecutive_failures: row.consecutive_failures,
+        sent_last_minute: row.sent_last_minute,
+        sent_last_day: row.sent_last_day,
+    };
+    let mut assessment = health::assess(&inputs, &state.policy, now);
+    if !state.nodes.contains_key(&row.node) {
+        assessment.eligible = false;
+        assessment.score = 0;
+        assessment.reasons.push("node_not_configured".to_owned());
+    }
+    assessment
+}
+
+/// Delay before the `attempt`-th retry (1-based): `retry_base_ms × 2^(attempt − 1)`, capped.
+pub fn retry_delay(config: &Config, attempt: i32) -> Duration {
+    let d = &config.dispatcher;
+    let exponent = u32::try_from(attempt.saturating_sub(1).clamp(0, 30)).unwrap_or(30);
+    let ms = d.retry_base_ms.saturating_mul(1u64 << exponent);
+    Duration::from_millis(ms.min(d.retry_max_secs.saturating_mul(1000)))
+}
+
+/// How long a message waits when no session can take it: new health information arrives with
+/// the next poll.
+fn wait_for_session(config: &Config) -> Duration {
+    Duration::from_secs(
+        config
+            .health
+            .poll_interval_secs
+            .min(config.dispatcher.retry_max_secs),
+    )
+}
+
+fn after(now: OffsetDateTime, d: Duration) -> OffsetDateTime {
+    now + time::Duration::try_from(d).unwrap_or(time::Duration::MAX)
+}
+
+/// Claims one batch and processes it concurrently. Returns how many messages were claimed.
+pub async fn dispatch_once(state: &AppState) -> anyhow::Result<usize> {
+    let now = OffsetDateTime::now_utc();
+    let lease_until = after(now, Duration::from_secs(state.config.dispatcher.lease_secs));
+    let batch = store::claim_messages(
+        &state.db,
+        now,
+        lease_until,
+        state.config.dispatcher.batch_size,
+    )
+    .await?;
+    let claimed = batch.len();
+    let mut tasks = JoinSet::new();
+    for message in batch {
+        let state = state.clone();
+        tasks.spawn(async move {
+            let id = message.id;
+            if let Err(e) = process(&state, message).await {
+                // The lease runs out and the message is retried; the pin rules keep it safe.
+                tracing::error!(message_id = %id, error = %format!("{e:#}"), "processing failed");
+            }
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(e) = joined {
+            tracing::error!(error = %e, "dispatcher task panicked");
+        }
+    }
+    Ok(claimed)
+}
+
+/// Runs one dispatcher worker until cancelled.
+pub async fn run_worker(state: AppState, cancel: CancellationToken, worker: usize) {
+    let idle = Duration::from_millis(state.config.dispatcher.idle_poll_ms);
+    tracing::debug!(worker, "dispatcher worker started");
+    while !cancel.is_cancelled() {
+        let pause = match dispatch_once(&state).await {
+            Ok(0) => Some(idle),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::error!(worker, error = %format!("{e:#}"), "claiming messages failed");
+                Some(idle)
+            }
+        };
+        if let Some(pause) = pause {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                () = tokio::time::sleep(pause) => {}
+            }
+        }
+    }
+    tracing::debug!(worker, "dispatcher worker stopped");
+}
+
+/// Processes one claimed message.
+pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
+    let db = &state.db;
+    let config = &state.config;
+    let now = OffsetDateTime::now_utc();
+
+    // Taken over from a worker whose lease expired after it chose a session: that worker may
+    // have called the node, so only that session may be retried.
+    let pinned = m.pinned || (m.prev_status == "sending" && m.session_id.is_some());
+
+    if now >= m.expires_at {
+        let (status, error) = if pinned {
+            (
+                FinalStatus::Unknown,
+                "expired: the last attempt may have been sent",
+            )
+        } else {
+            (FinalStatus::Failed, "expired")
+        };
+        store::finish(db, &m, status, error, now).await?;
+        return Ok(());
+    }
+    if !pinned && m.attempts >= config.dispatcher.max_attempts {
+        store::finish(db, &m, FinalStatus::Failed, "too_many_attempts", now).await?;
+        return Ok(());
+    }
+
+    // Candidates, in the order of docs/architecture.md#routing.
+    let fixed = if pinned {
+        m.session_id
+    } else {
+        m.requested_session_id
+    };
+    let rows = match fixed {
+        Some(id) => store::tenant_session(db, now, m.tenant_id, id)
+            .await?
+            .into_iter()
+            .collect(),
+        None => store::pool_sessions(db, now, m.tenant_id, &m.pool).await?,
+    };
+    let candidates: Vec<Candidate> = rows
+        .iter()
+        .map(|row| Candidate {
+            id: row.id,
+            assessment: assess_session(state, row, now),
+            sent_last_minute: row.sent_last_minute,
+            last_used_at: row.last_used_at,
+        })
+        .collect();
+    let sticky = match fixed {
+        Some(_) => None,
+        None => store::sticky_session(db, m.tenant_id, &m.recipient).await?,
+    };
+    let Some(choice) = router::choose(&candidates, sticky) else {
+        let error = if pinned {
+            "waiting for the session of an uncertain attempt"
+        } else {
+            "no_healthy_session"
+        };
+        let next = after(now, wait_for_session(config));
+        store::requeue(db, &m, next, pinned, error, now).await?;
+        return Ok(());
+    };
+    let session = rows
+        .into_iter()
+        .find(|r| r.id == choice.session_id())
+        .expect("router chose one of the candidates");
+    let client = state
+        .nodes
+        .get(&session.node)
+        .expect("eligible sessions have a configured node");
+
+    if !store::begin_attempt(db, &m, session.id, pinned, now).await? {
+        tracing::warn!(message_id = %m.id, "lease lost before sending; another worker owns it");
+        return Ok(());
+    }
+    store::touch_session_used(db, session.id, now).await?;
+    let attempt = m.attempts + 1;
+
+    let started_at = OffsetDateTime::now_utc();
+    let idempotency_key = format!("mp-{}", m.id);
+    let mut result = client
+        .send_text(
+            &session.remote_id,
+            &phone::chat_id(&m.recipient),
+            &m.body,
+            &idempotency_key,
+        )
+        .await;
+    if let SendOutcome::CheckEngine { detail } = &result.outcome {
+        // A 400 with no engine on the node cannot have reached WhatsApp. With an engine, it was
+        // refused. If the node cannot say, stay on this session.
+        let checked = client.get_session(&session.remote_id).await;
+        if let Ok(remote) = &checked {
+            // Fresh state from the node: record it now rather than at the next poll.
+            store::upsert_remote_session(db, &session.node, remote, OffsetDateTime::now_utc())
+                .await?;
+        }
+        result.outcome = match checked {
+            Ok(remote) if !remote.engine_loaded => SendOutcome::NotSent {
+                detail: format!("{detail} (session has no engine)"),
+                retry_after: None,
+            },
+            Ok(_) => SendOutcome::Rejected {
+                detail: detail.clone(),
+            },
+            Err(e) => SendOutcome::Ambiguous {
+                detail: format!("{detail} (engine state unknown: {e})"),
+                retry_after: None,
+                blame_session: true,
+            },
+        };
+    }
+    let finished_at = OffsetDateTime::now_utc();
+
+    let (label, detail) = match &result.outcome {
+        SendOutcome::Sent { .. } => ("sent", None),
+        SendOutcome::NotSent { detail, .. } => ("not_sent", Some(detail.as_str())),
+        SendOutcome::Rejected { detail } => ("rejected", Some(detail.as_str())),
+        SendOutcome::Ambiguous { detail, .. } => ("ambiguous", Some(detail.as_str())),
+        SendOutcome::Unknown { detail } => ("unknown", Some(detail.as_str())),
+        SendOutcome::CheckEngine { .. } => unreachable!("resolved above"),
+    };
+    store::insert_attempt(
+        db,
+        &Attempt {
+            message_id: m.id,
+            session_id: session.id,
+            started_at,
+            finished_at,
+            outcome: label,
+            http_status: result.http_status,
+            detail,
+        },
+    )
+    .await?;
+
+    let now = finished_at;
+    let applied = match result.outcome {
+        SendOutcome::Sent {
+            provider_message_id,
+        } => {
+            let applied = store::mark_sent(db, &m, provider_message_id.as_deref(), now).await?;
+            store::record_session_success(db, session.id, now).await?;
+            store::bind_contact(db, m.tenant_id, &m.recipient, session.id, now).await?;
+            applied
+        }
+        SendOutcome::NotSent {
+            detail,
+            retry_after,
+        } => {
+            let cooldown = blame(state, session.id, retry_after, now).await?;
+            let (next, keep_pin) = if pinned {
+                // An earlier attempt is still uncertain: never leave this session.
+                (after(now, cooldown.max(retry_delay(config, attempt))), true)
+            } else if m.requested_session_id.is_some() {
+                (after(now, cooldown), false)
+            } else {
+                // Nothing was sent: route again now; the cooldown keeps this session out.
+                (now, false)
+            };
+            store::requeue(db, &m, next, keep_pin, &detail, now).await?
+        }
+        SendOutcome::Rejected { detail } => {
+            store::finish(db, &m, FinalStatus::Failed, &detail, now).await?
+        }
+        SendOutcome::Ambiguous {
+            detail,
+            retry_after,
+            blame_session,
+        } => {
+            if blame_session {
+                blame(state, session.id, retry_after, now).await?;
+            }
+            let delay = retry_delay(config, attempt).max(retry_after.unwrap_or_default());
+            store::requeue(db, &m, after(now, delay), true, &detail, now).await?
+        }
+        SendOutcome::Unknown { detail } => {
+            store::finish(db, &m, FinalStatus::Unknown, &detail, now).await?
+        }
+        SendOutcome::CheckEngine { .. } => unreachable!("resolved above"),
+    };
+    if !applied {
+        tracing::warn!(message_id = %m.id, "lease lost while sending; the new holder retries the same session");
+    }
+    tracing::debug!(message_id = %m.id, session = %session.id, outcome = label, "attempt finished");
+    Ok(())
+}
+
+/// Counts a failure against the session and starts its cooldown. Returns the cooldown.
+async fn blame(
+    state: &AppState,
+    session_id: Uuid,
+    retry_after: Option<Duration>,
+    now: OffsetDateTime,
+) -> anyhow::Result<Duration> {
+    let failures = store::record_session_failure(&state.db, session_id, now).await?;
+    let at_least = retry_after.and_then(|d| time::Duration::try_from(d).ok());
+    let cooldown = health::cooldown(&state.config.health, failures, at_least);
+    store::extend_cooldown(&state.db, session_id, now + cooldown).await?;
+    Ok(Duration::try_from(cooldown).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_doubles_and_caps() {
+        let mut config = Config::parse("database_url = \"postgres://x\"").unwrap();
+        config.dispatcher.retry_base_ms = 1_000;
+        config.dispatcher.retry_max_secs = 60;
+        assert_eq!(retry_delay(&config, 1), Duration::from_secs(1));
+        assert_eq!(retry_delay(&config, 2), Duration::from_secs(2));
+        assert_eq!(retry_delay(&config, 6), Duration::from_secs(32));
+        assert_eq!(retry_delay(&config, 7), Duration::from_secs(60));
+        assert_eq!(retry_delay(&config, 1_000), Duration::from_secs(60));
+        assert_eq!(retry_delay(&config, 0), Duration::from_secs(1));
+    }
+}

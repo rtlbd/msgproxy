@@ -1,0 +1,38 @@
+# msgproxy configuration. Copy to /etc/msgproxy/config.toml (mode 600: it holds node secrets).
+# Every key is documented in docs/operations.md#configuration. Values below are the defaults
+# unless marked REQUIRED.
+
+listen = "0.0.0.0:8080"
+
+# REQUIRED, or set MSGPROXY_DATABASE_URL (which wins).
+database_url = "postgres://msgproxy:change-me@localhost:5432/msgproxy"
+
+[dispatcher]
+workers = 4
+batch_size = 16
+idle_poll_ms = 500
+lease_secs = 60
+retry_base_ms = 1000
+retry_max_secs = 60
+max_attempts = 10
+
+[health]
+poll_interval_secs = 10
+stale_after_secs = 60
+cooldown_base_secs = 30
+cooldown_max_secs = 900
+# 0 disables the rule. Otherwise a session whose OpenWA lastActive is older is not used.
+max_idle_secs = 0
+
+[limits]
+per_session_per_minute = 20
+per_session_per_day = 1000
+message_ttl_secs = 3600
+
+# One block per wa-gateway node. REQUIRED to send anything.
+[[nodes]]
+name = "node-1"                          # stable id; sessions are keyed by it
+base_url = "https://wa-node-1.internal"  # without /api
+api_key = "change-me"                    # OpenWA operator (or admin) key
+webhook_secret = "change-me-to-32-random-hex-chars"  # same secret as the node's webhooks
+timeout_secs = 30

@@ -1,0 +1,5 @@
+# The toolchain CI and the Dockerfile build with. Bump with `rustup check` when a new stable ships.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

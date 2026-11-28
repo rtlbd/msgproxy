@@ -1,0 +1,55 @@
+---
+name: add-migration
+description: Change msgproxy's PostgreSQL schema safely - add a migration, update store.rs queries and tests. Use whenever a table, column, index or constraint is added, changed or removed, or when a feature needs new stored state.
+---
+
+# Add a database migration
+
+Migrations live in `migrations/` and are embedded in the binary (`sqlx::migrate!` in
+`src/lib.rs`). `msgproxy serve` applies pending ones at start, on every instance; sqlx takes an
+advisory lock so only one instance runs them.
+
+## Rules
+
+1. **Never edit a migration that has reached `main`.** sqlx checksums applied migrations and
+   refuses to start when one changed. Add a new file instead.
+2. **Name**: the next number, zero-padded, and a short description:
+   `migrations/0002_tenant_webhooks.sql`. Look at `ls migrations/` for the next number.
+3. **Forward-only and safe to run under traffic.** Several instances may be serving.
+   - New columns: nullable, or `NOT NULL DEFAULT <constant>`.
+   - Large tables: `CREATE INDEX CONCURRENTLY` cannot run in a transaction. Put it in its own
+     migration file whose first line is `-- no-transaction`.
+   - Dropping a column: first ship code that no longer reads it, then drop it in a later release.
+4. **Tenant ownership.** Every table that holds customer data gets
+   `tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE CASCADE` (or is reachable only
+   through such a table), and its queries filter by tenant.
+5. **Timestamps** are `timestamptz`. Queries take `now` as a bind parameter from Rust
+   (`OffsetDateTime::now_utc()`); do not use the database `now()` in decisions, so one `now`
+   governs a whole decision (`src/store.rs` header).
+6. **Constraints over code**: `CHECK` for enumerations (see `messages.status`), `UNIQUE` for what
+   must be unique. The application still validates first, to return a clean `422`.
+
+## Steps
+
+1. Write the migration.
+2. Update the SQL in `src/store.rs` and the `FromRow` structs it returns. Keep every statement in
+   `store.rs`.
+3. Document new tables or columns in `docs/architecture.md#data-model`.
+4. Test: `#[sqlx::test]` applies all migrations to a fresh database per test, so
+   `cargo test --test flows` proves the migration applies cleanly. Add a test that exercises the
+   new state.
+5. Check that an existing database upgrades too: create the old schema from `main` in a worktree
+   (a plain `git stash` would leave the new, untracked migration in place), then migrate it from
+   your branch:
+
+   ```bash
+   REPO=$PWD
+   git worktree add /tmp/msgproxy-main main
+   (cd /tmp/msgproxy-main && cargo run -- --config "$REPO/config.toml" migrate)  # old schema
+   cargo run -- --config config.toml migrate                                     # + new migration
+   git worktree remove /tmp/msgproxy-main
+   ```
+
+   Both commands must use the same `database_url` (or `MSGPROXY_DATABASE_URL`).
+
+6. Run the `check` skill.
