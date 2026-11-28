@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -16,14 +16,18 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use crate::auth::Tenant;
+use crate::audit::Record;
+use crate::auth::{self, RequestContext, Tenant};
 use crate::config::{self, MAX_MESSAGE_TTL_SECS, MIN_MESSAGE_TTL_SECS};
 use crate::dispatcher::assess_session;
 use crate::error::ApiError;
 use crate::health::secs;
 use crate::state::AppState;
-use crate::store::{self, Inserted, MessageView, NewMessage};
-use crate::{hooks, phone};
+use crate::store::{
+    self, AcceptLimits, Acceptance, Accepted, AuditFilter, AuditRow, DeliveryRow, EndpointRow,
+    EventFilter, EventRow, MessageView, NewMessage, QuotaPeriod, ReplayFilter,
+};
+use crate::{events, hooks, phone, quota, webhooks};
 
 /// Largest request body accepted.
 pub const BODY_LIMIT: usize = 64 * 1024;
@@ -32,19 +36,47 @@ pub const TEXT_MAX_CHARS: usize = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_POOL: &str = "default";
 
+/// Most records or events one page returns, and how many when `limit` is not given.
+const PAGE_MAX: i64 = 100;
+const PAGE_DEFAULT: i64 = 50;
+/// Most events one `POST /v1/events/replay` schedules.
+const REPLAY_MAX: i64 = 1000;
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
+    // Every tenant route goes through `authenticate`: the API key, then the plan's rate limit.
+    let tenant_routes = Router::new()
         .route("/v1/messages", post(send_message))
         .route("/v1/messages/{id}", get(get_message))
         .route("/v1/sessions", get(list_sessions))
+        .route("/v1/usage", get(get_usage))
+        .route(
+            "/v1/webhook",
+            get(get_webhook).put(put_webhook).delete(delete_webhook),
+        )
+        .route("/v1/webhook/secret", post(rotate_webhook_secret))
+        .route("/v1/events", get(list_events))
+        .route("/v1/events/replay", post(replay_events))
+        .route("/v1/events/{id}", get(get_event))
+        .route("/v1/events/{id}/replay", post(replay_event))
+        .route("/v1/audit-logs", get(list_audit_logs))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::authenticate,
+        ));
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/v1/hooks/openwa/{node}", post(hooks::openwa_webhook))
+        .merge(tenant_routes)
         .fallback(|| async { ApiError::NotFound("no such route") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,
             REQUEST_TIMEOUT,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::request_context,
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -55,6 +87,10 @@ async fn healthz() -> &'static str {
 }
 
 async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    // Shutting down: tell load balancers to stop sending requests here.
+    if state.is_draining() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining");
+    }
     match sqlx::query("SELECT 1").execute(&state.db).await {
         Ok(_) => (StatusCode::OK, "ok"),
         Err(e) => {
@@ -79,7 +115,7 @@ pub struct SendRequest {
     pub ttl_seconds: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MessageResponse {
     pub id: Uuid,
     pub status: String,
@@ -100,7 +136,7 @@ pub struct MessageResponse {
     pub expires_at: OffsetDateTime,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SessionRef {
     pub id: Uuid,
     pub phone: Option<String>,
@@ -147,12 +183,16 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     Ok(Some(key.to_owned()))
 }
 
+/// Set on a `200` that returns an existing message instead of queueing a new one.
+const REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");
+
 async fn send_message(
     State(state): State<AppState>,
     tenant: Tenant,
+    ctx: RequestContext,
     headers: HeaderMap,
     body: Result<Json<SendRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<MessageResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
     let key = idempotency_key(&headers)?;
 
@@ -206,7 +246,7 @@ async fn send_message(
         ));
     }
 
-    // What makes two requests "the same" for the Idempotency-Key.
+    // What makes two requests "the same" for the Idempotency-Key and the duplicate window.
     let canonical = json!({
         "to": recipient,
         "text": req.text,
@@ -216,35 +256,89 @@ async fn send_message(
     });
     let request_hash = Sha256::digest(serde_json::to_vec(&canonical).map_err(anyhow::Error::from)?);
 
-    let inserted = store::insert_message(
+    let id = Uuid::new_v4();
+    let message_id = id.to_string();
+    let ip = ctx.ip_text();
+    let dedupe_window = state.config.limits.dedupe_window_secs;
+    let accepted = store::accept_message(
         &state.db,
-        &NewMessage {
-            id: Uuid::new_v4(),
-            tenant_id: tenant.tenant_id,
-            api_key_id: tenant.api_key_id,
-            idempotency_key: key.as_deref(),
-            request_hash: &request_hash,
-            recipient: &recipient,
-            body: &req.text,
-            pool,
-            requested_session_id: req.session,
-            now,
-            expires_at: now + secs(ttl),
+        &Acceptance {
+            message: &NewMessage {
+                id,
+                tenant_id: tenant.tenant_id,
+                api_key_id: tenant.api_key_id,
+                idempotency_key: key.as_deref(),
+                request_hash: &request_hash,
+                recipient: &recipient,
+                body: &req.text,
+                pool,
+                requested_session_id: req.session,
+                now,
+                expires_at: now + secs(ttl),
+            },
+            limits: AcceptLimits {
+                messages_per_day: tenant.plan.messages_per_day,
+                messages_per_month: tenant.plan.messages_per_month,
+                max_queued: tenant.plan.max_queued,
+            },
+            day: quota::day_start(now),
+            month: quota::month_start(now),
+            dedupe_after: (dedupe_window > 0).then(|| now - secs(dedupe_window)),
+            audit: &store::AuditEntry {
+                at: now,
+                tenant_id: Some(tenant.tenant_id),
+                actor_type: "api_key",
+                actor_id: Some(&tenant.api_key_id.to_string()),
+                actor_name: Some(&tenant.key_prefix),
+                action: "message.create",
+                target_type: Some("message"),
+                target_id: Some(&message_id),
+                // Who it went to and how it was routed; never the text.
+                detail: &json!({
+                    "to": recipient,
+                    "pool": pool,
+                    "session": req.session,
+                    "idempotency_key": key,
+                }),
+                ip: ip.as_deref(),
+                request_id: Some(&ctx.request_id),
+            },
         },
     )
     .await?;
-    let (id, status) = match inserted {
-        Inserted::New(id) => (id, StatusCode::ACCEPTED),
-        Inserted::Existing {
+    let (id, status) = match accepted {
+        Accepted::New(id) => (id, StatusCode::ACCEPTED),
+        Accepted::Replayed {
             id,
             request_hash: h,
         } if h == request_hash.as_slice() => (id, StatusCode::OK),
-        Inserted::Existing { .. } => return Err(ApiError::IdempotencyKeyReused),
+        Accepted::Replayed { .. } => return Err(ApiError::IdempotencyKeyReused),
+        Accepted::Duplicate(id) => (id, StatusCode::OK),
+        Accepted::QuotaExceeded { period, limit } => {
+            let left = quota::resets_at(period, now) - now;
+            tracing::info!(tenant_id = %tenant.tenant_id, period = period.as_str(), limit,
+                "message refused: quota used up");
+            return Err(ApiError::QuotaExceeded {
+                period: period.as_str(),
+                limit,
+                retry_after: u64::try_from(left.whole_seconds()).unwrap_or(0) + 1,
+            });
+        }
+        Accepted::QueueFull { limit } => {
+            tracing::info!(tenant_id = %tenant.tenant_id, limit, "message refused: queue full");
+            return Err(ApiError::QueueFull { limit });
+        }
     };
     let view = store::message_view(&state.db, tenant.tenant_id, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("message {id} vanished after insert"))?;
-    Ok((status, Json(view.into())))
+    let mut response = (status, Json(MessageResponse::from(view))).into_response();
+    if status == StatusCode::OK {
+        response
+            .headers_mut()
+            .insert(REPLAYED, HeaderValue::from_static("true"));
+    }
+    Ok(response)
 }
 
 async fn get_message(
@@ -276,6 +370,8 @@ pub struct SessionResponse {
     pub eligible: bool,
     pub score: u8,
     pub reasons: Vec<String>,
+    /// msgproxy is starting the session again after its node came back.
+    pub recovering: bool,
     pub consecutive_failures: i32,
     pub sent_last_minute: i64,
     pub sent_last_day: i64,
@@ -311,6 +407,7 @@ async fn list_sessions(
                 eligible: a.eligible,
                 score: a.score,
                 reasons: a.reasons,
+                recovering: row.recovery_started_at.is_some(),
                 consecutive_failures: row.consecutive_failures,
                 sent_last_minute: row.sent_last_minute,
                 sent_last_day: row.sent_last_day,
@@ -322,4 +419,731 @@ async fn list_sessions(
         })
         .collect();
     Ok(Json(json!({ "sessions": sessions })))
+}
+
+// ---- usage and limits --------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+struct QuotaUsage {
+    used: i64,
+    /// `null`: the plan has no limit for this period.
+    limit: Option<i64>,
+    #[serde(with = "time::serde::rfc3339")]
+    resets_at: OffsetDateTime,
+}
+
+async fn get_usage(
+    State(state): State<AppState>,
+    tenant: Tenant,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let (day, month) = store::usage_counts(
+        &state.db,
+        tenant.tenant_id,
+        quota::day_start(now),
+        quota::month_start(now),
+    )
+    .await?;
+    let waiting = store::waiting_count(&state.db, tenant.tenant_id).await?;
+    let plan = &tenant.plan;
+    Ok(Json(json!({
+        "plan": plan.name,
+        "rate_limit": tenant.rate().map(|r| json!({
+            "requests_per_minute": r.per_minute,
+            "burst": r.burst,
+        })),
+        "messages": {
+            "day": QuotaUsage {
+                used: day,
+                limit: plan.messages_per_day,
+                resets_at: quota::resets_at(QuotaPeriod::Day, now),
+            },
+            "month": QuotaUsage {
+                used: month,
+                limit: plan.messages_per_month,
+                resets_at: quota::resets_at(QuotaPeriod::Month, now),
+            },
+        },
+        "queue": { "waiting": waiting, "limit": plan.max_queued },
+    })))
+}
+
+// ---- webhook endpoint --------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct WebhookResponse {
+    pub url: String,
+    /// Event types sent; empty means all.
+    pub events: Vec<String>,
+    pub enabled: bool,
+    pub consecutive_failures: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub paused_until: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_success_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_failure_at: Option<OffsetDateTime>,
+    pub last_error: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    /// Only in the answer that creates the endpoint or rotates its secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+}
+
+impl WebhookResponse {
+    fn new(row: EndpointRow, now: OffsetDateTime, secret: Option<String>) -> Self {
+        Self {
+            url: row.url,
+            events: row.events,
+            enabled: row.enabled,
+            consecutive_failures: row.consecutive_failures,
+            paused_until: row.paused_until.filter(|until| *until > now),
+            last_success_at: row.last_success_at,
+            last_failure_at: row.last_failure_at,
+            last_error: row.last_error,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            secret,
+        }
+    }
+}
+
+async fn get_webhook(
+    State(state): State<AppState>,
+    tenant: Tenant,
+) -> Result<Json<WebhookResponse>, ApiError> {
+    let row = store::endpoint(&state.db, tenant.tenant_id)
+        .await?
+        .ok_or(ApiError::NotFound("no webhook endpoint is configured"))?;
+    Ok(Json(WebhookResponse::new(
+        row,
+        OffsetDateTime::now_utc(),
+        None,
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookRequest {
+    pub url: String,
+    #[serde(default)]
+    pub events: Option<Vec<String>>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// The event types of a request, checked, sorted and without repeats. None given: all.
+pub fn checked_event_types(given: Option<Vec<String>>) -> Result<Vec<String>, ApiError> {
+    let mut types = given.unwrap_or_default();
+    if let Some(unknown) = types.iter().find(|t| !events::TYPES.contains(&t.as_str())) {
+        return Err(ApiError::invalid(
+            "invalid_events",
+            format!(
+                "unknown event type {unknown:?}; the types are {}",
+                events::TYPES.join(", ")
+            ),
+        ));
+    }
+    types.sort();
+    types.dedup();
+    Ok(types)
+}
+
+async fn put_webhook(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    ctx: RequestContext,
+    body: Result<Json<WebhookRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<WebhookResponse>), ApiError> {
+    let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
+    let url = webhooks::validate_url(&req.url, &state.config.webhooks)
+        .map_err(|reason| ApiError::invalid("invalid_url", reason))?;
+    let types = checked_event_types(req.events)?;
+    let enabled = req.enabled.unwrap_or(true);
+
+    let now = OffsetDateTime::now_utc();
+    let secret = webhooks::generate_secret();
+    let mut tx = state.db.begin().await?;
+    let (row, created) = store::put_endpoint(
+        &mut tx,
+        tenant.tenant_id,
+        url.as_str(),
+        &types,
+        enabled,
+        &secret,
+        now,
+    )
+    .await?;
+    Record {
+        actor: &tenant.actor(),
+        tenant_id: Some(tenant.tenant_id),
+        action: "webhook.set",
+        target: Some(("webhook", url.as_str())),
+        detail: json!({ "events": types, "enabled": enabled, "created": created }),
+        ip: ctx.ip_text().as_deref(),
+        request_id: Some(&ctx.request_id),
+        at: now,
+    }
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(WebhookResponse::new(row, now, created.then_some(secret))),
+    ))
+}
+
+async fn rotate_webhook_secret(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    ctx: RequestContext,
+) -> Result<Json<WebhookResponse>, ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let secret = webhooks::generate_secret();
+    let mut tx = state.db.begin().await?;
+    if !store::rotate_endpoint_secret(&mut *tx, tenant.tenant_id, &secret, now).await? {
+        return Err(ApiError::NotFound("no webhook endpoint is configured"));
+    }
+    let row = store::endpoint(&mut *tx, tenant.tenant_id)
+        .await?
+        .ok_or(ApiError::NotFound("no webhook endpoint is configured"))?;
+    Record {
+        actor: &tenant.actor(),
+        tenant_id: Some(tenant.tenant_id),
+        action: "webhook.rotate_secret",
+        target: Some(("webhook", &row.url)),
+        detail: json!({}),
+        ip: ctx.ip_text().as_deref(),
+        request_id: Some(&ctx.request_id),
+        at: now,
+    }
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(WebhookResponse::new(row, now, Some(secret))))
+}
+
+async fn delete_webhook(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    ctx: RequestContext,
+) -> Result<StatusCode, ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    if !store::delete_endpoint(&mut tx, tenant.tenant_id, now).await? {
+        return Err(ApiError::NotFound("no webhook endpoint is configured"));
+    }
+    Record {
+        actor: &tenant.actor(),
+        tenant_id: Some(tenant.tenant_id),
+        action: "webhook.delete",
+        target: None,
+        detail: json!({}),
+        ip: ctx.ip_text().as_deref(),
+        request_id: Some(&ctx.request_id),
+        at: now,
+    }
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- events and replay -------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct EventResponse {
+    pub id: Uuid,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub status: String,
+    pub message_id: Option<Uuid>,
+    /// Deliveries tried since the event was created or last replayed.
+    pub attempts: i32,
+    pub replays: i32,
+    /// When the next delivery is due; only while `pending`.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub next_attempt_at: Option<OffsetDateTime>,
+    pub last_http_status: Option<i32>,
+    pub last_error: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub delivered_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    /// The body sent to the endpoint. Not in lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+    /// The delivery log, oldest first. Not in lists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deliveries: Option<Vec<DeliveryResponse>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeliveryResponse {
+    pub attempt: i32,
+    /// 0 for the original delivery, n for the n-th replay.
+    pub replay: i32,
+    pub success: bool,
+    pub http_status: Option<i32>,
+    pub error: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
+}
+
+impl From<DeliveryRow> for DeliveryResponse {
+    fn from(d: DeliveryRow) -> Self {
+        Self {
+            attempt: d.attempt,
+            replay: d.replay,
+            success: d.success,
+            http_status: d.http_status,
+            error: d.error,
+            started_at: d.started_at,
+            finished_at: d.finished_at,
+        }
+    }
+}
+
+impl EventResponse {
+    fn new(row: EventRow, full: Option<Vec<DeliveryRow>>) -> Self {
+        let pending = row.status == "pending";
+        let (payload, deliveries) = match full {
+            Some(log) => (
+                Some(row.payload.0),
+                Some(log.into_iter().map(Into::into).collect()),
+            ),
+            None => (None, None),
+        };
+        Self {
+            id: row.id,
+            kind: row.kind,
+            status: row.status,
+            message_id: row.message_id,
+            attempts: row.attempts,
+            replays: row.replays,
+            next_attempt_at: pending.then_some(row.next_attempt_at),
+            last_http_status: row.last_http_status,
+            last_error: row.last_error,
+            delivered_at: row.delivered_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            payload,
+            deliveries,
+        }
+    }
+}
+
+const EVENT_STATUSES: [&str; 5] = ["pending", "delivering", "delivered", "failed", "skipped"];
+
+fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
+    match limit {
+        None => Ok(PAGE_DEFAULT),
+        Some(n) if (1..=PAGE_MAX).contains(&n) => Ok(n),
+        Some(_) => Err(ApiError::invalid(
+            "invalid_query",
+            format!("`limit` must be 1..={PAGE_MAX}"),
+        )),
+    }
+}
+
+fn bad_query(e: &QueryRejection) -> ApiError {
+    ApiError::invalid("invalid_query", e.body_text())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsQuery {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<Uuid>,
+    /// The `id` of the last event of the previous page.
+    #[serde(default)]
+    pub before: Option<Uuid>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+async fn list_events(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    query: Result<Query<EventsQuery>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Query(q) = query.map_err(|e| bad_query(&e))?;
+    let limit = page_limit(q.limit)?;
+    if let Some(status) = &q.status
+        && !EVENT_STATUSES.contains(&status.as_str())
+    {
+        return Err(ApiError::invalid(
+            "invalid_query",
+            format!("`status` must be one of {}", EVENT_STATUSES.join(", ")),
+        ));
+    }
+    if let Some(kind) = &q.kind
+        && !events::TYPES.contains(&kind.as_str())
+    {
+        return Err(ApiError::invalid(
+            "invalid_query",
+            format!("`type` must be one of {}", events::TYPES.join(", ")),
+        ));
+    }
+    let before = match q.before {
+        None => None,
+        Some(id) => {
+            let cursor = store::event(&state.db, tenant.tenant_id, id)
+                .await?
+                .ok_or_else(|| ApiError::invalid("invalid_query", "`before` is not an event"))?;
+            Some((cursor.created_at, cursor.id))
+        }
+    };
+    let rows = store::list_events(
+        &state.db,
+        tenant.tenant_id,
+        &EventFilter {
+            status: q.status,
+            kind: q.kind,
+            message_id: q.message_id,
+            before,
+        },
+        limit,
+    )
+    .await?;
+    // A full page may have a successor: its last id is the next `before`.
+    let next_before = (i64::try_from(rows.len()).ok() == Some(limit))
+        .then(|| rows.last().map(|r| r.id))
+        .flatten();
+    let events: Vec<EventResponse> = rows
+        .into_iter()
+        .map(|row| EventResponse::new(row, None))
+        .collect();
+    Ok(Json(
+        json!({ "events": events, "next_before": next_before }),
+    ))
+}
+
+async fn get_event(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<EventResponse>, ApiError> {
+    let Ok(Path(id)) = id else {
+        return Err(ApiError::NotFound("no such event"));
+    };
+    let row = store::event(&state.db, tenant.tenant_id, id)
+        .await?
+        .ok_or(ApiError::NotFound("no such event"))?;
+    let log = store::event_deliveries(&state.db, row.id).await?;
+    Ok(Json(EventResponse::new(row, Some(log))))
+}
+
+/// A replay needs somewhere to send to.
+async fn endpoint_for_replay(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+) -> Result<EndpointRow, ApiError> {
+    let endpoint = store::endpoint(&mut *conn, tenant_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "webhook_not_configured",
+                "no webhook endpoint is configured: set one with PUT /v1/webhook",
+            )
+        })?;
+    if !endpoint.enabled {
+        return Err(ApiError::conflict(
+            "webhook_disabled",
+            "the webhook endpoint is disabled: enable it with PUT /v1/webhook",
+        ));
+    }
+    Ok(endpoint)
+}
+
+async fn replay_event(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    ctx: RequestContext,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<EventResponse>, ApiError> {
+    let Ok(Path(id)) = id else {
+        return Err(ApiError::NotFound("no such event"));
+    };
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    endpoint_for_replay(&mut tx, tenant.tenant_id).await?;
+    let Some(row) = store::replay_event(&mut tx, tenant.tenant_id, id, now).await? else {
+        return Err(match store::event(&mut *tx, tenant.tenant_id, id).await? {
+            None => ApiError::NotFound("no such event"),
+            Some(_) => ApiError::conflict(
+                "event_in_delivery",
+                "the event is being delivered right now; try again in a moment",
+            ),
+        });
+    };
+    // The tenant asks for a delivery now: do not make it wait out an earlier failure's pause.
+    store::unpause_endpoint(&mut *tx, tenant.tenant_id, now).await?;
+    Record {
+        actor: &tenant.actor(),
+        tenant_id: Some(tenant.tenant_id),
+        action: "event.replay",
+        target: Some(("event", &id.to_string())),
+        detail: json!({ "type": row.kind, "replays": row.replays }),
+        ip: ctx.ip_text().as_deref(),
+        request_id: Some(&ctx.request_id),
+        at: now,
+    }
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(EventResponse::new(row, None)))
+}
+
+/// Statuses a bulk replay may select. `delivering` events are with a worker and are left alone.
+const REPLAYABLE: [&str; 4] = ["failed", "skipped", "delivered", "pending"];
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayRequest {
+    /// Default: `["failed", "skipped"]`, the events the endpoint never got.
+    #[serde(default)]
+    pub statuses: Option<Vec<String>>,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<Uuid>,
+    /// Only events created at or after this instant.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub since: Option<OffsetDateTime>,
+    /// Only events created at or before this instant.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub until: Option<OffsetDateTime>,
+    /// Continue after this event: the `next_after` of the previous call.
+    #[serde(default)]
+    pub after: Option<Uuid>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// Checks a bulk replay request and turns it into a filter and a limit. `after` is the
+/// position (`created_at`, `id`) of the request's `after` event, looked up by the caller.
+pub fn checked_replay(
+    req: ReplayRequest,
+    after: Option<(OffsetDateTime, Uuid)>,
+) -> Result<(ReplayFilter, i64), ApiError> {
+    let mut statuses = req
+        .statuses
+        .unwrap_or_else(|| vec!["failed".to_owned(), "skipped".to_owned()]);
+    statuses.sort();
+    statuses.dedup();
+    if statuses.is_empty() || statuses.iter().any(|s| !REPLAYABLE.contains(&s.as_str())) {
+        return Err(ApiError::invalid(
+            "invalid_statuses",
+            format!(
+                "`statuses` must be one or more of {}",
+                REPLAYABLE.join(", ")
+            ),
+        ));
+    }
+    if let Some(kind) = &req.kind
+        && !events::TYPES.contains(&kind.as_str())
+    {
+        return Err(ApiError::invalid(
+            "invalid_events",
+            format!("`type` must be one of {}", events::TYPES.join(", ")),
+        ));
+    }
+    if let (Some(since), Some(until)) = (req.since, req.until)
+        && since > until
+    {
+        return Err(ApiError::invalid(
+            "invalid_range",
+            "`since` is later than `until`",
+        ));
+    }
+    let limit = match req.limit {
+        None => REPLAY_MAX,
+        Some(n) if (1..=REPLAY_MAX).contains(&n) => n,
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "invalid_limit",
+                format!("`limit` must be 1..={REPLAY_MAX}"),
+            ));
+        }
+    };
+    Ok((
+        ReplayFilter {
+            statuses,
+            kind: req.kind,
+            message_id: req.message_id,
+            since: req.since,
+            until: req.until,
+            after,
+        },
+        limit,
+    ))
+}
+
+/// The position of a bulk replay's `after` event, which must be one of the tenant's.
+pub async fn replay_position(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    after: Option<Uuid>,
+) -> Result<Option<(OffsetDateTime, Uuid)>, ApiError> {
+    let Some(id) = after else { return Ok(None) };
+    let event = store::event(conn, tenant_id, id)
+        .await?
+        .ok_or_else(|| ApiError::invalid("invalid_after", "`after` is not an event"))?;
+    Ok(Some((event.created_at, event.id)))
+}
+
+async fn replay_events(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    ctx: RequestContext,
+    body: Result<Json<ReplayRequest>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Json(req) = body.map_err(|e| ApiError::invalid("invalid_body", e.body_text()))?;
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    let after = replay_position(&mut tx, tenant.tenant_id, req.after).await?;
+    let (filter, limit) = checked_replay(req, after)?;
+    endpoint_for_replay(&mut tx, tenant.tenant_id).await?;
+    let done = store::replay_events(&mut tx, tenant.tenant_id, &filter, limit, now).await?;
+    let replayed = done.count;
+    if replayed > 0 {
+        store::unpause_endpoint(&mut *tx, tenant.tenant_id, now).await?;
+    }
+    Record {
+        actor: &tenant.actor(),
+        tenant_id: Some(tenant.tenant_id),
+        action: "events.replay",
+        target: None,
+        detail: json!({
+            "statuses": filter.statuses,
+            "type": filter.kind,
+            "message_id": filter.message_id,
+            "since": filter.since.map(OffsetDateTime::unix_timestamp),
+            "until": filter.until.map(OffsetDateTime::unix_timestamp),
+            "limit": limit,
+            "replayed": replayed,
+        }),
+        ip: ctx.ip_text().as_deref(),
+        request_id: Some(&ctx.request_id),
+        at: now,
+    }
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "replayed": replayed,
+        "more": done.next_after.is_some(),
+        "next_after": done.next_after,
+    })))
+}
+
+// ---- audit log ---------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct AuditResponse {
+    pub id: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub actor: AuditActor,
+    pub action: String,
+    pub target: Option<AuditTarget>,
+    pub detail: serde_json::Value,
+    pub ip: Option<String>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditActor {
+    /// `api_key`, `operator` or `system`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditTarget {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub id: Option<String>,
+}
+
+impl From<AuditRow> for AuditResponse {
+    fn from(r: AuditRow) -> Self {
+        Self {
+            id: r.id,
+            at: r.at,
+            actor: AuditActor {
+                kind: r.actor_type,
+                id: r.actor_id,
+                name: r.actor_name,
+            },
+            action: r.action,
+            target: r.target_type.map(|kind| AuditTarget {
+                kind,
+                id: r.target_id,
+            }),
+            detail: r.detail.0,
+            ip: r.ip,
+            request_id: r.request_id,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditQuery {
+    #[serde(default)]
+    pub action: Option<String>,
+    /// The `id` of the last record of the previous page.
+    #[serde(default)]
+    pub before: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+async fn list_audit_logs(
+    State(state): State<AppState>,
+    tenant: Tenant,
+    query: Result<Query<AuditQuery>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Query(q) = query.map_err(|e| bad_query(&e))?;
+    let limit = page_limit(q.limit)?;
+    let rows = store::list_audit(
+        &state.db,
+        &AuditFilter {
+            // Always the caller's tenant: a client never sees another tenant's records, nor
+            // those that belong to no tenant.
+            tenant_id: Some(tenant.tenant_id),
+            action: q.action,
+            before: q.before,
+        },
+        limit,
+    )
+    .await?;
+    let next_before = (i64::try_from(rows.len()).ok() == Some(limit))
+        .then(|| rows.last().map(|r| r.id))
+        .flatten();
+    let records: Vec<AuditResponse> = rows.into_iter().map(Into::into).collect();
+    Ok(Json(
+        json!({ "records": records, "next_before": next_before }),
+    ))
 }

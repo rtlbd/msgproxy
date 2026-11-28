@@ -64,12 +64,20 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 
 ### M2: client callbacks and operations
 
-- Tenant webhooks for status changes (`queued → sent → delivered → read | failed | unknown`),
-  signed, retried, with a delivery log.
+- [x] Tenant webhooks for status changes (`sent → delivered → read | failed | unknown`),
+      signed, retried, with a delivery log, and **replay** of lost or failed events.
+- [x] Tenant rate limiting (per-tenant token bucket), queue cap and fair dispatch, so one
+      tenant cannot harm the others.
+- [x] Per-tenant quotas by plan (messages per day and month), with usage counters.
+- [x] Node circuit breaker: no requests to a node that does not answer.
+- [x] Session recovery after a node restart.
+- [x] Message idempotency end to end: client keys, an optional duplicate window, gateway
+      keys, event ids.
+- [x] Audit log: API, CLI and system actions.
+- [x] Graceful shutdown: in-flight sends finish, unstarted work is released.
 - Inbound messages (`message.received`) forwarded to the owning tenant.
 - Automatic registration of msgproxy's webhook on every assigned session.
 - Prometheus metrics (`/metrics`): queue depth, send outcomes, session health.
-- Rate limits per API key; request audit log.
 
 ### M3: many nodes
 
@@ -79,7 +87,8 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 
 ### M4: SaaS
 
-- Self-service signup, projects, plans and quotas, usage metering per message.
+- Self-service signup, projects, plan management in the API (plans and quotas exist from M2;
+  they are managed with the CLI).
 - Billing (SSLCommerz / bKash for Bangladesh, Stripe abroad).
 - Dashboard: link numbers, see health, message log, API keys.
 - Data retention policy, per-tenant export and deletion.
@@ -95,7 +104,9 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 |---|---|
 | WhatsApp bans numbers (wa-gateway is not the official API) | Per-session budgets and warm-up, opt-in only in the terms of service, the M5 official-API provider |
 | Duplicate sends on failover | The delivery semantics in [architecture.md](architecture.md#delivery-semantics): fail over only on proven-not-sent outcomes |
-| A node is down for long | Its sessions become ineligible within `stale_after_secs`; pinned (ambiguous) messages end as `unknown` at their deadline instead of being re-sent elsewhere |
+| A node is down for long | Its circuit opens after a few failures and its sessions become ineligible; other nodes take unpinned messages; pinned (ambiguous) messages end as `unknown` at their deadline instead of being re-sent elsewhere; when it returns, its sessions are started again |
+| One tenant overloads the service | Per-tenant rate limit, quota and queue cap; tenants take turns in the dispatcher and in webhook delivery |
+| A tenant's webhook URL points inside the operator's network | Only public addresses are connected to, checked on the resolved address at every delivery; no redirects, no proxy |
 | OpenWA API changes | All OpenWA specifics live in `src/openwa.rs` and are covered by tests that pin the observed behaviour |
 
 Design details: [architecture.md](architecture.md). API: [api.md](api.md). Running it:

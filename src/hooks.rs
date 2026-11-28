@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store;
+use crate::{events, store};
 
 const SIGNATURE_HEADER: &str = "x-openwa-signature";
 const IDEMPOTENCY_HEADER: &str = "x-openwa-idempotency-key";
@@ -111,7 +111,15 @@ async fn apply(
                 "failed" => ("failed", &["sent"]),
                 _ => return Ok(()),
             };
-            store::apply_receipt(tx, node, session, &receipt.message_id, to, from, now).await?;
+            let moved =
+                store::apply_receipt(tx, node, session, &receipt.message_id, to, from, now).await?;
+            // Tell the tenant, in the transaction that moved the message. A receipt that was
+            // ignored (out of order, or already applied) moves nothing and reports nothing.
+            if let Some(kind) = events::type_for_status(to) {
+                for (tenant_id, message_id) in moved {
+                    events::message_changed(tx, tenant_id, message_id, kind, now).await?;
+                }
+            }
         }
         "session.status" => {
             if let Ok(data) = serde_json::from_value::<StatusData>(envelope.data.clone()) {

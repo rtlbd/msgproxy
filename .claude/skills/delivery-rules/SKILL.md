@@ -24,6 +24,19 @@ make a change pass.
 5. **Deadline.** `ttl` ≤ 12 h, so pinned retries stay inside OpenWA's 24 h key window. At the
    deadline: pinned → `unknown`, otherwise → `failed`.
 6. **Receipts only move forward**: `sent → delivered → read`; `failed` only from `sent`.
+7. **Health only removes candidates.** A session cooldown, an open node circuit
+   (`node_circuit_open`) and a session in recovery make a session ineligible; they never make
+   another session eligible for a pinned message. A pinned message waits.
+8. **A release keeps the pin.** A message handed back unsent on shutdown (`store::release`)
+   keeps `pinned` as `process` computed it, so a message taken over from a crashed worker
+   still only ever retries its own session.
+9. **The circuit breaker counts the node, not the session.** Only a failed poll or a connection
+   that could not be opened counts (`SendResult::connect_failed`). An answer or timeout of an
+   accepted send is about one session: counting it would let one tenant's broken session stop
+   the node for everybody.
+10. **Status change and event are one transaction.** `mark_sent` / `finish` / `apply_receipt`
+    and `events::message_changed` commit together, and only when the lease-fenced update
+    applied.
 
 ## OpenWA's rule (the reason for invariant 1)
 
@@ -61,6 +74,8 @@ Branch on `code`, never on `message` text.
 2. A unit test in `src/openwa.rs` for the new row.
 3. An integration test in `tests/flows.rs` that shows where the message goes, including that the
    other session received **no** request when it must not (`h.sends_to(..).is_empty()`).
+   Routing, breaker, recovery and shutdown flows are in `tests/resilience.rs`; the fair claim
+   is in `tests/limits.rs`.
 4. The table in `docs/architecture.md#delivery-semantics`, with the reason.
 5. A mutation check: temporarily break the rule (for example, map the status to `NotSent`) and
    confirm a test fails, then restore it.

@@ -103,6 +103,16 @@ pub enum SendOutcome {
 pub struct SendResult {
     pub outcome: SendOutcome,
     pub http_status: Option<u16>,
+    /// No connection to the node could be opened: evidence about the node, not the session
+    /// (the circuit breaker counts it).
+    pub connect_failed: bool,
+}
+
+impl NodeError {
+    /// No connection to the node could be opened.
+    pub fn is_connect(&self) -> bool {
+        matches!(self, NodeError::Transport { source, .. } if source.is_connect())
+    }
 }
 
 impl NodeClient {
@@ -211,6 +221,7 @@ impl NodeClient {
                 return SendResult {
                     outcome: classify_transport(&e),
                     http_status: None,
+                    connect_failed: e.is_connect(),
                 };
             }
         };
@@ -225,7 +236,35 @@ impl NodeClient {
         SendResult {
             outcome: classify(status, &body, retry_after.as_deref()),
             http_status: Some(status.as_u16()),
+            connect_failed: false,
         }
+    }
+
+    /// `POST /api/sessions/{id}/start`: launches the session's engine. OpenWA marks every
+    /// session `disconnected` when its process starts and, unless its `AUTO_START_SESSIONS` is
+    /// on, waits for this call. It answers `400` when the session is already started or
+    /// starting, or the node is at its concurrent-session cap.
+    pub async fn start_session(&self, remote_id: &str) -> Result<(), NodeError> {
+        let response = self
+            .http
+            .post(self.url(&["sessions", remote_id, "start"]))
+            .header("X-API-Key", &self.api_key)
+            .send()
+            .await
+            .map_err(|source| NodeError::Transport {
+                node: self.name.clone(),
+                source,
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = response.bytes().await.unwrap_or_default();
+        Err(NodeError::Status {
+            node: self.name.clone(),
+            status: status.as_u16(),
+            detail: error_detail(status, &body),
+        })
     }
 }
 

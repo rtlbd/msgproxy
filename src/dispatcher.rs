@@ -11,10 +11,10 @@ use uuid::Uuid;
 use crate::config::Config;
 use crate::health::{self, Assessment};
 use crate::openwa::SendOutcome;
-use crate::phone;
 use crate::router::{self, Candidate};
 use crate::state::AppState;
 use crate::store::{self, Attempt, Claimed, FinalStatus, SessionRow};
+use crate::{breaker, events, phone};
 
 /// Health of a session row, including whether its node is configured in this process.
 pub fn assess_session(state: &AppState, row: &SessionRow, now: OffsetDateTime) -> Assessment {
@@ -35,6 +35,12 @@ pub fn assess_session(state: &AppState, row: &SessionRow, now: OffsetDateTime) -
         assessment.eligible = false;
         assessment.score = 0;
         assessment.reasons.push("node_not_configured".to_owned());
+    }
+    // The node does not answer: nothing is sent to it until a probe succeeds.
+    if row.node_circuit_open {
+        assessment.eligible = false;
+        assessment.score = 0;
+        assessment.reasons.push("node_circuit_open".to_owned());
     }
     assessment
 }
@@ -93,7 +99,9 @@ pub async fn dispatch_once(state: &AppState) -> anyhow::Result<usize> {
     Ok(claimed)
 }
 
-/// Runs one dispatcher worker until cancelled.
+/// Runs one dispatcher worker until cancelled. A batch in progress is finished first: every
+/// send that has started gets its answer recorded, and messages whose send has not started
+/// are handed back to the queue (`process`).
 pub async fn run_worker(state: AppState, cancel: CancellationToken, worker: usize) {
     let idle = Duration::from_millis(state.config.dispatcher.idle_poll_ms);
     tracing::debug!(worker, "dispatcher worker started");
@@ -135,11 +143,11 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         } else {
             (FinalStatus::Failed, "expired")
         };
-        store::finish(db, &m, status, error, now).await?;
+        finish(state, &m, status, error, now).await?;
         return Ok(());
     }
     if !pinned && m.attempts >= config.dispatcher.max_attempts {
-        store::finish(db, &m, FinalStatus::Failed, "too_many_attempts", now).await?;
+        finish(state, &m, FinalStatus::Failed, "too_many_attempts", now).await?;
         return Ok(());
     }
 
@@ -188,6 +196,13 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         .get(&session.node)
         .expect("eligible sessions have a configured node");
 
+    if state.shutdown.is_cancelled() {
+        // Shutting down and nothing has been sent for this claim: hand the message back
+        // rather than start a request that may not finish. The pin is kept, so a message
+        // taken over from a crashed worker still only ever retries its own session.
+        store::release(db, &m, pinned, now).await?;
+        return Ok(());
+    }
     if !store::begin_attempt(db, &m, session.id, pinned, now).await? {
         tracing::warn!(message_id = %m.id, "lease lost before sending; another worker owns it");
         return Ok(());
@@ -209,6 +224,13 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         // A 400 with no engine on the node cannot have reached WhatsApp. With an engine, it was
         // refused. If the node cannot say, stay on this session.
         let checked = client.get_session(&session.remote_id).await;
+        if let Err(e) = &checked
+            && e.is_connect()
+            && let Err(db) =
+                breaker::record_failure(state, &session.node, &e.to_string(), false, now).await
+        {
+            tracing::error!(node = %session.node, error = %db, "recording a node failure failed");
+        }
         if let Ok(remote) = &checked {
             // Fresh state from the node: record it now rather than at the next poll.
             store::upsert_remote_session(db, &session.node, remote, OffsetDateTime::now_utc())
@@ -230,6 +252,23 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         };
     }
     let finished_at = OffsetDateTime::now_utc();
+
+    if result.connect_failed {
+        // No connection could be opened: that is about the node, whatever the session.
+        let error = match &result.outcome {
+            SendOutcome::NotSent { detail, .. } | SendOutcome::Ambiguous { detail, .. } => {
+                detail.as_str()
+            }
+            _ => "connection failed",
+        };
+        // Bookkeeping about the node must never stop this message's outcome from being
+        // recorded below, so a failure here is logged and nothing more.
+        if let Err(e) =
+            breaker::record_failure(state, &session.node, error, false, finished_at).await
+        {
+            tracing::error!(node = %session.node, error = %e, "recording a node failure failed");
+        }
+    }
 
     let (label, detail) = match &result.outcome {
         SendOutcome::Sent { .. } => ("sent", None),
@@ -258,7 +297,13 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
         SendOutcome::Sent {
             provider_message_id,
         } => {
-            let applied = store::mark_sent(db, &m, provider_message_id.as_deref(), now).await?;
+            let mut tx = db.begin().await?;
+            let applied =
+                store::mark_sent(&mut *tx, &m, provider_message_id.as_deref(), now).await?;
+            if applied {
+                events::message_changed(&mut tx, m.tenant_id, m.id, "message.sent", now).await?;
+            }
+            tx.commit().await?;
             store::record_session_success(db, session.id, now).await?;
             store::bind_contact(db, m.tenant_id, &m.recipient, session.id, now).await?;
             applied
@@ -280,7 +325,7 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
             store::requeue(db, &m, next, keep_pin, &detail, now).await?
         }
         SendOutcome::Rejected { detail } => {
-            store::finish(db, &m, FinalStatus::Failed, &detail, now).await?
+            finish(state, &m, FinalStatus::Failed, &detail, now).await?
         }
         SendOutcome::Ambiguous {
             detail,
@@ -294,7 +339,7 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
             store::requeue(db, &m, after(now, delay), true, &detail, now).await?
         }
         SendOutcome::Unknown { detail } => {
-            store::finish(db, &m, FinalStatus::Unknown, &detail, now).await?
+            finish(state, &m, FinalStatus::Unknown, &detail, now).await?
         }
         SendOutcome::CheckEngine { .. } => unreachable!("resolved above"),
     };
@@ -303,6 +348,28 @@ pub async fn process(state: &AppState, m: Claimed) -> anyhow::Result<()> {
     }
     tracing::debug!(message_id = %m.id, session = %session.id, outcome = label, "attempt finished");
     Ok(())
+}
+
+/// Ends a message as `failed` or `unknown` and, in the same transaction, records the event
+/// that tells the tenant. `false` when the lease was lost: nothing was written.
+async fn finish(
+    state: &AppState,
+    m: &Claimed,
+    status: FinalStatus,
+    error: &str,
+    now: OffsetDateTime,
+) -> anyhow::Result<bool> {
+    let kind = match status {
+        FinalStatus::Failed => "message.failed",
+        FinalStatus::Unknown => "message.unknown",
+    };
+    let mut tx = state.db.begin().await?;
+    let applied = store::finish(&mut *tx, m, status, error, now).await?;
+    if applied {
+        events::message_changed(&mut tx, m.tenant_id, m.id, kind, now).await?;
+    }
+    tx.commit().await?;
+    Ok(applied)
 }
 
 /// Counts a failure against the session and starts its cooldown. Returns the cooldown.

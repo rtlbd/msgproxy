@@ -26,6 +26,20 @@ pub struct Config {
     #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(default)]
+    pub circuit_breaker: CircuitBreakerConfig,
+    #[serde(default)]
+    pub recovery: RecoveryConfig,
+    #[serde(default)]
+    pub webhooks: WebhooksConfig,
+    #[serde(default)]
+    pub audit: AuditConfig,
+    #[serde(default)]
+    pub shutdown: ShutdownConfig,
+    /// Reverse proxies in front of msgproxy that append to `X-Forwarded-For`. 0 uses the
+    /// connection's address as the client address (audit log).
+    #[serde(default)]
+    pub trusted_proxy_hops: usize,
+    #[serde(default)]
     pub nodes: Vec<NodeConfig>,
 }
 
@@ -98,6 +112,9 @@ pub struct LimitsConfig {
     pub per_session_per_day: i64,
     /// Default message lifetime, in seconds.
     pub message_ttl_secs: u64,
+    /// When non-zero, a request without an `Idempotency-Key` that repeats an identical request
+    /// of the same tenant within this many seconds returns the earlier message.
+    pub dedupe_window_secs: u64,
 }
 
 impl Default for LimitsConfig {
@@ -106,6 +123,145 @@ impl Default for LimitsConfig {
             per_session_per_minute: 20,
             per_session_per_day: 1_000,
             message_ttl_secs: 3_600,
+            dedupe_window_secs: 0,
+        }
+    }
+}
+
+/// Longest duplicate-suppression window.
+pub const MAX_DEDUPE_WINDOW_SECS: u64 = 24 * 60 * 60;
+
+/// Node circuit breaker: stops every request to a node that does not answer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CircuitBreakerConfig {
+    /// Failures in a row (failed polls, refused connections) that open a node's circuit.
+    pub failure_threshold: i32,
+    /// How long the circuit stays open before the node is probed, in seconds. Doubles each time
+    /// the probe fails or the circuit opens again soon after closing.
+    pub open_secs: u64,
+    /// Longest open period, in seconds.
+    pub open_max_secs: u64,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 3,
+            open_secs: 30,
+            open_max_secs: 600,
+        }
+    }
+}
+
+/// When msgproxy starts a session again on its node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartSessions {
+    /// Never: the node (or its operator) starts its own sessions.
+    Never,
+    /// Sessions that were ready until their node stopped answering, once it answers again.
+    AfterNodeOutage,
+    /// Every assigned, linked session the node reports as disconnected without an engine.
+    Always,
+}
+
+/// Session recovery after a node restart.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RecoveryConfig {
+    pub restart_sessions: RestartSessions,
+    /// Start requests per session before msgproxy gives up on it.
+    pub max_attempts: i32,
+    /// Delay before the second start request, in seconds. Doubles per attempt.
+    pub retry_base_secs: u64,
+    /// Sessions started per node per poll, so a node is not asked to launch every engine at once.
+    pub starts_per_poll: i64,
+}
+
+impl Default for RecoveryConfig {
+    fn default() -> Self {
+        Self {
+            restart_sessions: RestartSessions::AfterNodeOutage,
+            max_attempts: 5,
+            retry_base_secs: 30,
+            starts_per_poll: 2,
+        }
+    }
+}
+
+/// Tenant webhooks: delivery of message events to each tenant's endpoint.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WebhooksConfig {
+    /// Concurrent delivery workers in this process. 0 disables delivery in this process.
+    pub workers: usize,
+    /// Events claimed per worker per round.
+    pub batch_size: i64,
+    /// Per-request timeout towards a tenant's endpoint, in seconds.
+    pub timeout_secs: u64,
+    /// Deliveries tried before an event is `failed` (it can still be replayed).
+    pub max_attempts: i32,
+    /// Delay before the second delivery, in seconds. Doubles per attempt.
+    pub retry_base_secs: u64,
+    /// Longest delay between deliveries, in seconds.
+    pub retry_max_secs: u64,
+    /// Events (and their delivery log) older than this are deleted. 0 keeps them forever.
+    pub retention_days: u64,
+    /// Accept `http://` endpoints. Off: only `https://`.
+    pub allow_http: bool,
+    /// Deliver to private, loopback and link-local addresses. Off: public addresses only.
+    pub allow_private_addresses: bool,
+}
+
+impl Default for WebhooksConfig {
+    fn default() -> Self {
+        Self {
+            workers: 2,
+            batch_size: 16,
+            timeout_secs: 10,
+            max_attempts: 12,
+            retry_base_secs: 30,
+            retry_max_secs: 3_600,
+            retention_days: 30,
+            allow_http: false,
+            allow_private_addresses: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuditConfig {
+    /// Audit records older than this are deleted. 0 keeps them forever.
+    pub retention_days: u64,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: 365,
+        }
+    }
+}
+
+/// What `msgproxy serve` does on SIGTERM / Ctrl-C.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ShutdownConfig {
+    /// Seconds `/readyz` answers 503 before the listener closes, so a load balancer can stop
+    /// routing here first.
+    pub drain_delay_secs: u64,
+    /// Seconds in-flight requests, sends and webhook deliveries get to finish. After that they
+    /// are abandoned (their leases expire and another instance takes over safely).
+    pub grace_secs: u64,
+}
+
+impl Default for ShutdownConfig {
+    fn default() -> Self {
+        Self {
+            drain_delay_secs: 0,
+            grace_secs: 40,
         }
     }
 }
@@ -150,6 +306,12 @@ impl fmt::Debug for Config {
             .field("dispatcher", &self.dispatcher)
             .field("health", &self.health)
             .field("limits", &self.limits)
+            .field("circuit_breaker", &self.circuit_breaker)
+            .field("recovery", &self.recovery)
+            .field("webhooks", &self.webhooks)
+            .field("audit", &self.audit)
+            .field("shutdown", &self.shutdown)
+            .field("trusted_proxy_hops", &self.trusted_proxy_hops)
             .field("nodes", &self.nodes)
             .finish()
     }
@@ -261,6 +423,54 @@ impl Config {
             return bad(format!(
                 "limits.message_ttl_secs must be {MIN_MESSAGE_TTL_SECS}..={MAX_MESSAGE_TTL_SECS}"
             ));
+        }
+
+        if l.dedupe_window_secs > MAX_DEDUPE_WINDOW_SECS {
+            return bad(format!(
+                "limits.dedupe_window_secs must be 0..={MAX_DEDUPE_WINDOW_SECS}"
+            ));
+        }
+
+        let b = &self.circuit_breaker;
+        if b.failure_threshold < 1 {
+            return bad("circuit_breaker.failure_threshold must be >= 1".into());
+        }
+        if b.open_secs == 0 || b.open_max_secs < b.open_secs {
+            return bad("circuit_breaker.open_secs must be > 0 and <= open_max_secs".into());
+        }
+
+        let r = &self.recovery;
+        if r.max_attempts < 1 || r.retry_base_secs == 0 || r.starts_per_poll < 1 {
+            return bad(
+                "recovery.max_attempts, retry_base_secs and starts_per_poll must be >= 1".into(),
+            );
+        }
+
+        let w = &self.webhooks;
+        if w.workers > 64 {
+            return bad("webhooks.workers must be 0..=64".into());
+        }
+        if !(1..=1000).contains(&w.batch_size) {
+            return bad("webhooks.batch_size must be 1..=1000".into());
+        }
+        if !(1..=120).contains(&w.timeout_secs) {
+            return bad("webhooks.timeout_secs must be 1..=120".into());
+        }
+        if w.max_attempts < 1 {
+            return bad("webhooks.max_attempts must be >= 1".into());
+        }
+        if w.retry_base_secs == 0 || w.retry_max_secs < w.retry_base_secs {
+            return bad("webhooks.retry_base_secs must be > 0 and <= retry_max_secs".into());
+        }
+
+        if self.shutdown.grace_secs == 0 || self.shutdown.grace_secs > 3_600 {
+            return bad("shutdown.grace_secs must be 1..=3600".into());
+        }
+        if self.shutdown.drain_delay_secs > 300 {
+            return bad("shutdown.drain_delay_secs must be 0..=300".into());
+        }
+        if self.trusted_proxy_hops > 16 {
+            return bad("trusted_proxy_hops must be 0..=16".into());
         }
 
         let mut names = HashSet::new();
@@ -375,11 +585,57 @@ mod tests {
                 "stale",
                 format!("{MINIMAL}\n[health]\npoll_interval_secs = 60\nstale_after_secs = 60\n"),
             ),
+            (
+                "breaker threshold",
+                format!("{MINIMAL}\n[circuit_breaker]\nfailure_threshold = 0\n"),
+            ),
+            (
+                "breaker open",
+                format!("{MINIMAL}\n[circuit_breaker]\nopen_secs = 60\nopen_max_secs = 30\n"),
+            ),
+            (
+                "dedupe window",
+                format!("{MINIMAL}\n[limits]\ndedupe_window_secs = 86401\n"),
+            ),
+            (
+                "webhook timeout",
+                format!("{MINIMAL}\n[webhooks]\ntimeout_secs = 0\n"),
+            ),
+            (
+                "webhook retry",
+                format!("{MINIMAL}\n[webhooks]\nretry_base_secs = 10\nretry_max_secs = 5\n"),
+            ),
+            ("grace", format!("{MINIMAL}\n[shutdown]\ngrace_secs = 0\n")),
+            (
+                "recovery attempts",
+                format!("{MINIMAL}\n[recovery]\nmax_attempts = 0\n"),
+            ),
         ];
         for (what, text) in cases {
             let c = Config::parse(&text).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert!(c.validate().is_err(), "{what} should be rejected");
         }
+    }
+
+    #[test]
+    fn recovery_mode_parses_and_rejects_unknown_values() {
+        for (text, want) in [
+            ("never", RestartSessions::Never),
+            ("after_node_outage", RestartSessions::AfterNodeOutage),
+            ("always", RestartSessions::Always),
+        ] {
+            let c = Config::parse(&format!(
+                "{MINIMAL}\n[recovery]\nrestart_sessions = \"{text}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(c.recovery.restart_sessions, want);
+        }
+        assert!(
+            Config::parse(&format!(
+                "{MINIMAL}\n[recovery]\nrestart_sessions = \"sometimes\"\n"
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -408,6 +664,15 @@ mod tests {
         assert_eq!(format!("{:?}", c.dispatcher), format!("{:?}", d.dispatcher));
         assert_eq!(format!("{:?}", c.health), format!("{:?}", d.health));
         assert_eq!(format!("{:?}", c.limits), format!("{:?}", d.limits));
+        assert_eq!(
+            format!("{:?}", c.circuit_breaker),
+            format!("{:?}", d.circuit_breaker)
+        );
+        assert_eq!(format!("{:?}", c.recovery), format!("{:?}", d.recovery));
+        assert_eq!(format!("{:?}", c.webhooks), format!("{:?}", d.webhooks));
+        assert_eq!(format!("{:?}", c.audit), format!("{:?}", d.audit));
+        assert_eq!(format!("{:?}", c.shutdown), format!("{:?}", d.shutdown));
+        assert_eq!(c.trusted_proxy_hops, d.trusted_proxy_hops);
         assert_eq!(c.nodes[0].timeout_secs, default_node_timeout());
     }
 

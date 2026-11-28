@@ -4,6 +4,10 @@
 
 listen = "0.0.0.0:8080"
 
+# Reverse proxies in front of msgproxy that append the client address to X-Forwarded-For
+# (1 for a single nginx). 0 records the connection's own address in the audit log.
+trusted_proxy_hops = 0
+
 # REQUIRED, or set MSGPROXY_DATABASE_URL (which wins).
 database_url = "postgres://msgproxy:change-me@localhost:5432/msgproxy"
 
@@ -28,6 +32,50 @@ max_idle_secs = 0
 per_session_per_minute = 20
 per_session_per_day = 1000
 message_ttl_secs = 3600
+# 0 disables it. Otherwise an identical request without an Idempotency-Key, repeated by the same
+# tenant within this many seconds, returns the earlier message instead of sending again.
+dedupe_window_secs = 0
+
+# Per-tenant rate limits, message quotas and queue caps live in plans (in the database):
+#   msgproxy plan set pro --requests-per-minute 6000 --messages-per-month 100000
+#   msgproxy tenant set-plan acme pro
+
+# Stops every request to a node that does not answer, until a probe succeeds.
+[circuit_breaker]
+failure_threshold = 3
+open_secs = 30
+open_max_secs = 600
+
+# Starting sessions again after their node restarted (POST /api/sessions/{id}/start).
+[recovery]
+restart_sessions = "after_node_outage"   # or "always", "never"
+max_attempts = 5
+retry_base_secs = 30
+starts_per_poll = 2
+
+# Delivery of message events to each tenant's webhook endpoint.
+[webhooks]
+workers = 2
+batch_size = 16
+timeout_secs = 10
+max_attempts = 12
+retry_base_secs = 30
+retry_max_secs = 3600
+retention_days = 30
+# Leave both off unless every tenant is trusted: they let a tenant make msgproxy call
+# addresses inside your network.
+allow_http = false
+allow_private_addresses = false
+
+[audit]
+retention_days = 365
+
+# On SIGTERM: /readyz answers 503 for drain_delay_secs, then the listener closes and in-flight
+# work gets grace_secs to finish. Give the container at least drain_delay_secs + grace_secs + 5
+# before it is killed (compose: stop_grace_period).
+[shutdown]
+drain_delay_secs = 0
+grace_secs = 40
 
 # One block per wa-gateway node. REQUIRED to send anything.
 [[nodes]]

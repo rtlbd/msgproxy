@@ -1,15 +1,15 @@
 //! Every SQL statement msgproxy runs. Timestamps are passed in, never taken from the database
 //! clock, so one `now` governs a whole decision.
 
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
-use time::OffsetDateTime;
+use sqlx::{FromRow, PgConnection, PgExecutor, PgPool, Postgres, Transaction};
+use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::openwa::RemoteSession;
 
 // ---- tenants and API keys ---------------------------------------------------------------------
 
-pub async fn create_tenant(db: &PgPool, name: &str) -> sqlx::Result<Uuid> {
+pub async fn create_tenant(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<Uuid> {
     let id = Uuid::new_v4();
     sqlx::query("INSERT INTO tenants (id, name) VALUES ($1, $2)")
         .bind(id)
@@ -30,17 +30,131 @@ pub async fn tenant_id_by_name(db: &PgPool, name: &str) -> sqlx::Result<Option<U
 pub struct TenantRow {
     pub id: Uuid,
     pub name: String,
+    pub plan: String,
     pub created_at: OffsetDateTime,
 }
 
 pub async fn list_tenants(db: &PgPool) -> sqlx::Result<Vec<TenantRow>> {
-    sqlx::query_as("SELECT id, name, created_at FROM tenants ORDER BY name")
+    sqlx::query_as("SELECT id, name, plan, created_at FROM tenants ORDER BY name")
         .fetch_all(db)
         .await
 }
 
+/// Moves a tenant to a plan. `false` when the tenant does not exist; an unknown plan is a
+/// foreign-key error.
+pub async fn set_tenant_plan(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    plan: &str,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query("UPDATE tenants SET plan = $2 WHERE id = $1")
+        .bind(tenant_id)
+        .bind(plan)
+        .execute(db)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+// ---- plans ------------------------------------------------------------------------------------
+
+/// A plan's limits. `None` means no limit.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct PlanRow {
+    pub name: String,
+    pub requests_per_minute: Option<i32>,
+    pub burst: Option<i32>,
+    pub messages_per_day: Option<i64>,
+    pub messages_per_month: Option<i64>,
+    pub max_queued: Option<i64>,
+}
+
+macro_rules! plan_columns {
+    () => {
+        "name, requests_per_minute, burst, messages_per_day, messages_per_month, max_queued"
+    };
+}
+
+pub async fn list_plans(db: &PgPool) -> sqlx::Result<Vec<PlanRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        plan_columns!(),
+        " FROM plans ORDER BY name"
+    ))
+    .fetch_all(db)
+    .await
+}
+
+pub async fn plan_by_name(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<Option<PlanRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        plan_columns!(),
+        " FROM plans WHERE name = $1"
+    ))
+    .bind(name)
+    .fetch_optional(db)
+    .await
+}
+
+/// The plan of a tenant.
+pub async fn tenant_plan(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Result<PlanRow> {
+    sqlx::query_as(
+        "SELECT p.name, p.requests_per_minute, p.burst, p.messages_per_day, \
+                p.messages_per_month, p.max_queued \
+         FROM tenants t JOIN plans p ON p.name = t.plan WHERE t.id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_one(db)
+    .await
+}
+
+/// Creates the plan or replaces all of its limits.
+pub async fn upsert_plan(
+    db: impl PgExecutor<'_>,
+    plan: &PlanRow,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO plans (name, requests_per_minute, burst, messages_per_day, \
+                            messages_per_month, max_queued, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
+         ON CONFLICT (name) DO UPDATE SET \
+             requests_per_minute = EXCLUDED.requests_per_minute, burst = EXCLUDED.burst, \
+             messages_per_day = EXCLUDED.messages_per_day, \
+             messages_per_month = EXCLUDED.messages_per_month, \
+             max_queued = EXCLUDED.max_queued, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(&plan.name)
+    .bind(plan.requests_per_minute)
+    .bind(plan.burst)
+    .bind(plan.messages_per_day)
+    .bind(plan.messages_per_month)
+    .bind(plan.max_queued)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Tenants on a plan.
+pub async fn plan_tenant_count(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM tenants WHERE plan = $1")
+        .bind(name)
+        .fetch_one(db)
+        .await
+}
+
+/// Deletes a plan no tenant is on. Returns how many rows went (0: no such plan).
+pub async fn delete_plan(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<u64> {
+    Ok(sqlx::query("DELETE FROM plans WHERE name = $1")
+        .bind(name)
+        .execute(db)
+        .await?
+        .rows_affected())
+}
+
 pub async fn insert_api_key(
-    db: &PgPool,
+    db: impl PgExecutor<'_>,
     tenant_id: Uuid,
     name: &str,
     prefix: &str,
@@ -60,24 +174,49 @@ pub async fn insert_api_key(
     Ok(id)
 }
 
-/// `(api_key_id, tenant_id)` of an active key.
-pub async fn api_key_by_hash(db: &PgPool, hash: &[u8]) -> sqlx::Result<Option<(Uuid, Uuid)>> {
-    sqlx::query_as("SELECT id, tenant_id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL")
-        .bind(hash)
-        .fetch_optional(db)
-        .await
+/// An active key with its tenant's plan: everything a request needs to be admitted.
+#[derive(Debug, Clone, FromRow)]
+pub struct AuthRow {
+    pub api_key_id: Uuid,
+    pub key_prefix: String,
+    pub tenant_id: Uuid,
+    pub plan: String,
+    pub requests_per_minute: Option<i32>,
+    pub burst: Option<i32>,
+    pub messages_per_day: Option<i64>,
+    pub messages_per_month: Option<i64>,
+    pub max_queued: Option<i64>,
 }
 
-/// Revokes the active keys with this display prefix. Returns how many.
-pub async fn revoke_api_key(db: &PgPool, prefix: &str, now: OffsetDateTime) -> sqlx::Result<u64> {
-    Ok(
-        sqlx::query("UPDATE api_keys SET revoked_at = $2 WHERE prefix = $1 AND revoked_at IS NULL")
-            .bind(prefix)
-            .bind(now)
-            .execute(db)
-            .await?
-            .rows_affected(),
+pub async fn authenticate(db: &PgPool, hash: &[u8]) -> sqlx::Result<Option<AuthRow>> {
+    sqlx::query_as(
+        "SELECT k.id AS api_key_id, k.prefix AS key_prefix, k.tenant_id, p.name AS plan, \
+                p.requests_per_minute, p.burst, p.messages_per_day, p.messages_per_month, \
+                p.max_queued \
+         FROM api_keys k \
+         JOIN tenants t ON t.id = k.tenant_id \
+         JOIN plans p ON p.name = t.plan \
+         WHERE k.key_hash = $1 AND k.revoked_at IS NULL",
     )
+    .bind(hash)
+    .fetch_optional(db)
+    .await
+}
+
+/// Revokes the active keys with this display prefix. Returns `(key id, tenant id)` of each.
+pub async fn revoke_api_key(
+    db: impl PgExecutor<'_>,
+    prefix: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    sqlx::query_as(
+        "UPDATE api_keys SET revoked_at = $2 WHERE prefix = $1 AND revoked_at IS NULL \
+         RETURNING id, tenant_id",
+    )
+    .bind(prefix)
+    .bind(now)
+    .fetch_all(db)
+    .await
 }
 
 // ---- sessions ---------------------------------------------------------------------------------
@@ -102,8 +241,12 @@ pub struct SessionRow {
     pub last_used_at: Option<OffsetDateTime>,
     pub consecutive_failures: i32,
     pub cooldown_until: Option<OffsetDateTime>,
+    /// Set while msgproxy is starting the session again after its node came back.
+    pub recovery_started_at: Option<OffsetDateTime>,
     pub sent_last_minute: i64,
     pub sent_last_day: i64,
+    /// The node's circuit breaker is open: nothing may be sent through it.
+    pub node_circuit_open: bool,
 }
 
 /// Columns of [`SessionRow`]; `$1` is `now` for the send counts. Attempts that may have reached
@@ -113,14 +256,15 @@ macro_rules! session_select {
         "SELECT s.id, s.node, s.remote_id, s.tenant_id, s.pool, s.name, s.phone, s.status, \
                 s.engine_loaded, s.restriction_kind, s.restriction_expires_at, s.last_active_at, \
                 s.last_seen_at, s.last_success_at, s.last_used_at, s.consecutive_failures, \
-                s.cooldown_until, \
+                s.cooldown_until, s.recovery_started_at, \
                 (SELECT count(*) FROM message_attempts a \
                   WHERE a.session_id = s.id AND a.outcome IN ('sent', 'ambiguous', 'unknown') \
                     AND a.started_at > $1 - interval '1 minute') AS sent_last_minute, \
                 (SELECT count(*) FROM message_attempts a \
                   WHERE a.session_id = s.id AND a.outcome IN ('sent', 'ambiguous', 'unknown') \
-                    AND a.started_at > $1 - interval '1 day') AS sent_last_day \
-         FROM sessions s "
+                    AND a.started_at > $1 - interval '1 day') AS sent_last_day, \
+                (n.circuit_opened_at IS NOT NULL) AS node_circuit_open \
+         FROM sessions s LEFT JOIN nodes n ON n.name = s.node "
     };
 }
 
@@ -201,15 +345,17 @@ pub async fn upsert_remote_session(
     sqlx::query(
         "INSERT INTO sessions (id, node, remote_id, name, phone, status, engine_loaded, \
                                restriction_kind, restriction_expires_at, last_active_at, \
-                               last_seen_at, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $11) \
+                               last_seen_at, created_at, updated_at, last_ready_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $11, \
+                 CASE WHEN $6 = 'ready' AND $7 THEN $11 END) \
          ON CONFLICT (node, remote_id) DO UPDATE SET \
              name = EXCLUDED.name, phone = EXCLUDED.phone, status = EXCLUDED.status, \
              engine_loaded = EXCLUDED.engine_loaded, \
              restriction_kind = EXCLUDED.restriction_kind, \
              restriction_expires_at = EXCLUDED.restriction_expires_at, \
              last_active_at = EXCLUDED.last_active_at, \
-             last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at",
+             last_seen_at = EXCLUDED.last_seen_at, updated_at = EXCLUDED.updated_at, \
+             last_ready_at = COALESCE(EXCLUDED.last_ready_at, sessions.last_ready_at)",
     )
     .bind(Uuid::new_v4())
     .bind(node)
@@ -266,7 +412,7 @@ pub async fn set_remote_status(
 
 /// Assigns a session to a tenant and pool, creating the row if the poller has not seen it yet.
 pub async fn assign_session(
-    db: &PgPool,
+    db: impl PgExecutor<'_>,
     node: &str,
     remote_id: &str,
     tenant_id: Uuid,
@@ -290,31 +436,33 @@ pub async fn assign_session(
     .await
 }
 
-/// Detaches a session from its tenant. Its sticky contacts go with it.
+/// Detaches a session from its tenant. Its sticky contacts go with it, and any recovery of it
+/// stops. Returns the session's id and the tenant it belonged to, when the session exists.
 pub async fn unassign_session(
-    db: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
     node: &str,
     remote_id: &str,
     now: OffsetDateTime,
-) -> sqlx::Result<u64> {
-    let mut tx = db.begin().await?;
-    let id: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE sessions SET tenant_id = NULL, updated_at = $3 \
-         WHERE node = $1 AND remote_id = $2 RETURNING id",
+) -> sqlx::Result<Option<(Uuid, Option<Uuid>)>> {
+    let found: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "UPDATE sessions s SET tenant_id = NULL, updated_at = $3, recovery_started_at = NULL, \
+                               recovery_next_at = NULL \
+           FROM (SELECT id, tenant_id FROM sessions \
+                  WHERE node = $1 AND remote_id = $2 FOR UPDATE) old \
+          WHERE s.id = old.id RETURNING s.id, old.tenant_id",
     )
     .bind(node)
     .bind(remote_id)
     .bind(now)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
-    if let Some(id) = id {
+    if let Some((id, _)) = found {
         sqlx::query("DELETE FROM contacts WHERE session_id = $1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
     }
-    tx.commit().await?;
-    Ok(u64::from(id.is_some()))
+    Ok(found)
 }
 
 pub async fn record_session_success(
@@ -432,16 +580,68 @@ pub struct NewMessage<'a> {
     pub expires_at: OffsetDateTime,
 }
 
-pub enum Inserted {
+/// Limits checked when a message is accepted. `None` means no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcceptLimits {
+    pub messages_per_day: Option<i64>,
+    pub messages_per_month: Option<i64>,
+    pub max_queued: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaPeriod {
+    Day,
+    Month,
+}
+
+impl QuotaPeriod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuotaPeriod::Day => "day",
+            QuotaPeriod::Month => "month",
+        }
+    }
+}
+
+/// Everything decided in the one transaction that accepts a message.
+pub struct Acceptance<'a> {
+    pub message: &'a NewMessage<'a>,
+    pub limits: AcceptLimits,
+    /// The UTC day and the first day of the UTC month of `message.now`.
+    pub day: Date,
+    pub month: Date,
+    /// When set (and the request has no idempotency key): an identical request accepted after
+    /// this instant makes this one a duplicate.
+    pub dedupe_after: Option<OffsetDateTime>,
+    pub audit: &'a AuditEntry<'a>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Accepted {
     New(Uuid),
     /// The idempotency key exists: its message id and request hash.
-    Existing {
+    Replayed {
         id: Uuid,
         request_hash: Vec<u8>,
     },
+    /// An identical request was accepted inside the duplicate window: its message.
+    Duplicate(Uuid),
+    QuotaExceeded {
+        period: QuotaPeriod,
+        limit: i64,
+    },
+    QueueFull {
+        limit: i64,
+    },
 }
 
-pub async fn insert_message(db: &PgPool, m: &NewMessage<'_>) -> sqlx::Result<Inserted> {
+/// Accepts a message: inserts it, counts it against the tenant's quotas and queue cap, and
+/// records it in the audit log, all or nothing. A replay or duplicate changes nothing and
+/// counts against nothing.
+pub async fn accept_message(db: &PgPool, a: &Acceptance<'_>) -> sqlx::Result<Accepted> {
+    let m = a.message;
+    let mut tx = db.begin().await?;
+
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO messages (id, tenant_id, api_key_id, idempotency_key, request_hash, \
                                recipient, body, pool, requested_session_id, status, \
@@ -460,20 +660,106 @@ pub async fn insert_message(db: &PgPool, m: &NewMessage<'_>) -> sqlx::Result<Ins
     .bind(m.requested_session_id)
     .bind(m.now)
     .bind(m.expires_at)
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
-    if let Some(id) = inserted {
-        return Ok(Inserted::New(id));
+    if inserted.is_none() {
+        tx.rollback().await?;
+        // Only a conflicting idempotency key skips the insert, so the key is set here.
+        let (id, request_hash): (Uuid, Vec<u8>) = sqlx::query_as(
+            "SELECT id, request_hash FROM messages WHERE tenant_id = $1 AND idempotency_key = $2",
+        )
+        .bind(m.tenant_id)
+        .bind(m.idempotency_key)
+        .fetch_one(db)
+        .await?;
+        return Ok(Accepted::Replayed { id, request_hash });
     }
-    // Only a conflicting idempotency key skips the insert, so the key is set here.
-    let (id, request_hash): (Uuid, Vec<u8>) = sqlx::query_as(
-        "SELECT id, request_hash FROM messages WHERE tenant_id = $1 AND idempotency_key = $2",
+
+    if let (None, Some(after)) = (m.idempotency_key, a.dedupe_after) {
+        // Takes the (tenant, request) slot unless a fresh message holds it. The unique index
+        // makes two identical concurrent requests wait for each other here. A message that
+        // ended `failed` was not delivered, so sending it again is not a duplicate.
+        let claimed: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO recent_requests (tenant_id, request_hash, message_id, created_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (tenant_id, request_hash) DO UPDATE SET \
+                 message_id = EXCLUDED.message_id, created_at = EXCLUDED.created_at \
+             WHERE recent_requests.created_at <= $5 \
+                OR (SELECT status FROM messages WHERE id = recent_requests.message_id) = 'failed' \
+             RETURNING message_id",
+        )
+        .bind(m.tenant_id)
+        .bind(m.request_hash)
+        .bind(m.id)
+        .bind(m.now)
+        .bind(after)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if claimed.is_none() {
+            tx.rollback().await?;
+            let existing: Uuid = sqlx::query_scalar(
+                "SELECT message_id FROM recent_requests \
+                 WHERE tenant_id = $1 AND request_hash = $2",
+            )
+            .bind(m.tenant_id)
+            .bind(m.request_hash)
+            .fetch_one(db)
+            .await?;
+            return Ok(Accepted::Duplicate(existing));
+        }
+    }
+
+    // Both counters in one statement, always in the same order: this row lock also makes the
+    // tenant's concurrent requests take turns, so the queue cap below is exact.
+    let usage: Vec<(String, i64)> = sqlx::query_as(
+        "INSERT INTO tenant_usage (tenant_id, period, period_start, messages, updated_at) \
+         VALUES ($1, 'day', $2, 1, $4), ($1, 'month', $3, 1, $4) \
+         ON CONFLICT (tenant_id, period, period_start) DO UPDATE SET \
+             messages = tenant_usage.messages + 1, updated_at = EXCLUDED.updated_at \
+         RETURNING period, messages",
     )
     .bind(m.tenant_id)
-    .bind(m.idempotency_key)
-    .fetch_one(db)
+    .bind(a.day)
+    .bind(a.month)
+    .bind(m.now)
+    .fetch_all(&mut *tx)
     .await?;
-    Ok(Inserted::Existing { id, request_hash })
+    for (period, limit) in [
+        (QuotaPeriod::Day, a.limits.messages_per_day),
+        (QuotaPeriod::Month, a.limits.messages_per_month),
+    ] {
+        let Some(limit) = limit else { continue };
+        let used = usage
+            .iter()
+            .find(|(p, _)| p == period.as_str())
+            .map(|(_, n)| *n)
+            .ok_or(sqlx::Error::RowNotFound)?;
+        if used > limit {
+            tx.rollback().await?;
+            return Ok(Accepted::QuotaExceeded { period, limit });
+        }
+    }
+
+    if let Some(limit) = a.limits.max_queued {
+        // Counts this message too. Bounded, so a deep queue cannot make the check slow.
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (SELECT 1 FROM messages \
+                                    WHERE tenant_id = $1 AND status IN ('queued', 'sending') \
+                                    LIMIT $2) q",
+        )
+        .bind(m.tenant_id)
+        .bind(limit.saturating_add(1))
+        .fetch_one(&mut *tx)
+        .await?;
+        if waiting > limit {
+            tx.rollback().await?;
+            return Ok(Accepted::QueueFull { limit });
+        }
+    }
+
+    insert_audit(&mut *tx, a.audit).await?;
+    tx.commit().await?;
+    Ok(Accepted::New(m.id))
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -495,7 +781,7 @@ pub struct MessageView {
 }
 
 pub async fn message_view(
-    db: &PgPool,
+    db: impl PgExecutor<'_>,
     tenant_id: Uuid,
     id: Uuid,
 ) -> sqlx::Result<Option<MessageView>> {
@@ -531,6 +817,10 @@ pub struct Claimed {
 }
 
 /// Claims up to `limit` due messages: queued and due, or held by an expired lease.
+///
+/// Tenants take turns: first every tenant's oldest due message, then every tenant's second
+/// oldest, and so on until the batch is full. One tenant's backlog therefore never keeps
+/// another tenant's messages out of a batch, and a single busy tenant still fills it.
 pub async fn claim_messages(
     db: &PgPool,
     now: OffsetDateTime,
@@ -538,13 +828,24 @@ pub async fn claim_messages(
     limit: i64,
 ) -> sqlx::Result<Vec<Claimed>> {
     sqlx::query_as(
-        "WITH due AS ( \
-             SELECT id, status AS prev_status FROM messages \
-             WHERE (status = 'queued' AND next_attempt_at <= $1) \
-                OR (status = 'sending' AND locked_until < $1) \
-             ORDER BY next_attempt_at, id \
-             LIMIT $3 \
-             FOR UPDATE SKIP LOCKED) \
+        "WITH candidates AS ( \
+             SELECT c.id, c.prev_status, c.next_attempt_at, \
+                    row_number() OVER (PARTITION BY t.id \
+                                       ORDER BY c.next_attempt_at, c.id) AS turn \
+               FROM tenants t \
+              CROSS JOIN LATERAL ( \
+                    SELECT m.id, m.status AS prev_status, m.next_attempt_at \
+                      FROM messages m \
+                     WHERE m.tenant_id = t.id \
+                       AND ((m.status = 'queued' AND m.next_attempt_at <= $1) \
+                         OR (m.status = 'sending' AND m.locked_until < $1)) \
+                     ORDER BY m.next_attempt_at, m.id \
+                     LIMIT $3 \
+                       FOR UPDATE OF m SKIP LOCKED) c), \
+         due AS ( \
+             SELECT id, prev_status FROM candidates \
+              ORDER BY turn, next_attempt_at, id \
+              LIMIT $3) \
          UPDATE messages m \
             SET status = 'sending', locked_until = $2, lease_id = gen_random_uuid(), \
                 updated_at = $1 \
@@ -586,7 +887,7 @@ pub async fn begin_attempt(
 }
 
 pub async fn mark_sent(
-    db: &PgPool,
+    db: impl PgExecutor<'_>,
     m: &Claimed,
     provider_message_id: Option<&str>,
     now: OffsetDateTime,
@@ -634,9 +935,32 @@ pub async fn requeue(
         == 1)
 }
 
+/// Gives a claimed message back unsent (shutdown): due at once, the pin kept, nothing else
+/// changed.
+pub async fn release(
+    db: &PgPool,
+    m: &Claimed,
+    pinned: bool,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE messages SET status = 'queued', next_attempt_at = $4, pinned = $3, \
+                             locked_until = NULL, lease_id = NULL, updated_at = $4 \
+         WHERE id = $1 AND lease_id = $2",
+    )
+    .bind(m.id)
+    .bind(m.lease_id)
+    .bind(pinned)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// Ends the message as `failed` or `unknown`.
 pub async fn finish(
-    db: &PgPool,
+    db: impl PgExecutor<'_>,
     m: &Claimed,
     status: FinalStatus,
     last_error: &str,
@@ -702,7 +1026,7 @@ pub async fn insert_attempt(db: &PgPool, a: &Attempt<'_>) -> sqlx::Result<()> {
 }
 
 /// Advances a message from a delivery receipt. Only moves forward: `to` is applied when the
-/// message's status is one of `from`.
+/// message's status is one of `from`. Returns `(tenant id, message id)` of each message moved.
 pub async fn apply_receipt(
     tx: &mut Transaction<'_, Postgres>,
     node: &str,
@@ -711,13 +1035,14 @@ pub async fn apply_receipt(
     to: &str,
     from: &[&str],
     now: OffsetDateTime,
-) -> sqlx::Result<u64> {
+) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
     let from: Vec<String> = from.iter().map(|s| (*s).to_owned()).collect();
-    Ok(sqlx::query(
+    sqlx::query_as(
         "UPDATE messages m SET status = $4, updated_at = $6 \
            FROM sessions s \
           WHERE s.node = $1 AND s.remote_id = $2 AND m.session_id = s.id \
-            AND m.provider_message_id = $3 AND m.status = ANY($5)",
+            AND m.provider_message_id = $3 AND m.status = ANY($5) \
+         RETURNING m.tenant_id, m.id",
     )
     .bind(node)
     .bind(remote_session_id)
@@ -725,9 +1050,8 @@ pub async fn apply_receipt(
     .bind(to)
     .bind(from)
     .bind(now)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected())
+    .fetch_all(&mut **tx)
+    .await
 }
 
 // ---- webhook de-duplication -------------------------------------------------------------------
@@ -762,4 +1086,1127 @@ pub async fn prune_webhook_events(db: &PgPool, before: OffsetDateTime) -> sqlx::
             .await?
             .rows_affected(),
     )
+}
+
+/// Old duplicate-suppression rows. The window is at most a day.
+pub async fn prune_recent_requests(db: &PgPool, before: OffsetDateTime) -> sqlx::Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM recent_requests WHERE created_at < $1")
+            .bind(before)
+            .execute(db)
+            .await?
+            .rows_affected(),
+    )
+}
+
+// ---- usage ------------------------------------------------------------------------------------
+
+/// Messages accepted in the UTC day and month given: `(day, month)`.
+pub async fn usage_counts(
+    db: &PgPool,
+    tenant_id: Uuid,
+    day: Date,
+    month: Date,
+) -> sqlx::Result<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT COALESCE((SELECT messages FROM tenant_usage \
+                           WHERE tenant_id = $1 AND period = 'day' AND period_start = $2), 0), \
+                COALESCE((SELECT messages FROM tenant_usage \
+                           WHERE tenant_id = $1 AND period = 'month' AND period_start = $3), 0)",
+    )
+    .bind(tenant_id)
+    .bind(day)
+    .bind(month)
+    .fetch_one(db)
+    .await
+}
+
+/// Messages of the tenant that are queued or being sent.
+pub async fn waiting_count(db: &PgPool, tenant_id: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE tenant_id = $1 AND status IN ('queued', 'sending')",
+    )
+    .bind(tenant_id)
+    .fetch_one(db)
+    .await
+}
+
+// ---- nodes: circuit breaker -------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct NodeRow {
+    pub name: String,
+    pub consecutive_failures: i32,
+    pub failing_since: Option<OffsetDateTime>,
+    pub circuit_opened_at: Option<OffsetDateTime>,
+    pub circuit_open_until: Option<OffsetDateTime>,
+    pub circuit_trips: i32,
+    pub circuit_closed_at: Option<OffsetDateTime>,
+    pub last_success_at: Option<OffsetDateTime>,
+    pub last_failure_at: Option<OffsetDateTime>,
+    pub last_error: Option<String>,
+}
+
+macro_rules! node_columns {
+    () => {
+        "name, consecutive_failures, failing_since, circuit_opened_at, \
+                            circuit_open_until, circuit_trips, circuit_closed_at, \
+                            last_success_at, last_failure_at, last_error"
+    };
+}
+
+pub async fn ensure_node(db: &PgPool, name: &str, now: OffsetDateTime) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO nodes (name, updated_at) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(name)
+        .bind(now)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn node_row(db: &PgPool, name: &str) -> sqlx::Result<Option<NodeRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        node_columns!(),
+        " FROM nodes WHERE name = $1"
+    ))
+    .bind(name)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn all_nodes(db: &PgPool) -> sqlx::Result<Vec<NodeRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        node_columns!(),
+        " FROM nodes ORDER BY name"
+    ))
+    .fetch_all(db)
+    .await
+}
+
+/// Counts a failure against the node (creating its row) and returns the row after it.
+pub async fn count_node_failure(
+    db: &PgPool,
+    name: &str,
+    error: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<NodeRow> {
+    sqlx::query_as(concat!(
+        "INSERT INTO nodes (name, consecutive_failures, failing_since, last_failure_at, \
+                            last_error, updated_at) \
+         VALUES ($1, 1, $2, $2, $3, $2) \
+         ON CONFLICT (name) DO UPDATE SET \
+             consecutive_failures = nodes.consecutive_failures + 1, \
+             failing_since = COALESCE(nodes.failing_since, EXCLUDED.failing_since), \
+             last_failure_at = EXCLUDED.last_failure_at, last_error = EXCLUDED.last_error, \
+             updated_at = EXCLUDED.updated_at \
+         RETURNING ",
+        node_columns!()
+    ))
+    .bind(name)
+    .bind(now)
+    .bind(error)
+    .fetch_one(db)
+    .await
+}
+
+/// Opens a closed circuit once the node has `threshold` failures in a row. `false` when it was
+/// already open (another failure got there first) or the node answered meanwhile.
+pub async fn open_node_circuit(
+    db: &PgPool,
+    name: &str,
+    now: OffsetDateTime,
+    until: OffsetDateTime,
+    trips: i32,
+    threshold: i32,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE nodes SET circuit_opened_at = $2, circuit_open_until = $3, circuit_trips = $4, \
+                          updated_at = $2 \
+         WHERE name = $1 AND circuit_opened_at IS NULL AND consecutive_failures >= $5",
+    )
+    .bind(name)
+    .bind(now)
+    .bind(until)
+    .bind(trips)
+    .bind(threshold)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Keeps an open circuit open after its probe failed. `false` when the open period had not
+/// ended (this failure was not the probe) or another probe already extended it.
+pub async fn reopen_node_circuit(
+    db: &PgPool,
+    name: &str,
+    now: OffsetDateTime,
+    until: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE nodes SET circuit_open_until = $3, circuit_trips = circuit_trips + 1, \
+                          updated_at = $2 \
+         WHERE name = $1 AND circuit_opened_at IS NOT NULL AND circuit_open_until <= $2",
+    )
+    .bind(name)
+    .bind(now)
+    .bind(until)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// What a node's row said just before a successful poll reset it.
+#[derive(Debug, Clone, Copy, FromRow)]
+pub struct NodeBefore {
+    pub failing_since: Option<OffsetDateTime>,
+    pub circuit_opened_at: Option<OffsetDateTime>,
+}
+
+/// The node answered a poll: clears its failures and closes its circuit. The row must exist
+/// ([`ensure_node`]).
+pub async fn node_poll_succeeded(
+    db: &PgPool,
+    name: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<NodeBefore>> {
+    sqlx::query_as(
+        "UPDATE nodes n SET consecutive_failures = 0, failing_since = NULL, \
+                            circuit_closed_at = CASE WHEN old.circuit_opened_at IS NOT NULL \
+                                                     THEN $2 ELSE n.circuit_closed_at END, \
+                            circuit_opened_at = NULL, circuit_open_until = NULL, \
+                            last_success_at = $2, updated_at = $2 \
+           FROM (SELECT name, failing_since, circuit_opened_at FROM nodes \
+                  WHERE name = $1 FOR UPDATE) old \
+          WHERE n.name = old.name \
+         RETURNING old.failing_since, old.circuit_opened_at",
+    )
+    .bind(name)
+    .bind(now)
+    .fetch_optional(db)
+    .await
+}
+
+/// Operator reset: closes the circuit and forgets the failures. `false`: no such node.
+pub async fn reset_node(
+    db: impl PgExecutor<'_>,
+    name: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE nodes SET consecutive_failures = 0, failing_since = NULL, circuit_trips = 0, \
+                          circuit_closed_at = CASE WHEN circuit_opened_at IS NOT NULL \
+                                                   THEN $2 ELSE circuit_closed_at END, \
+                          circuit_opened_at = NULL, circuit_open_until = NULL, updated_at = $2 \
+         WHERE name = $1",
+    )
+    .bind(name)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+// ---- sessions: recovery after a node outage ---------------------------------------------------
+
+/// A session in recovery, or one whose recovery just ended.
+#[derive(Debug, Clone, FromRow)]
+pub struct RecoveringSession {
+    pub id: Uuid,
+    pub remote_id: String,
+    pub tenant_id: Option<Uuid>,
+    pub status: String,
+    pub recovery_attempts: i32,
+}
+
+macro_rules! recovering_columns {
+    () => {
+        "id, remote_id, tenant_id, status, recovery_attempts"
+    };
+}
+
+/// Starts recovery for the node's assigned, linked sessions that are down without an engine.
+/// With `ready_since`, only those the node listed as ready at or after that instant (they were
+/// up until the outage); without it, every such session that has attempts left.
+pub async fn begin_recovery(
+    db: &PgPool,
+    node: &str,
+    now: OffsetDateTime,
+    ready_since: Option<OffsetDateTime>,
+) -> sqlx::Result<Vec<RecoveringSession>> {
+    sqlx::query_as(concat!(
+        "UPDATE sessions SET recovery_started_at = $2, recovery_attempts = 0, \
+                             recovery_next_at = $2, updated_at = $2 \
+         WHERE node = $1 AND tenant_id IS NOT NULL AND phone IS NOT NULL \
+           AND status = 'disconnected' AND NOT engine_loaded \
+           AND recovery_started_at IS NULL \
+           AND (($3::timestamptz IS NOT NULL AND last_ready_at >= $3) \
+             OR ($3::timestamptz IS NULL AND recovery_attempts = 0)) \
+         RETURNING ",
+        recovering_columns!()
+    ))
+    .bind(node)
+    .bind(now)
+    .bind(ready_since)
+    .fetch_all(db)
+    .await
+}
+
+/// Ends recovery for the node's sessions that are ready again.
+pub async fn finish_recovered(
+    db: &PgPool,
+    node: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<Vec<RecoveringSession>> {
+    sqlx::query_as(concat!(
+        "UPDATE sessions SET recovery_started_at = NULL, recovery_next_at = NULL, \
+                             recovery_attempts = 0, updated_at = $2 \
+         WHERE node = $1 AND recovery_started_at IS NOT NULL \
+           AND status = 'ready' AND engine_loaded \
+         RETURNING ",
+        recovering_columns!()
+    ))
+    .bind(node)
+    .bind(now)
+    .fetch_all(db)
+    .await
+}
+
+/// Gives up on the node's sessions that a start request cannot help (they need a person: a QR
+/// scan, an action on the phone), that were unassigned, or that used all their attempts and
+/// are still down. The attempts are kept, so they are not picked up again until seen ready.
+pub async fn abandon_recovery(
+    db: &PgPool,
+    node: &str,
+    now: OffsetDateTime,
+    max_attempts: i32,
+) -> sqlx::Result<Vec<RecoveringSession>> {
+    sqlx::query_as(concat!(
+        "UPDATE sessions SET recovery_started_at = NULL, recovery_next_at = NULL, \
+                             recovery_attempts = GREATEST(recovery_attempts, 1), updated_at = $2 \
+         WHERE node = $1 AND recovery_started_at IS NOT NULL \
+           AND (tenant_id IS NULL \
+             OR status NOT IN ('disconnected', 'initializing', 'authenticating', 'ready') \
+             OR (status = 'disconnected' AND NOT engine_loaded \
+                 AND recovery_attempts >= $3 AND recovery_next_at <= $2)) \
+         RETURNING ",
+        recovering_columns!()
+    ))
+    .bind(node)
+    .bind(now)
+    .bind(max_attempts)
+    .fetch_all(db)
+    .await
+}
+
+/// Forgets used-up attempts of sessions that are ready again without msgproxy's help.
+pub async fn reset_recovery_attempts(db: &PgPool, node: &str) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE sessions SET recovery_attempts = 0 \
+         WHERE node = $1 AND recovery_started_at IS NULL AND recovery_attempts > 0 \
+           AND status = 'ready' AND engine_loaded",
+    )
+    .bind(node)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+/// Takes up to `limit` of the node's sessions whose next start request is due, counting the
+/// attempt and scheduling the following one (`base × 2^attempts`, at most an hour) before the
+/// request is made, so two instances never start the same session twice.
+pub async fn claim_recovery_starts(
+    db: &PgPool,
+    node: &str,
+    now: OffsetDateTime,
+    max_attempts: i32,
+    retry_base_secs: f64,
+    limit: i64,
+) -> sqlx::Result<Vec<RecoveringSession>> {
+    sqlx::query_as(
+        "WITH due AS ( \
+             SELECT id FROM sessions \
+              WHERE node = $1 AND recovery_started_at IS NOT NULL \
+                AND status = 'disconnected' AND NOT engine_loaded \
+                AND recovery_attempts < $3 AND recovery_next_at <= $2 \
+              ORDER BY recovery_next_at, id \
+              LIMIT $5 \
+                FOR UPDATE SKIP LOCKED) \
+         UPDATE sessions s \
+            SET recovery_next_at = $2 + make_interval(secs => LEAST( \
+                    $4::float8 * power(2::float8, s.recovery_attempts), 3600::float8)), \
+                recovery_attempts = s.recovery_attempts + 1, updated_at = $2 \
+           FROM due WHERE s.id = due.id \
+         RETURNING s.id, s.remote_id, s.tenant_id, s.status, s.recovery_attempts",
+    )
+    .bind(node)
+    .bind(now)
+    .bind(max_attempts)
+    .bind(retry_base_secs)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Makes the messages waiting for these sessions (pinned to one, or asked to use one) due now.
+pub async fn wake_messages_for_sessions(
+    db: &PgPool,
+    sessions: &[Uuid],
+    now: OffsetDateTime,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE messages SET next_attempt_at = $2, updated_at = $2 \
+         WHERE status = 'queued' AND next_attempt_at > $2 \
+           AND ((pinned AND session_id = ANY($1)) \
+             OR (NOT pinned AND requested_session_id = ANY($1)))",
+    )
+    .bind(sessions)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+// ---- tenant webhooks: endpoint ----------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct EndpointRow {
+    pub tenant_id: Uuid,
+    pub url: String,
+    pub events: Vec<String>,
+    pub enabled: bool,
+    pub consecutive_failures: i32,
+    pub paused_until: Option<OffsetDateTime>,
+    pub last_success_at: Option<OffsetDateTime>,
+    pub last_failure_at: Option<OffsetDateTime>,
+    pub last_error: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+macro_rules! endpoint_columns {
+    () => {
+        "tenant_id, url, events, enabled, consecutive_failures, \
+                                paused_until, last_success_at, last_failure_at, last_error, \
+                                created_at, updated_at"
+    };
+}
+
+pub async fn endpoint(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<EndpointRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        endpoint_columns!(),
+        " FROM webhook_endpoints WHERE tenant_id = $1"
+    ))
+    .bind(tenant_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Creates the tenant's endpoint with `new_secret`, or updates it and keeps its secret.
+/// A changed URL starts with a clean record. Disabling skips the events still waiting.
+/// Returns the row and whether it was created.
+pub async fn put_endpoint(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    url: &str,
+    events: &[String],
+    enabled: bool,
+    new_secret: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<(EndpointRow, bool)> {
+    let created: Option<EndpointRow> = sqlx::query_as(concat!(
+        "INSERT INTO webhook_endpoints (tenant_id, url, secret, events, enabled, created_at, \
+                                        updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $6) \
+         ON CONFLICT (tenant_id) DO NOTHING RETURNING ",
+        endpoint_columns!()
+    ))
+    .bind(tenant_id)
+    .bind(url)
+    .bind(new_secret)
+    .bind(events)
+    .bind(enabled)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(row) = created {
+        return Ok((row, true));
+    }
+    let row: EndpointRow = sqlx::query_as(concat!(
+        "UPDATE webhook_endpoints SET \
+             consecutive_failures = CASE WHEN url = $2 THEN consecutive_failures ELSE 0 END, \
+             paused_until = CASE WHEN url = $2 THEN paused_until END, \
+             last_error = CASE WHEN url = $2 THEN last_error END, \
+             url = $2, events = $3, enabled = $4, updated_at = $5 \
+         WHERE tenant_id = $1 RETURNING ",
+        endpoint_columns!()
+    ))
+    .bind(tenant_id)
+    .bind(url)
+    .bind(events)
+    .bind(enabled)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !row.enabled {
+        skip_waiting_events(&mut **tx, tenant_id, now).await?;
+    }
+    Ok((row, false))
+}
+
+/// Replaces the endpoint's signing secret. `false`: the tenant has no endpoint.
+pub async fn rotate_endpoint_secret(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    secret: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE webhook_endpoints SET secret = $2, updated_at = $3 WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .bind(secret)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Removes the endpoint; the events still waiting are skipped (and kept). `false`: none.
+pub async fn delete_endpoint(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    let deleted = sqlx::query("DELETE FROM webhook_endpoints WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+        == 1;
+    if deleted {
+        skip_waiting_events(&mut **tx, tenant_id, now).await?;
+    }
+    Ok(deleted)
+}
+
+/// Marks the tenant's undelivered events `skipped`. An event a worker is delivering right now
+/// is included: the worker's result no longer applies (its lease is cleared).
+async fn skip_waiting_events(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE tenant_events SET status = 'skipped', locked_until = NULL, lease_id = NULL, \
+                                  updated_at = $2 \
+         WHERE tenant_id = $1 AND status IN ('pending', 'delivering')",
+    )
+    .bind(tenant_id)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+/// Ends the pause a failing endpoint is in (the tenant says it is fixed).
+pub async fn unpause_endpoint(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE webhook_endpoints SET paused_until = NULL, updated_at = $2 \
+         WHERE tenant_id = $1 AND paused_until IS NOT NULL",
+    )
+    .bind(tenant_id)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+// ---- tenant webhooks: events ------------------------------------------------------------------
+
+/// Whether the tenant's endpoint takes events of this type (enabled or not).
+pub async fn event_wanted(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    kind: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM webhook_endpoints \
+                         WHERE tenant_id = $1 AND (cardinality(events) = 0 OR $2 = ANY (events)))",
+    )
+    .bind(tenant_id)
+    .bind(kind)
+    .fetch_one(conn)
+    .await
+}
+
+pub struct NewEvent<'a> {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub kind: &'a str,
+    pub message_id: Option<Uuid>,
+    pub payload: &'a serde_json::Value,
+    pub now: OffsetDateTime,
+}
+
+/// Writes an event to the outbox if the tenant's endpoint takes its type: `pending` when the
+/// endpoint is enabled, `skipped` (kept for replay) when it is disabled.
+pub async fn insert_event(conn: &mut PgConnection, e: &NewEvent<'_>) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "INSERT INTO tenant_events (id, tenant_id, type, message_id, payload, status, \
+                                    next_attempt_at, created_at, updated_at) \
+         SELECT $1, w.tenant_id, $3, $4, $5, \
+                CASE WHEN w.enabled THEN 'pending' ELSE 'skipped' END, $6, $6, $6 \
+           FROM webhook_endpoints w \
+          WHERE w.tenant_id = $2 AND (cardinality(w.events) = 0 OR $3 = ANY (w.events))",
+    )
+    .bind(e.id)
+    .bind(e.tenant_id)
+    .bind(e.kind)
+    .bind(e.message_id)
+    .bind(sqlx::types::Json(e.payload))
+    .bind(e.now)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct EventRow {
+    pub id: Uuid,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub status: String,
+    pub message_id: Option<Uuid>,
+    pub attempts: i32,
+    pub replays: i32,
+    pub next_attempt_at: OffsetDateTime,
+    pub last_http_status: Option<i32>,
+    pub last_error: Option<String>,
+    pub delivered_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub payload: sqlx::types::Json<serde_json::Value>,
+}
+
+macro_rules! event_columns {
+    () => {
+        "id, type, status, message_id, attempts, replays, next_attempt_at, \
+                             last_http_status, last_error, delivered_at, created_at, \
+                             updated_at, payload"
+    };
+}
+
+pub async fn event(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<EventRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        event_columns!(),
+        " FROM tenant_events WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EventFilter {
+    pub status: Option<String>,
+    pub kind: Option<String>,
+    pub message_id: Option<Uuid>,
+    /// Only events older than this one (`created_at`, `id`), for paging.
+    pub before: Option<(OffsetDateTime, Uuid)>,
+}
+
+/// The tenant's events, newest first.
+pub async fn list_events(
+    db: &PgPool,
+    tenant_id: Uuid,
+    filter: &EventFilter,
+    limit: i64,
+) -> sqlx::Result<Vec<EventRow>> {
+    let (before_at, before_id) = filter.before.unzip();
+    sqlx::query_as(concat!(
+        "SELECT ",
+        event_columns!(),
+        " FROM tenant_events \
+         WHERE tenant_id = $1 \
+           AND ($2::text IS NULL OR status = $2) \
+           AND ($3::text IS NULL OR type = $3) \
+           AND ($4::uuid IS NULL OR message_id = $4) \
+           AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6)) \
+         ORDER BY created_at DESC, id DESC LIMIT $7"
+    ))
+    .bind(tenant_id)
+    .bind(filter.status.as_deref())
+    .bind(filter.kind.as_deref())
+    .bind(filter.message_id)
+    .bind(before_at)
+    .bind(before_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DeliveryRow {
+    pub attempt: i32,
+    pub replay: i32,
+    pub started_at: OffsetDateTime,
+    pub finished_at: OffsetDateTime,
+    pub success: bool,
+    pub http_status: Option<i32>,
+    pub error: Option<String>,
+}
+
+/// The delivery log of an event, oldest first (the newest 100).
+pub async fn event_deliveries(db: &PgPool, event_id: Uuid) -> sqlx::Result<Vec<DeliveryRow>> {
+    sqlx::query_as(
+        "SELECT attempt, replay, started_at, finished_at, success, http_status, error FROM ( \
+             SELECT * FROM tenant_event_deliveries WHERE event_id = $1 \
+              ORDER BY id DESC LIMIT 100) d \
+         ORDER BY id",
+    )
+    .bind(event_id)
+    .fetch_all(db)
+    .await
+}
+
+/// An event held by one delivery worker, with where and how to send it.
+#[derive(Debug, Clone, FromRow)]
+pub struct ClaimedEvent {
+    pub id: Uuid,
+    pub lease_id: Uuid,
+    pub tenant_id: Uuid,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub payload: sqlx::types::Json<serde_json::Value>,
+    /// This delivery's number since the event was created or last replayed (1-based).
+    pub attempts: i32,
+    pub replays: i32,
+    pub url: String,
+    pub secret: String,
+}
+
+/// Claims up to `limit` due events of enabled endpoints that are not paused, at most
+/// `per_tenant` for one tenant, tenants taking turns as in [`claim_messages`].
+pub async fn claim_events(
+    db: &PgPool,
+    now: OffsetDateTime,
+    lease_until: OffsetDateTime,
+    limit: i64,
+    per_tenant: i64,
+) -> sqlx::Result<Vec<ClaimedEvent>> {
+    sqlx::query_as(
+        "WITH candidates AS ( \
+             SELECT c.id, c.next_attempt_at, \
+                    row_number() OVER (PARTITION BY w.tenant_id \
+                                       ORDER BY c.next_attempt_at, c.id) AS turn \
+               FROM webhook_endpoints w \
+              CROSS JOIN LATERAL ( \
+                    SELECT e.id, e.next_attempt_at \
+                      FROM tenant_events e \
+                     WHERE e.tenant_id = w.tenant_id \
+                       AND ((e.status = 'pending' AND e.next_attempt_at <= $1) \
+                         OR (e.status = 'delivering' AND e.locked_until < $1)) \
+                     ORDER BY e.next_attempt_at, e.id \
+                     LIMIT $4 \
+                       FOR UPDATE OF e SKIP LOCKED) c \
+              WHERE w.enabled AND (w.paused_until IS NULL OR w.paused_until <= $1)), \
+         due AS ( \
+             SELECT id FROM candidates ORDER BY turn, next_attempt_at, id LIMIT $3) \
+         UPDATE tenant_events e \
+            SET status = 'delivering', locked_until = $2, lease_id = gen_random_uuid(), \
+                attempts = e.attempts + 1, updated_at = $1 \
+           FROM due, webhook_endpoints w \
+          WHERE e.id = due.id AND w.tenant_id = e.tenant_id \
+         RETURNING e.id, e.lease_id, e.tenant_id, e.type, e.payload, e.attempts, e.replays, \
+                   w.url, w.secret",
+    )
+    .bind(now)
+    .bind(lease_until)
+    .bind(limit)
+    .bind(per_tenant)
+    .fetch_all(db)
+    .await
+}
+
+/// What becomes of an event after a delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterDelivery {
+    Delivered,
+    RetryAt(OffsetDateTime),
+    Failed,
+}
+
+pub struct DeliveryOutcome<'a> {
+    pub started_at: OffsetDateTime,
+    pub finished_at: OffsetDateTime,
+    pub http_status: Option<i32>,
+    pub error: Option<&'a str>,
+    pub after: AfterDelivery,
+    /// How long a failure pauses the endpoint: `base × 2^failures`, at most `max`, in seconds.
+    pub pause_base_secs: f64,
+    pub pause_max_secs: f64,
+}
+
+/// Records a delivery: the log row, the event's new state (only while this worker still holds
+/// it) and the endpoint's health. `false` when the lease was lost.
+pub async fn complete_delivery(
+    db: &PgPool,
+    e: &ClaimedEvent,
+    o: &DeliveryOutcome<'_>,
+) -> sqlx::Result<bool> {
+    let success = o.after == AfterDelivery::Delivered;
+    let (status, next) = match o.after {
+        AfterDelivery::Delivered => ("delivered", None),
+        AfterDelivery::RetryAt(at) => ("pending", Some(at)),
+        AfterDelivery::Failed => ("failed", None),
+    };
+    let mut tx = db.begin().await?;
+    sqlx::query(
+        "INSERT INTO tenant_event_deliveries (event_id, attempt, replay, started_at, \
+                                              finished_at, success, http_status, error) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(e.id)
+    .bind(e.attempts)
+    .bind(e.replays)
+    .bind(o.started_at)
+    .bind(o.finished_at)
+    .bind(success)
+    .bind(o.http_status)
+    .bind(o.error)
+    .execute(&mut *tx)
+    .await?;
+    let applied = sqlx::query(
+        "UPDATE tenant_events SET status = $3, next_attempt_at = COALESCE($4, next_attempt_at), \
+                                  last_http_status = $5, last_error = $6, \
+                                  delivered_at = CASE WHEN $3 = 'delivered' THEN $7 \
+                                                      ELSE delivered_at END, \
+                                  locked_until = NULL, lease_id = NULL, updated_at = $7 \
+         WHERE id = $1 AND lease_id = $2",
+    )
+    .bind(e.id)
+    .bind(e.lease_id)
+    .bind(status)
+    .bind(next)
+    .bind(o.http_status)
+    .bind(o.error)
+    .bind(o.finished_at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if success {
+        sqlx::query(
+            "UPDATE webhook_endpoints SET consecutive_failures = 0, paused_until = NULL, \
+                                          last_success_at = $2, last_error = NULL \
+             WHERE tenant_id = $1 AND url = $3",
+        )
+        .bind(e.tenant_id)
+        .bind(o.finished_at)
+        .bind(&e.url)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE webhook_endpoints SET \
+                 paused_until = $2 + make_interval(secs => LEAST( \
+                     $4::float8 * power(2::float8, LEAST(consecutive_failures, 20)), \
+                     $5::float8)), \
+                 consecutive_failures = consecutive_failures + 1, \
+                 last_failure_at = $2, last_error = $3 \
+             WHERE tenant_id = $1 AND url = $6",
+        )
+        .bind(e.tenant_id)
+        .bind(o.finished_at)
+        .bind(o.error)
+        .bind(o.pause_base_secs)
+        .bind(o.pause_max_secs)
+        .bind(&e.url)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(applied)
+}
+
+/// Gives a claimed event back undelivered (shutdown): due at once, the attempt not counted.
+pub async fn release_event(
+    db: &PgPool,
+    e: &ClaimedEvent,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE tenant_events SET status = 'pending', attempts = GREATEST(attempts - 1, 0), \
+                                  next_attempt_at = $3, locked_until = NULL, lease_id = NULL, \
+                                  updated_at = $3 \
+         WHERE id = $1 AND lease_id = $2",
+    )
+    .bind(e.id)
+    .bind(e.lease_id)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Schedules one event for delivery again, with a fresh set of attempts. Works on any event no
+/// worker is delivering at this moment; `None` when there is no such event.
+pub async fn replay_event(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<EventRow>> {
+    sqlx::query_as(concat!(
+        "UPDATE tenant_events SET status = 'pending', attempts = 0, replays = replays + 1, \
+                                  next_attempt_at = $3, locked_until = NULL, lease_id = NULL, \
+                                  updated_at = $3 \
+         WHERE tenant_id = $1 AND id = $2 \
+           AND (status <> 'delivering' OR locked_until < $3) \
+         RETURNING ",
+        event_columns!()
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .bind(now)
+    .fetch_optional(conn)
+    .await
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayFilter {
+    /// Statuses to replay, from `failed`, `skipped`, `delivered`, `pending`.
+    pub statuses: Vec<String>,
+    pub kind: Option<String>,
+    pub message_id: Option<Uuid>,
+    pub since: Option<OffsetDateTime>,
+    pub until: Option<OffsetDateTime>,
+    /// Only events after this one (`created_at`, `id`): where an earlier call stopped.
+    pub after: Option<(OffsetDateTime, Uuid)>,
+}
+
+/// What a bulk replay did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Replayed {
+    pub count: u64,
+    /// The last event scheduled, when more events match after it: the next call's `after`.
+    pub next_after: Option<Uuid>,
+}
+
+/// Schedules the matching events for delivery again, oldest first, at most `limit`.
+///
+/// Paging goes by position (`after`), never by status: a replayed event may be delivered and
+/// match the same statuses again before the next call, and must not be picked a second time.
+pub async fn replay_events(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    filter: &ReplayFilter,
+    limit: i64,
+    now: OffsetDateTime,
+) -> sqlx::Result<Replayed> {
+    macro_rules! replay_match {
+        () => {
+            "tenant_id = $1 AND status = ANY($2) \
+             AND ($3::text IS NULL OR type = $3) \
+             AND ($4::uuid IS NULL OR message_id = $4) \
+             AND ($5::timestamptz IS NULL OR created_at >= $5) \
+             AND ($6::timestamptz IS NULL OR created_at <= $6) \
+             AND ($7::timestamptz IS NULL OR (created_at, id) > ($7, $8))"
+        };
+    }
+    let (after_at, after_id) = filter.after.unzip();
+    let scheduled: Vec<(OffsetDateTime, Uuid)> = sqlx::query_as(concat!(
+        "WITH picked AS ( \
+             SELECT id FROM tenant_events WHERE ",
+        replay_match!(),
+        " \
+              ORDER BY created_at, id LIMIT $10 FOR UPDATE SKIP LOCKED) \
+         UPDATE tenant_events e \
+            SET status = 'pending', attempts = 0, replays = e.replays + 1, \
+                next_attempt_at = $9, locked_until = NULL, lease_id = NULL, updated_at = $9 \
+           FROM picked WHERE e.id = picked.id \
+         RETURNING e.created_at, e.id"
+    ))
+    .bind(tenant_id)
+    .bind(&filter.statuses)
+    .bind(filter.kind.as_deref())
+    .bind(filter.message_id)
+    .bind(filter.since)
+    .bind(filter.until)
+    .bind(after_at)
+    .bind(after_id)
+    .bind(now)
+    .bind(limit)
+    .fetch_all(&mut *conn)
+    .await?;
+    let count = scheduled.len() as u64;
+    let Some((last_at, last_id)) = scheduled.into_iter().max() else {
+        return Ok(Replayed {
+            count: 0,
+            next_after: None,
+        });
+    };
+    let more: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM tenant_events WHERE ",
+        replay_match!(),
+        ")"
+    ))
+    .bind(tenant_id)
+    .bind(&filter.statuses)
+    .bind(filter.kind.as_deref())
+    .bind(filter.message_id)
+    .bind(filter.since)
+    .bind(filter.until)
+    .bind(last_at)
+    .bind(last_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Replayed {
+        count,
+        next_after: more.then_some(last_id),
+    })
+}
+
+/// Deletes finished events (and, by cascade, their delivery log) created before `before`,
+/// `limit` at a time.
+pub async fn prune_events(db: &PgPool, before: OffsetDateTime, limit: i64) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "DELETE FROM tenant_events WHERE id IN ( \
+             SELECT id FROM tenant_events \
+              WHERE created_at < $1 AND status IN ('delivered', 'failed', 'skipped') \
+              LIMIT $2)",
+    )
+    .bind(before)
+    .bind(limit)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+// ---- audit log --------------------------------------------------------------------------------
+
+pub struct AuditEntry<'a> {
+    pub at: OffsetDateTime,
+    pub tenant_id: Option<Uuid>,
+    /// `api_key`, `operator` or `system`.
+    pub actor_type: &'a str,
+    pub actor_id: Option<&'a str>,
+    pub actor_name: Option<&'a str>,
+    pub action: &'a str,
+    pub target_type: Option<&'a str>,
+    pub target_id: Option<&'a str>,
+    pub detail: &'a serde_json::Value,
+    pub ip: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+}
+
+pub async fn insert_audit(db: impl PgExecutor<'_>, a: &AuditEntry<'_>) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO audit_log (at, tenant_id, actor_type, actor_id, actor_name, action, \
+                                target_type, target_id, detail, ip, request_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(a.at)
+    .bind(a.tenant_id)
+    .bind(a.actor_type)
+    .bind(a.actor_id)
+    .bind(a.actor_name)
+    .bind(a.action)
+    .bind(a.target_type)
+    .bind(a.target_id)
+    .bind(sqlx::types::Json(a.detail))
+    .bind(a.ip)
+    .bind(a.request_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AuditRow {
+    pub id: i64,
+    pub at: OffsetDateTime,
+    pub tenant_id: Option<Uuid>,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub actor_name: Option<String>,
+    pub action: String,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub detail: sqlx::types::Json<serde_json::Value>,
+    pub ip: Option<String>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditFilter {
+    /// `Some`: only this tenant's records. `None`: every record (operators).
+    pub tenant_id: Option<Uuid>,
+    pub action: Option<String>,
+    /// Only records with a smaller id, for paging.
+    pub before: Option<i64>,
+}
+
+/// Audit records, newest first.
+pub async fn list_audit(
+    db: &PgPool,
+    filter: &AuditFilter,
+    limit: i64,
+) -> sqlx::Result<Vec<AuditRow>> {
+    sqlx::query_as(
+        "SELECT id, at, tenant_id, actor_type, actor_id, actor_name, action, target_type, \
+                target_id, detail, ip, request_id \
+         FROM audit_log \
+         WHERE ($1::uuid IS NULL OR tenant_id = $1) \
+           AND ($2::text IS NULL OR action = $2) \
+           AND ($3::bigint IS NULL OR id < $3) \
+         ORDER BY id DESC LIMIT $4",
+    )
+    .bind(filter.tenant_id)
+    .bind(filter.action.as_deref())
+    .bind(filter.before)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+pub async fn prune_audit(db: &PgPool, before: OffsetDateTime) -> sqlx::Result<u64> {
+    Ok(sqlx::query("DELETE FROM audit_log WHERE at < $1")
+        .bind(before)
+        .execute(db)
+        .await?
+        .rows_affected())
+}
+
+/// Indexes a failed `CREATE INDEX CONCURRENTLY` left behind: they exist but are never used.
+pub async fn invalid_indexes(db: &PgPool) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+          WHERE NOT i.indisvalid AND c.relnamespace = current_schema()::regnamespace \
+          ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
 }

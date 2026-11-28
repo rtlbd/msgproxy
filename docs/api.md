@@ -13,6 +13,34 @@ Authorization: Bearer mpk_<64 hex characters>
 Create keys with `msgproxy key create --tenant <name>`; the key is printed once. A missing,
 malformed, unknown or revoked key answers `401`.
 
+Every response carries `X-Request-Id`. Send your own (`X-Request-Id`, 1–64 characters of
+`[A-Za-z0-9._-]`) and msgproxy uses it, in the response and in the [audit log](#get-v1audit-logs);
+otherwise it generates one.
+
+## Limits
+
+Each tenant is on a **plan** (`msgproxy plan list`; new tenants start on `default`). A plan sets:
+
+| Limit | Refusal | Meaning |
+|---|---|---|
+| Requests per minute, with a burst | `429 rate_limited` | Every authenticated request takes one token from the tenant's bucket; the bucket holds `burst` tokens and refills at the per-minute rate. Counted per tenant (all its keys together), on every `/v1` route. |
+| Messages per UTC day and per UTC calendar month | `429 quota_exceeded` | Messages **accepted** (`202`). A retry that returns an existing message, and any refused request, counts nothing. A message that later fails still counts. |
+| Messages waiting at once | `429 queue_full` | Messages that are `queued` or `sending`. Send again when some have gone out. |
+
+Every `429` has a `Retry-After` header in seconds: until the next token, until the quota period
+ends (midnight UTC, or the first of the month), or a short pause for a full queue.
+
+When the plan has a rate limit, every response to an authenticated request also has:
+
+| Header | |
+|---|---|
+| `X-RateLimit-Limit` | The plan's requests per minute |
+| `X-RateLimit-Remaining` | Requests that can be made right now without waiting |
+| `X-RateLimit-Reset` | Seconds until the bucket is full again |
+
+One tenant reaching any of these limits changes nothing for the others. `GET /v1/usage` shows
+where a tenant stands.
+
 ## Errors
 
 ```json
@@ -22,7 +50,12 @@ malformed, unknown or revoked key answers `401`.
 | Status | `code` | When |
 |---|---|---|
 | `401` | `unauthorized` | No valid API key |
-| `404` | `not_found` | Unknown message, route or node |
+| `404` | `not_found` | Unknown message, event, route or node; no webhook endpoint configured |
+| `409` | `webhook_not_configured`, `webhook_disabled` | A replay was asked for, but there is no enabled endpoint to send to |
+| `409` | `event_in_delivery` | The event is being delivered right now; try again in a moment |
+| `429` | `rate_limited` | More requests than the plan's rate ([Limits](#limits)) |
+| `429` | `quota_exceeded` | The plan's daily or monthly message quota is used up |
+| `429` | `queue_full` | Too many of the tenant's messages are waiting |
 | `422` | `invalid_body` | Not JSON, missing `to`/`text`, or an unknown field |
 | `422` | `invalid_recipient` | `to` is not an international phone number |
 | `422` | `invalid_text` | `text` empty or longer than 4096 characters |
@@ -32,6 +65,10 @@ malformed, unknown or revoked key answers `401`.
 | `422` | `invalid_ttl` | `ttl_seconds` outside 30–43200 |
 | `422` | `invalid_idempotency_key` | Not 1–255 printable ASCII characters |
 | `422` | `idempotency_key_reused` | The key was used for a different request |
+| `422` | `invalid_url` | A webhook URL that is not allowed (see [`PUT /v1/webhook`](#put-v1webhook)) |
+| `422` | `invalid_events` | An unknown event type |
+| `422` | `invalid_statuses`, `invalid_range`, `invalid_limit`, `invalid_after` | A bad bulk-replay request |
+| `422` | `invalid_query` | A bad query parameter |
 | `500` | `internal` | Logged on the server |
 
 ## `POST /v1/messages`
@@ -56,9 +93,18 @@ curl -sS -X POST "$MP/v1/messages" \
 `Idempotency-Key` (optional header): retrying with the same key and the same request returns the
 same message with `200` instead of queueing another. "The same request" compares the normalised
 `to`, `text`, `session`, `pool` and `ttl_seconds`. A different request with a used key answers
-`422 idempotency_key_reused`. Keys are scoped to the tenant and never expire.
+`422 idempotency_key_reused`. Keys are scoped to the tenant and never expire. Several requests
+with the same key at the same moment still queue exactly one message.
 
-**`202 Accepted`** (new) or **`200 OK`** (idempotent replay), with the message:
+**Without a key**, two identical requests are two messages, unless the server sets a duplicate
+window (`limits.dedupe_window_secs`, off by default). With a window, an identical request from
+the same tenant within it returns the earlier message instead of queueing a second one. If the
+earlier message ended `failed` (it was not delivered), the new request is accepted as a new
+message. Requests that carry an `Idempotency-Key` are not affected by the window.
+
+**`202 Accepted`** (new) or **`200 OK`** with the header `Idempotent-Replayed: true` (an existing
+message was returned: nothing new was queued, and nothing counted against a quota), with the
+message:
 
 ```json
 {
@@ -116,6 +162,7 @@ The tenant's sessions with their health, every pool:
       "eligible": true,
       "score": 97,
       "reasons": [],
+      "recovering": false,
       "consecutive_failures": 0,
       "sent_last_minute": 2,
       "sent_last_day": 113,
@@ -130,8 +177,257 @@ The tenant's sessions with their health, every pool:
 
 `reasons` lists why a session is not `eligible`: `status_<status>`, `engine_not_loaded`,
 `stale`, `restricted_<kind>`, `cooling_down`, `minute_budget_exhausted`,
-`day_budget_exhausted`, `idle`, `node_not_configured`. The rules and the score are in
-[architecture.md](architecture.md#session-health).
+`day_budget_exhausted`, `idle`, `node_not_configured`, `node_circuit_open` (the session's node
+does not answer; see [architecture.md](architecture.md#node-circuit-breaker)). The rules and the
+score are in [architecture.md](architecture.md#session-health).
+
+`recovering` is `true` while msgproxy is starting the session again after its node restarted
+([architecture.md](architecture.md#session-recovery)).
+
+## `GET /v1/usage`
+
+The tenant's plan and where it stands against it. `limit: null` and `rate_limit: null` mean
+"no limit".
+
+```json
+{
+  "plan": "pro",
+  "rate_limit": { "requests_per_minute": 600, "burst": 60 },
+  "messages": {
+    "day":   { "used": 113,  "limit": 5000,   "resets_at": "2026-11-29T00:00:00Z" },
+    "month": { "used": 8214, "limit": 100000, "resets_at": "2026-12-01T00:00:00Z" }
+  },
+  "queue": { "waiting": 4, "limit": 10000 }
+}
+```
+
+## Webhooks
+
+msgproxy can tell your server when a message changes, instead of you polling
+`GET /v1/messages/{id}`. Each tenant has at most one endpoint.
+
+| Event `type` | When |
+|---|---|
+| `message.sent` | The gateway accepted the message |
+| `message.delivered` | WhatsApp delivered it to the phone |
+| `message.read` | The recipient read it |
+| `message.failed` | It was refused, expired, ran out of attempts, or WhatsApp reported a failure |
+| `message.unknown` | It may have been sent: the gateway could not tell |
+
+### What your endpoint receives
+
+```
+POST <your url>
+Content-Type: application/json
+X-Msgproxy-Event-Id: 5f0c8e0e-4a36-4a52-9d0a-0d3a6a1b7f10
+X-Msgproxy-Event-Type: message.sent
+X-Msgproxy-Delivery-Attempt: 1
+X-Msgproxy-Timestamp: 1764324000
+X-Msgproxy-Signature: sha256=3f1c…
+X-Msgproxy-Replay: 1                  (only on a replay: which one)
+
+{
+  "id": "5f0c8e0e-4a36-4a52-9d0a-0d3a6a1b7f10",
+  "type": "message.sent",
+  "created_at": "2026-11-28T10:00:00.123Z",
+  "data": { "message": { …the message exactly as GET /v1/messages/{id} showed it then… } }
+}
+```
+
+Answer `2xx` within 10 seconds (`webhooks.timeout_secs`). Anything else, including a redirect, is a
+failed delivery.
+
+**Verify the signature** before trusting a request. It is
+`sha256=` + hex(HMAC-SHA256(secret, `<X-Msgproxy-Timestamp>` + `.` + raw body)):
+
+```python
+import hmac, hashlib, time
+
+def verify(secret: str, headers, raw_body: bytes) -> bool:
+    timestamp = headers["X-Msgproxy-Timestamp"]
+    if abs(time.time() - int(timestamp)) > 300:       # refuse old requests presented again
+        return False
+    expected = "sha256=" + hmac.new(
+        secret.encode(), timestamp.encode() + b"." + raw_body, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, headers["X-Msgproxy-Signature"])
+```
+
+Use the raw bytes of the body, not a re-serialised JSON.
+
+**Delivery is at least once.** An event is sent again until your endpoint answers `2xx`: after
+30 s, 1 min, 2 min, … up to an hour apart, 12 times in all by default (about five hours). Then
+it is `failed` and waits for a [replay](#post-v1eventsidreplay). The same event may also arrive
+twice (a retry after a timeout you did answer, or a replay). **`X-Msgproxy-Event-Id` is the same
+on every delivery of one event: keep the ids you have processed and ignore repeats.** Events of
+different messages, and sometimes of one message, can arrive out of order; the message's
+`status` and `updated_at` say what is current.
+
+While an endpoint keeps failing, msgproxy leaves it alone for a growing pause (10 s up to
+5 min) instead of trying every event; the events wait and lose no attempt during the pause.
+
+### `PUT /v1/webhook`
+
+Creates or changes the endpoint.
+
+| Field | Type | |
+|---|---|---|
+| `url` | string, required | `https://…`, at most 2048 characters, no credentials (`user:pass@`) and no fragment. It must be a public address: private, loopback and link-local addresses are refused, both here and at every delivery (the address a name resolves to is checked each time). An operator can relax this (`webhooks.allow_http`, `webhooks.allow_private_addresses`). |
+| `events` | array of strings | Event types to send. Absent or empty: all. Only subscribed types are recorded, so only they can be replayed. |
+| `enabled` | boolean | Default `true`. `false` keeps the endpoint but sends nothing: events are stored as `skipped` and can be replayed later. |
+
+**`201 Created`** the first time, with the signing **`secret`** (`whsec_…`). It is shown only in
+this answer and in the answer to a rotation: store it. **`200 OK`** on a change, without the
+secret.
+
+```json
+{
+  "url": "https://example.com/hooks/msgproxy",
+  "events": [],
+  "enabled": true,
+  "consecutive_failures": 0,
+  "paused_until": null,
+  "last_success_at": null,
+  "last_failure_at": null,
+  "last_error": null,
+  "created_at": "2026-11-28T10:00:00.123Z",
+  "updated_at": "2026-11-28T10:00:00.123Z",
+  "secret": "whsec_4f6c…"
+}
+```
+
+### `GET /v1/webhook`
+
+The endpoint and its health (`consecutive_failures`, `paused_until`, `last_error`), without the
+secret. `404` when none is configured.
+
+### `POST /v1/webhook/secret`
+
+Replaces the signing secret and returns the endpoint with the new `secret`. Deliveries from then
+on are signed with it.
+
+### `DELETE /v1/webhook`
+
+Removes the endpoint (`204`). Events still waiting become `skipped`; they are kept and can be
+replayed to a later endpoint.
+
+## Events and replay
+
+Every event for a tenant with an endpoint is stored (`webhooks.retention_days`, 30 by default),
+whether or not it could be delivered, so nothing is lost when your endpoint is down.
+
+| Event `status` | Meaning |
+|---|---|
+| `pending` | Waiting for its first delivery or a retry (`next_attempt_at`) |
+| `delivering` | Being sent right now |
+| `delivered` | Your endpoint answered `2xx` |
+| `failed` | Every attempt failed. Not retried again on its own. |
+| `skipped` | Not sent: the endpoint was disabled or removed at the time |
+
+### `GET /v1/events`
+
+Newest first. Query parameters: `status`, `type`, `message_id`, `limit` (1–100, default 50) and
+`before` (the `next_before` of the previous page).
+
+```json
+{
+  "events": [
+    {
+      "id": "5f0c8e0e-4a36-4a52-9d0a-0d3a6a1b7f10",
+      "type": "message.sent",
+      "status": "failed",
+      "message_id": "1a41a96c-dbf3-4b85-8757-2a0524deae03",
+      "attempts": 12,
+      "replays": 0,
+      "next_attempt_at": null,
+      "last_http_status": 503,
+      "last_error": "HTTP 503",
+      "delivered_at": null,
+      "created_at": "2026-11-28T10:00:00.123Z",
+      "updated_at": "2026-11-28T15:07:12.456Z"
+    }
+  ],
+  "next_before": null
+}
+```
+
+### `GET /v1/events/{id}`
+
+One event, with the `payload` that is sent and its `deliveries` (the log of every attempt:
+`attempt`, `replay`, `success`, `http_status`, `error`, `started_at`, `finished_at`).
+
+### `POST /v1/events/{id}/replay`
+
+Sends one event again, now, with a fresh set of attempts, whatever its status (`409
+event_in_delivery` only while a delivery of it is in progress). The delivery has the same
+`X-Msgproxy-Event-Id` and body as before, plus `X-Msgproxy-Replay`. A pause the endpoint was in
+ends. Answers the event (`status: "pending"`). Needs an enabled endpoint.
+
+### `POST /v1/events/replay`
+
+Sends many events again, oldest first.
+
+```bash
+# Everything the endpoint never got since it went down:
+curl -sS -X POST "$MP/v1/events/replay" -H "Authorization: Bearer $MP_KEY" \
+  -H 'Content-Type: application/json' -d '{"since": "2026-11-28T09:00:00Z"}'
+# -> {"replayed": 412, "more": false, "next_after": null}
+```
+
+| Field | Type | |
+|---|---|---|
+| `statuses` | array | Which events: any of `failed`, `skipped`, `delivered`, `pending`. Default `["failed", "skipped"]`: those the endpoint never got. Add `delivered` when the receiver lost events it had acknowledged. |
+| `type` | string | Only this event type |
+| `message_id` | uuid | Only this message's events |
+| `since`, `until` | RFC 3339 | Only events created in this range |
+| `limit` | integer | 1–1000 per call, default 1000 |
+| `after` | uuid | Continue after this event: the `next_after` of the previous call |
+
+`more: true` means more events match after the last one scheduled: call again with the same
+body plus `"after": <next_after>`. Paging goes by position, so each matching event is replayed
+once per pass, even when replayed events are delivered again between the calls.
+
+```json
+{ "replayed": 1000, "more": true, "next_after": "8b1f0c1e-2d0a-4c58-9d3e-51a1f2a0c9aa" }
+```
+
+## `GET /v1/audit-logs`
+
+What was done with the tenant's account, newest first: who (`actor`), what (`action`), on what
+(`target`), when, from which address, in which request. Query parameters: `action`, `limit`
+(1–100, default 50), `before` (the `next_before` of the previous page).
+
+```json
+{
+  "records": [
+    {
+      "id": 4211,
+      "at": "2026-11-28T10:00:00.123Z",
+      "actor": { "type": "api_key", "id": "0d0c…", "name": "mpk_4f6c1a2b" },
+      "action": "message.create",
+      "target": { "type": "message", "id": "1a41a96c-dbf3-4b85-8757-2a0524deae03" },
+      "detail": { "to": "8801712345678", "pool": "default", "session": null, "idempotency_key": "order-1042" },
+      "ip": "203.0.113.50",
+      "request_id": "req-42"
+    }
+  ],
+  "next_before": null
+}
+```
+
+| `actor.type` | Who | `actor.name` |
+|---|---|---|
+| `api_key` | A client | The key's prefix (`mpk_` + 8 characters), never the key |
+| `operator` | Someone at the msgproxy CLI | Their user name |
+| `system` | msgproxy itself | The component (`recovery`, `circuit-breaker`) |
+
+Actions a tenant sees: `message.create`, `webhook.set`, `webhook.rotate_secret`,
+`webhook.delete`, `event.replay`, `events.replay` (clients and operators); `tenant.create`,
+`tenant.set_plan`, `key.create`, `key.revoke`, `session.assign`, `session.unassign` (operators);
+`session.recovery_started`, `session.recovery_start`, `session.recovered`,
+`session.recovery_abandoned` (system). Only requests that changed something are recorded: a
+refused request, a read, or a retry that returned an existing message leaves no record. Message
+text, API keys and webhook secrets are never written to the log.
 
 ## `POST /v1/hooks/openwa/{node}`
 
@@ -158,4 +454,4 @@ host name, because OpenWA refuses private webhook targets by default.
 | Route | Answers |
 |---|---|
 | `GET /healthz` | `200 ok` while the process runs |
-| `GET /readyz` | `200 ok` when PostgreSQL answers, `503` otherwise |
+| `GET /readyz` | `200 ok` when PostgreSQL answers; `503` otherwise, and `503 draining` from the moment the instance is asked to stop |
