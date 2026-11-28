@@ -30,6 +30,8 @@ services:
       postgres: { condition: service_healthy }
     environment:
       MSGPROXY_DATABASE_URL: postgres://msgproxy:${POSTGRES_PASSWORD}@postgres:5432/msgproxy
+      # Only for nodes added at runtime (`node add`); see "Nodes at runtime".
+      MSGPROXY_SECRET_KEY: ${MSGPROXY_SECRET_KEY:-}
     volumes:
       - ./config.toml:/etc/msgproxy/config.toml:ro
     ports: ["127.0.0.1:8080:8080"]  # put TLS (nginx, Cloudflare) in front for clients
@@ -42,8 +44,15 @@ volumes:
   pgdata:
 ```
 
+Put `POSTGRES_PASSWORD` (and `MSGPROXY_SECRET_KEY`, if used) in a `.env` file next to
+`compose.yaml`, readable by you only.
+
 The image runs as a non-root user (uid 65532), so `config.toml` must be readable by it
-(`chmod 644`, or `640` with group 65532). It contains node secrets: keep the host directory private.
+(`chmod 644`, or `640` with group 65532); otherwise the container stops at once with
+`Permission denied`. It contains node secrets: keep the host directory private.
+
+The image is built by CI on every change but not published anywhere: build it on the host
+(`docker build -t msgproxy:latest .`), or push it to your own registry and name it in `image:`.
 
 `msgproxy serve` applies pending migrations at start; `msgproxy migrate` does only that.
 Several instances can run against one database (the queue uses row locks).
@@ -52,6 +61,10 @@ Several instances can run against one database (the queue uses row locks).
 
 ```bash
 MP="docker compose exec msgproxy /usr/local/bin/msgproxy"
+# A variable set in your shell does not reach the container. Where a command below is given
+# one (a node's API key, your name for the audit log), pass it with -e:
+#   docker compose exec -e MSGPROXY_OPERATOR=$USER -e MSGPROXY_NODE_API_KEY=… msgproxy \
+#     /usr/local/bin/msgproxy node add …
 
 $MP tenant create acme
 $MP key create --tenant acme --name billing-service     # prints mpk_… once
@@ -241,6 +254,10 @@ Nodes in `config.toml` need a restart to change. A node can also be added while 
 export MSGPROXY_SECRET_KEY=$(openssl rand -hex 32)      # once; give it to every instance
 
 MSGPROXY_NODE_API_KEY=… $MP node add node-3 --base-url http://10.77.0.13:2785 --max-sessions 40
+# In Docker: the secret key is the service's (`MSGPROXY_SECRET_KEY` in compose.yaml's
+# `environment`, from `.env`), and the node's key is passed into the container:
+#   docker compose exec -e MSGPROXY_NODE_API_KEY=… msgproxy /usr/local/bin/msgproxy \
+#     node add node-3 --base-url http://10.77.0.13:2785 --max-sessions 40
 $MP node list
 # NODE    SOURCE    IN USE  SESSIONS  CIRCUIT  …
 # node-1  config    yes     38/40     closed
@@ -304,6 +321,7 @@ marketing, large volumes, anything that needs templates.
 **In msgproxy**, in `config.toml` (see `config.example.toml`) or at runtime:
 
 ```bash
+# (In Docker, pass the two variables with `docker compose exec -e …`, as under "First setup".)
 MSGPROXY_NODE_API_KEY='EAAG…' MSGPROXY_NODE_WEBHOOK_SECRET='<app secret>' \
   $MP node add meta-1 --provider meta-cloud --account-id 102290129340398
 # node meta-1 answers: 2 phone number(s)
