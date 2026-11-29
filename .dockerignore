@@ -12,4 +12,3 @@ compose*.yaml
 config.*.toml
 certs
 nginx
-acme

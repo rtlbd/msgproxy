@@ -86,9 +86,8 @@ On the msgproxy host:
 
 ```bash
 sudo ufw allow 51820/udp                                   # WireGuard
-sudo ufw allow 80/tcp                                      # nginx: redirect, Let's Encrypt
-sudo ufw allow 443/tcp                                     # nginx: HTTPS for clients
-sudo ufw allow 443/udp                                     # nginx: HTTP/3
+sudo ufw allow 80/tcp                                      # nginx (behind Cloudflare)
+sudo ufw allow 443/tcp                                     # nginx (behind Cloudflare)
 sudo ufw allow in on wg0 to any port 8080 proto tcp        # webhooks from the nodes
 sudo ufw deny 8080/tcp                                     # nobody else reaches msgproxy directly
 ```

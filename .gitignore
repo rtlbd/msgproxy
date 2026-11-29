@@ -3,4 +3,4 @@
 *.bak
 /.env
 /certs/
-/acme/
+/nginx/cloudflare/
