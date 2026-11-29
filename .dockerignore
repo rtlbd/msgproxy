@@ -10,3 +10,5 @@ config.toml
 .env.example
 compose*.yaml
 config.*.toml
+certs
+nginx

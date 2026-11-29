@@ -1,8 +1,11 @@
-# msgproxy and its PostgreSQL on one host.
+# msgproxy, its PostgreSQL, and nginx in front, behind Cloudflare, on one host.
 #
 #   cp .env.example .env                  # set POSTGRES_PASSWORD
 #   cp config.minimal.toml config.toml    # set the node's address, key and webhook secret
 #   chmod 644 config.toml                 # the container's user (uid 65532) must read it
+#   mkdir certs                           # Cloudflare origin certificate: fullchain.pem and
+#                                         # privkey.pem, the key readable by uid 101
+#   ./nginx/cloudflare-ips.sh             # Cloudflare's addresses for nginx
 #   docker compose -f compose.prod.yaml up -d
 #
 # The image is published to ghcr.io for every release tag (.github/workflows/release.yml).
@@ -46,10 +49,30 @@ services:
     volumes:
       - ./config.toml:/etc/msgproxy/config.toml:ro
     ports:
-      # Loopback only: put TLS (nginx, Caddy, Cloudflare) in front for clients.
+      # Not for clients (they come through nginx): for this host only, e.g. a Prometheus on it,
+      # or the address the gateways reach over WireGuard (docs/networking.md).
       - "${MSGPROXY_BIND:-127.0.0.1:8080}:8080"
     # Longer than shutdown.drain_delay_secs + shutdown.grace_secs, so sends in flight finish.
     stop_grace_period: 50s
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    logging: *logging
+
+  nginx:
+    image: ${NGINX_IMAGE:-imzami/nginx:latest}
+    restart: unless-stopped
+    depends_on:
+      msgproxy: { condition: service_healthy }
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+    volumes:
+      - ./nginx/msgproxy.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/cloudflare:/etc/nginx/cloudflare:ro
+      - ./certs:/etc/nginx/certs:ro
+    tmpfs:
+      - /tmp                          # pid file and temporary files of nginx
     read_only: true
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]

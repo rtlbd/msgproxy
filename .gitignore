@@ -2,3 +2,5 @@
 /config.toml
 *.bak
 /.env
+/certs/
+/nginx/cloudflare/

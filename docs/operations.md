@@ -9,26 +9,122 @@
 
 ## Run with Docker Compose
 
-The repository has what one host needs: `compose.prod.yaml` (msgproxy and its PostgreSQL),
-`.env.example` and `config.minimal.toml`.
+The repository has what one host behind Cloudflare needs: `compose.prod.yaml` (msgproxy, its
+PostgreSQL, and nginx in front), `.env.example`, `config.minimal.toml` and `nginx/`.
 
 ```bash
 cp .env.example .env && chmod 600 .env   # set POSTGRES_PASSWORD (openssl rand -hex 24)
 cp config.minimal.toml config.toml       # set the node's address, key and webhook secret
 chmod 644 config.toml                    # see below
+mkdir certs                              # the Cloudflare origin certificate (below)
+./nginx/cloudflare-ips.sh                # Cloudflare's addresses, for nginx (below)
 docker compose -f compose.prod.yaml up -d
-docker compose -f compose.prod.yaml ps   # both services: running (healthy)
+docker compose -f compose.prod.yaml ps   # all three services: running (healthy)
 ```
 
 | File | |
 |---|---|
-| `compose.prod.yaml` | PostgreSQL 17 with a volume, and msgproxy: restarted unless stopped, read-only, without capabilities, listening on `127.0.0.1:8080` of the host. Put TLS (nginx, Caddy, Cloudflare) in front for clients. |
-| `.env` | `POSTGRES_PASSWORD` (required). Optional: `MSGPROXY_VERSION` (an image version; default `latest`), `MSGPROXY_SECRET_KEY` (only for nodes added with `node add`), `MSGPROXY_BIND` (default `127.0.0.1:8080`). Not committed; keep it private. |
-| `config.toml` | From `config.minimal.toml` (one node, everything else by default) or `config.example.toml` (every setting). Not committed. |
+| `compose.prod.yaml` | PostgreSQL 17 with a volume; msgproxy; nginx (`imzami/nginx`) on ports 80 and 443. All restarted unless stopped, read-only, without capabilities, logs rotated. msgproxy itself is on `127.0.0.1:8080` of the host only. |
+| `.env` | `POSTGRES_PASSWORD` (required). Optional: `MSGPROXY_VERSION` (an image version; default `latest`), `MSGPROXY_SECRET_KEY` (only for nodes added with `node add`), `MSGPROXY_BIND` (msgproxy without nginx; default `127.0.0.1:8080`), `NGINX_IMAGE` (default `imzami/nginx:latest`). Not committed; keep it private. |
+| `config.toml` | From `config.minimal.toml` (one node, `trusted_proxy_hops = 1` for nginx, everything else by default) or `config.example.toml` (every setting). Not committed. |
+| `nginx/msgproxy.conf` | The site: only Cloudflare may connect; HTTP redirected to HTTPS; everything on HTTPS passed to msgproxy with the client's real address. |
+| `nginx/cloudflare-ips.sh` | Writes Cloudflare's address ranges to `nginx/cloudflare/` (not committed). |
+| `certs/` | `fullchain.pem` and `privkey.pem`: the Cloudflare origin certificate. Not committed. |
 
 The image runs as a non-root user (uid 65532), so `config.toml` must be readable by it
 (`chmod 644`, or `640` with group 65532); otherwise the container stops at once with
 `Permission denied`. It contains node secrets: keep the host directory private.
+
+### Behind Cloudflare
+
+```
+client ──HTTPS──▶ Cloudflare ──HTTPS──▶ nginx :443 ──HTTP──▶ msgproxy :8080
+```
+
+**What nginx does** (`nginx/msgproxy.conf`):
+
+- **Only Cloudflare may connect.** A connection from any address that is not Cloudflare's gets
+  `403`, on port 80 and 443, and never reaches msgproxy: somebody who finds the server's own
+  address cannot go around Cloudflare. (Docker publishes ports past `ufw`, so a host firewall
+  rule would not do this; nginx's own check does.)
+- **The client's real address.** nginx takes it from `CF-Connecting-IP`, and believes that
+  header only on a connection from Cloudflare. msgproxy gets it as the one entry of
+  `X-Forwarded-For`, whatever the request itself said: `trusted_proxy_hops = 1`, as in
+  `config.minimal.toml` (not 2: nginx passes the client only, not Cloudflare's address).
+- **One id per request**: the client's `X-Request-Id` if it sent one, else Cloudflare's ray id
+  (`CF-Ray`). The same id is in Cloudflare's, nginx's and msgproxy's logs. nginx's access log is
+  JSON: the client, the Cloudflare address it came through, the country, the ray id, status and
+  times.
+- msgproxy keeps its own limits: authentication, the per-tenant rate limit and each route's size
+  limit (64 KiB for the API, 1 MiB for a gateway's webhooks, 3 MiB for Meta's). nginx refuses
+  bodies over 4 MiB and keeps `/metrics` off the internet (Prometheus scrapes `127.0.0.1:8080`).
+  It has no per-address limit of its own: one client server sends a whole tenant's traffic.
+  Cloudflare's rate-limiting rules can add one.
+- When the msgproxy container is replaced, nginx finds its new address within 10 s without a
+  restart; while msgproxy is down, it answers `502` at once (Cloudflare shows its own error page
+  for that). A request that failed on its way to msgproxy is never sent again by nginx: without
+  an `Idempotency-Key`, that could queue a message twice.
+
+**Cloudflare's addresses.** `./nginx/cloudflare-ips.sh` downloads the lists Cloudflare
+publishes (`https://www.cloudflare.com/ips-v4/` and `/ips-v6/`) and writes them for nginx. It
+replaces the files only with lists that look right: a failed download, or a page that is not a
+list, leaves them as they were and the script fails. nginx does not start without them
+(`open() "/etc/nginx/cloudflare/realip.conf" failed`). Cloudflare adds ranges rarely, and
+announces it; refresh weekly from cron, which also loads them into the running nginx:
+
+```bash
+17 4 * * 1  /srv/msgproxy/nginx/cloudflare-ips.sh --reload
+```
+
+**In Cloudflare's dashboard:**
+
+| Setting | Value | Why |
+|---|---|---|
+| DNS | The name's record **proxied** (orange cloud) | Otherwise clients reach the server directly and get `403`. |
+| DNS | An `A` record; no proxied `AAAA` to this server unless Docker has IPv6 | Cloudflare may reach the origin over IPv6. Docker hands IPv6 connections to an IPv4-only container through its own proxy, which replaces the source address: nginx then sees Docker's, not Cloudflare's, and answers `403`. |
+| SSL/TLS, encryption mode | **Full (strict)** | Cloudflare verifies the origin certificate. *Flexible* sends plain HTTP to port 80, which redirects to HTTPS, which comes back as HTTP: a redirect loop. |
+| SSL/TLS, Origin Server | Create an **origin certificate** for the name, PEM | Save the certificate as `certs/fullchain.pem` and the key as `certs/privkey.pem` (below). It is valid for up to 15 years, and trusted by Cloudflare only, which is all it needs. |
+| Edge Certificates | Always Use HTTPS: on | Clients are redirected at the edge already. |
+| Security | **Bot Fight Mode off**, no "Under Attack" mode, no JavaScript or captcha challenge for `/v1/*` | These challenge clients that are not browsers. Every client of msgproxy is a program: client servers, Meta's webhooks, the gateways. A challenged request never reaches msgproxy. Use a WAF custom rule that skips them for `/v1/` if other rules are on. |
+| Caching | No "Cache Everything" rule for this name | API answers must never come from a cache. (Cloudflare does not cache JSON by default.) |
+
+The origin certificate's key must be readable by nginx's user (uid 101):
+
+```bash
+chgrp 101 certs/privkey.pem && chmod 640 certs/privkey.pem && chmod 644 certs/fullchain.pem
+docker compose -f compose.prod.yaml exec nginx nginx -s reload    # after replacing them
+```
+
+**Stronger, optional: Authenticated Origin Pulls.** Cloudflare can present a client certificate
+on every connection to the origin, so that only Cloudflare's connections for *your* account are
+accepted. Download Cloudflare's origin pull CA (Cloudflare's documentation, "Authenticated
+Origin Pulls") to `certs/cloudflare-origin-pull-ca.pem`, switch the feature on (SSL/TLS, Origin
+Server), and uncomment the two `ssl_client_certificate` / `ssl_verify_client` lines in
+`nginx/msgproxy.conf`.
+
+**Firewall.** Open TCP 80 and 443. nginx refuses everything that is not Cloudflare; a cloud
+provider's firewall that allows only Cloudflare's ranges is a good second line. msgproxy's own
+port is on the host's loopback, PostgreSQL on Docker's network.
+
+**Webhook addresses.** Meta's callback URL is `https://<name>/v1/hooks/meta/<node>`, through
+Cloudflare. Gateways can use the same address (`public_url = "https://<name>"`), or reach
+msgproxy directly over WireGuard (`MSGPROXY_BIND`, [networking.md](networking.md)).
+
+**When something is wrong:**
+
+| What you see | Usually |
+|---|---|
+| Everything answers `403` | The request did not come from Cloudflare's addresses: the DNS record is not proxied, Cloudflare reaches the origin over IPv6 through Docker's proxy (above), or the lists are old (run `./nginx/cloudflare-ips.sh --reload`). |
+| Cloudflare `526` / `525` | The origin certificate is missing, expired or not for this name, or the mode is not Full (strict) with an origin certificate. |
+| Cloudflare `521` / `522` | nginx is not running or not reachable on 443 (`docker compose -f compose.prod.yaml ps`, the firewall). |
+| Cloudflare `502` / `504` | nginx is up but msgproxy is not (`docker compose -f compose.prod.yaml logs msgproxy`). |
+| "Too many redirects" | The encryption mode is Flexible. |
+| Clients get an HTML challenge page | Bot Fight Mode or a challenge rule (above). |
+
+**Without Cloudflare**, the site needs three changes: remove the two `if ($from_cloudflare = 0)`
+blocks and the Cloudflare section at the top of `nginx/msgproxy.conf`, set `X-Forwarded-For` to
+`$proxy_add_x_forwarded_for`, and use a publicly trusted certificate (Let's Encrypt) instead of
+an origin certificate.
 
 `msgproxy serve` applies pending migrations at start; `msgproxy migrate` does only that.
 Several instances can run against one database (the queue uses row locks).
@@ -213,7 +309,7 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | **top level** | | |
 | `secret_key` | none | 64 hexadecimal characters; seals the secrets of nodes added with `node add`. `MSGPROXY_SECRET_KEY` overrides it. Needed only for such nodes. |
 | `public_url` | none | Where the nodes reach msgproxy: `http(s)://host[:port]`, no path. Set: msgproxy registers its webhook on every session a tenant uses. |
-| `trusted_proxy_hops` | `0` | Reverse proxies in front of msgproxy that append the client address to `X-Forwarded-For` (1 for one nginx). 0 records the connection's address in the audit log. Setting it without such a proxy lets clients forge the recorded address. |
+| `trusted_proxy_hops` | `0` | Reverse proxies in front of msgproxy that append the client address to `X-Forwarded-For` (1 for one nginx, as in `compose.prod.yaml` and `config.minimal.toml`, also behind Cloudflare: that nginx passes only the client's address). 0 records the connection's address in the audit log. Setting it without such a proxy lets clients forge the recorded address. |
 | **`[[nodes]]`** | | one block per node: a wa-gateway host, or a business account of the Cloud API |
 | `name` | none | Stable id, `[a-z0-9-]`. Sessions are stored by it: never rename a node in use. |
 | `provider` | `openwa` | `openwa` (a wa-gateway host) or `meta-cloud` ([the official Cloud API](#the-official-cloud-api)) |
