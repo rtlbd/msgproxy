@@ -47,7 +47,8 @@ The SaaS layer (signup, billing, dashboard) comes next.
 cp .env.example .env                  # set POSTGRES_PASSWORD
 cp config.minimal.toml config.toml    # the node's address, key and webhook secret
 chmod 644 config.toml
-docker compose -f compose.prod.yaml up -d
+mkdir -p certs acme                   # fullchain.pem and privkey.pem in certs/
+docker compose -f compose.prod.yaml up -d   # nginx on 80 and 443, msgproxy, PostgreSQL
 
 MP="docker compose -f compose.prod.yaml exec msgproxy msgproxy"
 $MP tenant create acme
@@ -55,8 +56,9 @@ $MP key create --tenant acme          # prints the API key once
 $MP session list                      # the node's sessions; assign one with `session assign`
 ```
 
-The image is `ghcr.io/rtlbd/msgproxy`, published for every release tag. Details, TLS, upgrades
-and every setting: [docs/operations.md](docs/operations.md).
+The image is `ghcr.io/rtlbd/msgproxy`, published for every release tag. Certificates
+(Let's Encrypt, Cloudflare), upgrades and every setting:
+[docs/operations.md](docs/operations.md#run-with-docker-compose).
 
 ## Documentation
 

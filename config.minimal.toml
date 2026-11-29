@@ -5,6 +5,10 @@
 # compose.prod.yaml sets). Without Docker, name it here instead:
 # database_url = "postgres://msgproxy:password@127.0.0.1:5432/msgproxy"
 
+# nginx is in front (compose.prod.yaml): the client is the address it appends to
+# X-Forwarded-For. 2 with Cloudflare in front of nginx; 0 without any proxy.
+trusted_proxy_hops = 1
+
 # One wa-gateway node. Its sessions appear in `msgproxy session list` after the first poll;
 # assign them to a tenant with `msgproxy session assign`.
 [[nodes]]

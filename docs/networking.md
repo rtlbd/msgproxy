@@ -86,7 +86,9 @@ On the msgproxy host:
 
 ```bash
 sudo ufw allow 51820/udp                                   # WireGuard
-sudo ufw allow 443/tcp                                     # the TLS proxy for clients
+sudo ufw allow 80/tcp                                      # nginx: redirect, Let's Encrypt
+sudo ufw allow 443/tcp                                     # nginx: HTTPS for clients
+sudo ufw allow 443/udp                                     # nginx: HTTP/3
 sudo ufw allow in on wg0 to any port 8080 proto tcp        # webhooks from the nodes
 sudo ufw deny 8080/tcp                                     # nobody else reaches msgproxy directly
 ```
@@ -104,8 +106,9 @@ all interfaces, in each compose file:
 ```yaml
 # wa-gateway node
 ports: ["10.77.0.11:2785:2785"]
-# msgproxy (the TLS proxy on the same host reaches it on 127.0.0.1)
-ports: ["127.0.0.1:8080:8080", "10.77.0.1:8080:8080"]
+# msgproxy (nginx reaches it on Docker's network). With compose.prod.yaml this is
+# MSGPROXY_BIND=10.77.0.1:8080 in .env.
+ports: ["10.77.0.1:8080:8080"]
 ```
 
 A container that binds a WireGuard address must start after `wg-quick@wg0` (the address has to
