@@ -6,7 +6,8 @@
 #
 # Runners: the repository variable RUNS_ON (e.g. ["self-hosted","docker-runner"]) moves the jobs
 # to self-hosted runners; unset uses GitHub-hosted ones. The test job needs a PostgreSQL service
-# container reachable on localhost; INTEGRATION_RUNS_ON can point it at runners that provide that.
+# container reachable on localhost (rtlbd/gh-runners provides that); it uses INTEGRATION_RUNS_ON
+# when set, otherwise RUNS_ON like the other jobs.
 name: CI
 
 on:
@@ -71,7 +72,7 @@ jobs:
 
   test:
     name: Tests (PostgreSQL 17)
-    runs-on: ${{ fromJSON(vars.INTEGRATION_RUNS_ON || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON(vars.INTEGRATION_RUNS_ON || vars.RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     services:
       postgres:

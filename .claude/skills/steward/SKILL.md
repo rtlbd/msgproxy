@@ -14,8 +14,8 @@ description: Conventions for looking after a msgproxy pull request - reading CI 
 | Tests (PostgreSQL 17) | a unit or integration test | the `check` skill (needs `DATABASE_URL`) |
 | Docker image | hadolint, build or smoke test; runs only after the three above pass | `hadolint Dockerfile && docker build -t msgproxy:dev .` |
 
-Runners: the `RUNS_ON` and `INTEGRATION_RUNS_ON` repository variables move jobs to self-hosted
-runners. If the test job fails to connect to PostgreSQL on a self-hosted runner, the service
+Runners: the `RUNS_ON` variable moves the jobs to self-hosted runners; the test job uses
+`INTEGRATION_RUNS_ON` when it is set and otherwise follows `RUNS_ON`. If the test job fails to connect to PostgreSQL on a self-hosted runner, the service
 container's port is not reachable on `localhost` there: that is runner setup, not the code. Say so
 on the PR and ask the user; do not change the tests.
 
