@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accounts;
 pub mod api;
+pub mod app_api;
 pub mod audit;
 pub mod auth;
 pub mod breaker;
@@ -15,6 +17,7 @@ pub mod error;
 pub mod events;
 pub mod health;
 pub mod hooks;
+pub mod mail;
 pub mod meta;
 pub mod meta_hooks;
 pub mod metrics;

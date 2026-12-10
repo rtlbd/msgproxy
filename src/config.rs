@@ -41,6 +41,10 @@ pub struct Config {
     pub registration: RegistrationConfig,
     #[serde(default)]
     pub meta_cloud: MetaCloudConfig,
+    #[serde(default)]
+    pub app: AppConfig,
+    #[serde(default)]
+    pub email: EmailConfig,
     /// The URL nodes reach msgproxy at, e.g. `https://msgproxy.internal` (no path). When set,
     /// msgproxy registers its webhook on every session a tenant uses.
     #[serde(default)]
@@ -391,6 +395,69 @@ impl fmt::Debug for MetricsConfig {
     }
 }
 
+/// The dashboard's accounts API (`/app/v1`, `docs/app-api.md`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AppConfig {
+    /// `/app/v1` exists only when true.
+    pub enabled: bool,
+    /// Where people open the dashboard, e.g. `https://app.example.com` (no path): the links in
+    /// e-mails point there, and a browser request from any other origin is refused.
+    pub url: Option<String>,
+    /// Whether anyone may create an account. Invitations need accounts too.
+    pub signup: bool,
+    /// The plan of a workspace created in the dashboard.
+    pub workspace_plan: String,
+    /// Workspaces one person may own.
+    pub max_owned_workspaces: i64,
+    /// Days a login lasts.
+    pub session_days: u32,
+    /// Send the login cookie only over HTTPS. Turn off only for local development over HTTP.
+    pub cookie_secure: bool,
+    /// Requests a minute per client address to the routes that take a password or send an
+    /// e-mail (sign-up, login, password reset), in each instance; half of it at once.
+    pub attempts_per_minute: u32,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            signup: true,
+            workspace_plan: "default".to_owned(),
+            max_owned_workspaces: 3,
+            session_days: 30,
+            cookie_secure: true,
+            attempts_per_minute: 20,
+        }
+    }
+}
+
+/// How msgproxy sends e-mail (account verification, password resets, invitations).
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EmailConfig {
+    /// The sender, e.g. `msgproxy <no-reply@example.com>`.
+    pub from: Option<String>,
+    /// `smtps://user:password@host:465` (TLS), or `smtp://user:password@host:587?tls=required`
+    /// (STARTTLS). `MSGPROXY_SMTP_URL` overrides it.
+    pub smtp_url: Option<String>,
+    /// Write e-mails to the log instead of sending them: for development only. Without it,
+    /// `smtp_url` is required when the dashboard is enabled.
+    pub log_only: bool,
+}
+
+impl fmt::Debug for EmailConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailConfig")
+            .field("from", &self.from)
+            .field("smtp_url", &self.smtp_url.as_ref().map(|_| "<redacted>"))
+            .field("log_only", &self.log_only)
+            .finish()
+    }
+}
+
 /// Shortest metrics token accepted.
 pub const MIN_METRICS_TOKEN_LEN: usize = 16;
 
@@ -551,6 +618,11 @@ impl Config {
         {
             config.secret_key = Some(key);
         }
+        if let Ok(url) = std::env::var("MSGPROXY_SMTP_URL")
+            && !url.is_empty()
+        {
+            config.email.smtp_url = Some(url);
+        }
         config.validate()?;
         Ok(config)
     }
@@ -684,17 +756,8 @@ impl Config {
             );
         }
         if let Some(url) = &self.public_url {
-            let rest = url
-                .strip_prefix("https://")
-                .or_else(|| url.strip_prefix("http://"));
             // Scheme and host (and port) only: msgproxy appends its own path.
-            let plain = rest.is_some_and(|r| {
-                !r.is_empty()
-                    && r.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
-                    })
-            });
-            if !plain {
+            if !is_origin(url) {
                 return bad(
                     "public_url must be http(s)://host[:port] without a path, query or trailing /"
                         .into(),
@@ -709,6 +772,9 @@ impl Config {
                  generate one with `openssl rand -hex 32`"
                     .into(),
             );
+        }
+        if let Err(reason) = self.check_app() {
+            return bad(reason);
         }
         if self.trusted_proxy_hops > 16 {
             return bad("trusted_proxy_hops must be 0..=16".into());
@@ -742,6 +808,58 @@ impl Config {
             if let Err(reason) = check_node(node, d.lease_secs) {
                 return bad(reason);
             }
+        }
+        Ok(())
+    }
+
+    /// The `[app]` and `[email]` sections.
+    fn check_app(&self) -> Result<(), String> {
+        let a = &self.app;
+        if !a.enabled {
+            return Ok(());
+        }
+        match &a.url {
+            None => return Err("app.url is required when app.enabled is true".into()),
+            Some(url) if !is_origin(url) => {
+                return Err(
+                    "app.url must be http(s)://host[:port] without a path, query or trailing /"
+                        .into(),
+                );
+            }
+            Some(_) => {}
+        }
+        if !is_slug(&a.workspace_plan) {
+            return Err("app.workspace_plan must be the name of a plan".into());
+        }
+        if !(1..=100).contains(&a.max_owned_workspaces) {
+            return Err("app.max_owned_workspaces must be 1..=100".into());
+        }
+        if !(2..=100_000).contains(&a.attempts_per_minute) {
+            return Err("app.attempts_per_minute must be 2..=100000".into());
+        }
+        if !(1..=365).contains(&a.session_days) {
+            return Err("app.session_days must be 1..=365".into());
+        }
+        let e = &self.email;
+        match &e.from {
+            None => return Err("email.from is required when app.enabled is true".into()),
+            Some(from) if from.parse::<lettre::message::Mailbox>().is_err() => {
+                return Err(format!("email.from {from:?} is not an e-mail address"));
+            }
+            Some(_) => {}
+        }
+        match &e.smtp_url {
+            Some(url) if !(url.starts_with("smtp://") || url.starts_with("smtps://")) => {
+                return Err("email.smtp_url must be an smtp:// or smtps:// URL".into());
+            }
+            None if !e.log_only => {
+                return Err(
+                    "email.smtp_url (or MSGPROXY_SMTP_URL) is required when app.enabled is true; \
+                     set email.log_only = true to only log e-mails during development"
+                        .into(),
+                );
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -833,6 +951,18 @@ pub fn check_node(node: &NodeConfig, lease_secs: u64) -> Result<(), String> {
 }
 
 /// `[a-z0-9][a-z0-9-]{0,62}`: tenant, pool and node names.
+/// `http(s)://host[:port]`: an origin, without a path, a query or a trailing `/`.
+pub fn is_origin(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    rest.is_some_and(|r| {
+        !r.is_empty()
+            && r.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    })
+}
+
 pub fn is_slug(s: &str) -> bool {
     let bytes = s.as_bytes();
     !bytes.is_empty()
@@ -866,6 +996,42 @@ mod tests {
         assert_eq!(c.limits.message_ttl_secs, 3_600);
         assert_eq!(c.nodes[0].timeout_secs, 30);
         assert!(c.node("node-1").is_some());
+    }
+
+    #[test]
+    fn the_dashboard_needs_its_url_and_a_way_to_send_email() {
+        let with = |extra: &str| {
+            let c = Config::parse(&format!("{MINIMAL}\n{extra}")).unwrap();
+            c.validate().map_err(|e| e.to_string())
+        };
+        // Off by default: nothing is required.
+        assert!(with("").is_ok());
+        let err = with("[app]\nenabled = true\n").unwrap_err();
+        assert!(err.contains("app.url"), "{err}");
+        let err = with("[app]\nenabled = true\nurl = \"https://app.example.com/\"\n").unwrap_err();
+        assert!(err.contains("app.url must be"), "{err}");
+        let app = "[app]\nenabled = true\nurl = \"https://app.example.com\"\n";
+        let err = with(app).unwrap_err();
+        assert!(err.contains("email.from"), "{err}");
+        let err = with(&format!("{app}[email]\nfrom = \"not an address\"\n")).unwrap_err();
+        assert!(err.contains("email.from"), "{err}");
+        let from = "[email]\nfrom = \"msgproxy <no-reply@example.com>\"\n";
+        let err = with(&format!("{app}{from}")).unwrap_err();
+        assert!(err.contains("smtp_url"), "{err}");
+        assert!(with(&format!("{app}{from}log_only = true\n")).is_ok());
+        assert!(
+            with(&format!(
+                "{app}{from}smtp_url = \"smtps://u:p@smtp.example.com\"\n"
+            ))
+            .is_ok()
+        );
+        let err = with(&format!(
+            "{app}{from}smtp_url = \"https://smtp.example.com\"\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("smtp://"), "{err}");
+        let err = with(&format!("{app}session_days = 0\n{from}log_only = true\n")).unwrap_err();
+        assert!(err.contains("session_days"), "{err}");
     }
 
     #[test]

@@ -39,6 +39,12 @@ are in the database. Only the request-rate buckets are per instance.
 | `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint. |
 | `audit_log` | Who did what: actor, action, target, detail, address, request id. Append-only. |
 
+| `users` | People with a dashboard login: e-mail (unique, lower case), when it was verified, Argon2id password hash, failed logins in a row and lock, disabled flag. |
+| `user_sessions` | Logins: SHA-256 of the cookie's token, the CSRF token, expiry, last use, address and user agent. |
+| `email_tokens` | Single-use links sent by e-mail (verify the address, reset the password), by SHA-256, with the address they were sent to. |
+| `memberships` | `(tenant, user) → role` (`owner`, `admin`, `developer`, `viewer`); one owner per tenant. |
+| `invitations` | Invitations to a tenant by e-mail: role, SHA-256 of the token, expiry, accepted or revoked. At most one open per address and tenant. |
+| `outbound_emails` | The e-mail outbox: recipient, subject, body (deleted once sent or given up), attempts, lease. |
 | `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
 | `session_provisions` | One row per session creation in flight, written before the node is asked; `abandoned_at` marks one nobody will finish. |
 

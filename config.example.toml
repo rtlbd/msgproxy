@@ -99,6 +99,23 @@ per_poll = 5
 # [metrics]
 # token = "change-me-to-a-long-random-string"
 
+# The dashboard's accounts API (/app/v1): sign-up, login, workspaces. Off until enabled; then
+# [email] is required too. docs/app-api.md, docs/operations.md "The dashboard".
+# [app]
+# enabled = true
+# url = "https://app.example.com"        # where people open the dashboard (no path)
+# signup = true
+# workspace_plan = "default"             # the plan of new workspaces; it must exist
+# max_owned_workspaces = 3
+# session_days = 30
+# cookie_secure = true                   # false only for local development over HTTP
+# attempts_per_minute = 20               # per client address: sign-up, login, password reset
+#
+# [email]
+# from = "msgproxy <no-reply@example.com>"
+# smtp_url = "smtps://user:password@smtp.example.com"   # or MSGPROXY_SMTP_URL
+# log_only = false                       # true: log e-mails instead of sending (development)
+
 # One block per wa-gateway node. REQUIRED to send anything.
 [[nodes]]
 name = "node-1"                          # stable id; sessions are keyed by it

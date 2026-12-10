@@ -17,6 +17,8 @@ pub enum Actor {
     Operator { user: String },
     /// msgproxy itself, by component.
     System { component: &'static str },
+    /// A person logged in to the dashboard, by user id and e-mail address.
+    User { id: Uuid, email: String },
 }
 
 /// One thing that was done. Borrowed pieces are assembled into a [`store::AuditEntry`].
@@ -43,6 +45,10 @@ impl Record<'_> {
             }
             Actor::Operator { user } => ("operator", None, Some(user.as_str())),
             Actor::System { component } => ("system", None, Some(*component)),
+            Actor::User { id: user, email } => {
+                id = user.to_string();
+                ("user", Some(id.as_str()), Some(email.as_str()))
+            }
         };
         store::insert_audit(
             db,

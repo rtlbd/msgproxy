@@ -82,6 +82,12 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             auth::authenticate,
         ));
+    // The dashboard's accounts API, only when it is enabled.
+    let app_routes = if state.config.app.enabled {
+        crate::app_api::router(&state)
+    } else {
+        Router::new()
+    };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -98,6 +104,7 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(META_HOOK_BODY_LIMIT)),
         )
         .merge(tenant_routes)
+        .merge(app_routes)
         .fallback(|| async { ApiError::NotFound("no such route") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(

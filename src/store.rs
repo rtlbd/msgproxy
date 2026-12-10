@@ -2981,6 +2981,789 @@ pub async fn prune_events(db: &PgPool, before: OffsetDateTime, limit: i64) -> sq
     .rows_affected())
 }
 
+// ---- accounts: users and logins ---------------------------------------------------------------
+
+/// Whether an error is a unique violation (SQLSTATE 23505) of the named constraint or index.
+pub fn is_unique_violation(e: &sqlx::Error, constraint: &str) -> bool {
+    matches!(e, sqlx::Error::Database(d)
+        if d.code().as_deref() == Some("23505") && d.constraint() == Some(constraint))
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserRow {
+    pub id: Uuid,
+    pub email: String,
+    pub email_verified_at: Option<OffsetDateTime>,
+    pub password_hash: String,
+    pub name: String,
+    pub failed_logins: i32,
+    pub locked_until: Option<OffsetDateTime>,
+    pub disabled_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+}
+
+macro_rules! user_columns {
+    () => {
+        "id, email, email_verified_at, password_hash, name, failed_logins, locked_until, \
+         disabled_at, created_at"
+    };
+}
+
+/// Creates a user. `None` when the address already has an account.
+pub async fn insert_user(
+    db: impl PgExecutor<'_>,
+    email: &str,
+    password_hash: &str,
+    name: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "INSERT INTO users (id, email, password_hash, name, created_at, password_changed_at) \
+         VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (email) DO NOTHING RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(email)
+    .bind(password_hash)
+    .bind(name)
+    .bind(now)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn user_by_email(db: impl PgExecutor<'_>, email: &str) -> sqlx::Result<Option<UserRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        user_columns!(),
+        " FROM users WHERE email = $1"
+    ))
+    .bind(email)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn user_by_id(db: impl PgExecutor<'_>, id: Uuid) -> sqlx::Result<Option<UserRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        user_columns!(),
+        " FROM users WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Records a failed login. From the `lock_after`-th failure in a row on, every further one
+/// refuses logins for `lock_for`. Returns the failures in a row.
+pub async fn record_failed_login(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    lock_after: i32,
+    locked_until: OffsetDateTime,
+) -> sqlx::Result<i32> {
+    sqlx::query_scalar(
+        "UPDATE users SET failed_logins = failed_logins + 1, \
+             locked_until = CASE WHEN failed_logins + 1 >= $2 THEN $3 ELSE locked_until END \
+         WHERE id = $1 RETURNING failed_logins",
+    )
+    .bind(user_id)
+    .bind(lock_after)
+    .bind(locked_until)
+    .fetch_one(db)
+    .await
+}
+
+pub async fn reset_failed_logins(db: impl PgExecutor<'_>, user_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE users SET failed_logins = 0, locked_until = NULL \
+         WHERE id = $1 AND (failed_logins <> 0 OR locked_until IS NOT NULL)",
+    )
+    .bind(user_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Sets a new password. A successful reset also clears the lock of failed logins.
+pub async fn set_password(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    password_hash: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE users SET password_hash = $2, password_changed_at = $3, failed_logins = 0, \
+             locked_until = NULL \
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(password_hash)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Marks the address verified, if it is still `email`. `false` when it is not (it changed).
+pub async fn verify_user_email(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    email: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE users SET email_verified_at = COALESCE(email_verified_at, $3) \
+         WHERE id = $1 AND email = $2",
+    )
+    .bind(user_id)
+    .bind(email)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+pub async fn set_user_name(db: impl PgExecutor<'_>, user_id: Uuid, name: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE users SET name = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(name)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub struct NewUserSession<'a> {
+    pub user_id: Uuid,
+    pub token_hash: &'a [u8],
+    pub csrf_token: &'a str,
+    pub expires_at: OffsetDateTime,
+    pub ip: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+}
+
+pub async fn insert_user_session(
+    db: impl PgExecutor<'_>,
+    s: &NewUserSession<'_>,
+    now: OffsetDateTime,
+) -> sqlx::Result<Uuid> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO user_sessions \
+             (id, user_id, token_hash, csrf_token, created_at, last_seen_at, expires_at, ip, \
+              user_agent) \
+         VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8)",
+    )
+    .bind(id)
+    .bind(s.user_id)
+    .bind(s.token_hash)
+    .bind(s.csrf_token)
+    .bind(now)
+    .bind(s.expires_at)
+    .bind(s.ip)
+    .bind(s.user_agent)
+    .execute(db)
+    .await?;
+    Ok(id)
+}
+
+/// A login that is still good, with its person.
+#[derive(Debug, Clone, FromRow)]
+pub struct SessionAuthRow {
+    pub session_id: Uuid,
+    pub csrf_token: String,
+    pub last_seen_at: OffsetDateTime,
+    pub user_id: Uuid,
+    pub email: String,
+    pub name: String,
+    pub email_verified_at: Option<OffsetDateTime>,
+}
+
+/// The login of a cookie: not expired, and its person not disabled.
+pub async fn authenticate_user_session(
+    db: &PgPool,
+    token_hash: &[u8],
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<SessionAuthRow>> {
+    sqlx::query_as(
+        "SELECT s.id AS session_id, s.csrf_token, s.last_seen_at, u.id AS user_id, u.email, \
+                u.name, u.email_verified_at \
+         FROM user_sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.disabled_at IS NULL",
+    )
+    .bind(token_hash)
+    .bind(now)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn touch_user_session(
+    db: impl PgExecutor<'_>,
+    session_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE user_sessions SET last_seen_at = $2 WHERE id = $1")
+        .bind(session_id)
+        .bind(now)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_user_session(db: impl PgExecutor<'_>, session_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM user_sessions WHERE id = $1")
+        .bind(session_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Ends every login of a user except `keep`. Returns how many ended.
+pub async fn delete_user_sessions(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    keep: Option<Uuid>,
+) -> sqlx::Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM user_sessions WHERE user_id = $1 AND id IS DISTINCT FROM $2")
+            .bind(user_id)
+            .bind(keep)
+            .execute(db)
+            .await?
+            .rows_affected(),
+    )
+}
+
+// ---- accounts: tokens sent by e-mail -----------------------------------------------------------
+
+pub async fn insert_email_token(
+    db: impl PgExecutor<'_>,
+    token_hash: &[u8],
+    user_id: Uuid,
+    kind: &str,
+    email: &str,
+    now: OffsetDateTime,
+    expires_at: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO email_tokens (token_hash, user_id, kind, email, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(token_hash)
+    .bind(user_id)
+    .bind(kind)
+    .bind(email)
+    .bind(now)
+    .bind(expires_at)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// When the latest token of this kind was made for the user.
+pub async fn latest_email_token_at(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    kind: &str,
+) -> sqlx::Result<Option<OffsetDateTime>> {
+    sqlx::query_scalar(
+        "SELECT created_at FROM email_tokens WHERE user_id = $1 AND kind = $2 \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(kind)
+    .fetch_optional(db)
+    .await
+}
+
+/// Uses a token: marks it used and returns `(user id, address it was sent to)`, if it was
+/// unused, unexpired and of this kind. Every other unused token of the kind for that user is
+/// used up with it, so an older link cannot be used afterwards.
+pub async fn consume_email_token(
+    db: &mut PgConnection,
+    token_hash: &[u8],
+    kind: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<(Uuid, String)>> {
+    let found: Option<(Uuid, String)> = sqlx::query_as(
+        "UPDATE email_tokens SET used_at = $3 \
+         WHERE token_hash = $1 AND kind = $2 AND used_at IS NULL AND expires_at > $3 \
+         RETURNING user_id, email",
+    )
+    .bind(token_hash)
+    .bind(kind)
+    .bind(now)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some((user_id, _)) = &found {
+        sqlx::query(
+            "UPDATE email_tokens SET used_at = $3 \
+             WHERE user_id = $1 AND kind = $2 AND used_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(kind)
+        .bind(now)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(found)
+}
+
+// ---- accounts: workspaces and members ----------------------------------------------------------
+
+/// Creates a workspace: a tenant on `plan`, with `owner` as its owner.
+pub async fn create_workspace(
+    db: &mut PgConnection,
+    name: &str,
+    display_name: &str,
+    plan: &str,
+    owner: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<Uuid> {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO tenants (id, name, display_name, plan, created_at) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(display_name)
+    .bind(plan)
+    .bind(now)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO memberships (tenant_id, user_id, role, created_at) \
+         VALUES ($1, $2, 'owner', $3)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(now)
+    .execute(&mut *db)
+    .await?;
+    Ok(id)
+}
+
+pub async fn plan_exists(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM plans WHERE name = $1)")
+        .bind(name)
+        .fetch_one(db)
+        .await
+}
+
+/// Workspaces the user owns. Takes the user's row lock, so that concurrent creations by one
+/// person count each other.
+pub async fn lock_and_count_owned_workspaces(
+    db: &mut PgConnection,
+    user_id: Uuid,
+) -> sqlx::Result<i64> {
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query_scalar("SELECT count(*) FROM memberships WHERE user_id = $1 AND role = 'owner'")
+        .bind(user_id)
+        .fetch_one(&mut *db)
+        .await
+}
+
+/// A workspace as one of its members sees it.
+#[derive(Debug, Clone, FromRow)]
+pub struct WorkspaceRow {
+    pub id: Uuid,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub plan: String,
+    pub created_at: OffsetDateTime,
+    pub role: String,
+}
+
+pub async fn user_workspaces(db: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<WorkspaceRow>> {
+    sqlx::query_as(
+        "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, m.role \
+         FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
+         WHERE m.user_id = $1 ORDER BY t.name",
+    )
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+}
+
+/// The workspace, if the user is a member of it.
+pub async fn user_workspace(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<WorkspaceRow>> {
+    sqlx::query_as(
+        "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, m.role \
+         FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
+         WHERE m.user_id = $1 AND m.tenant_id = $2",
+    )
+    .bind(user_id)
+    .bind(tenant_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn set_workspace_display_name(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    display_name: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE tenants SET display_name = $2 WHERE id = $1")
+        .bind(tenant_id)
+        .bind(display_name)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct MemberRow {
+    pub user_id: Uuid,
+    pub email: String,
+    pub name: String,
+    pub role: String,
+    pub created_at: OffsetDateTime,
+}
+
+pub async fn workspace_members(db: &PgPool, tenant_id: Uuid) -> sqlx::Result<Vec<MemberRow>> {
+    sqlx::query_as(
+        "SELECT u.id AS user_id, u.email, u.name, m.role, m.created_at \
+         FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.tenant_id = $1 ORDER BY m.created_at, u.email",
+    )
+    .bind(tenant_id)
+    .fetch_all(db)
+    .await
+}
+
+/// A member's role, with the membership row locked.
+pub async fn lock_member_role(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT role FROM memberships WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn set_member_role(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    role: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE memberships SET role = $3 WHERE tenant_id = $1 AND user_id = $2")
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(role)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_member(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM memberships WHERE tenant_id = $1 AND user_id = $2")
+        .bind(tenant_id)
+        .bind(user_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Adds a member. `false` when the user already is one (nothing changes then).
+pub async fn insert_member(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    role: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "INSERT INTO memberships (tenant_id, user_id, role, created_at) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (tenant_id, user_id) DO NOTHING",
+    )
+    .bind(tenant_id)
+    .bind(user_id)
+    .bind(role)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+pub async fn is_member_by_email(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    email: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM memberships m JOIN users u ON u.id = m.user_id \
+                        WHERE m.tenant_id = $1 AND u.email = $2)",
+    )
+    .bind(tenant_id)
+    .bind(email)
+    .fetch_one(db)
+    .await
+}
+
+// ---- accounts: invitations ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct InvitationRow {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub email: String,
+    pub role: String,
+    pub invited_by: Option<Uuid>,
+    pub created_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+    pub accepted_at: Option<OffsetDateTime>,
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+macro_rules! invitation_columns {
+    () => {
+        "id, tenant_id, email, role, invited_by, created_at, expires_at, accepted_at, revoked_at"
+    };
+}
+
+pub struct NewInvitation<'a> {
+    pub tenant_id: Uuid,
+    pub email: &'a str,
+    pub role: &'a str,
+    pub token_hash: &'a [u8],
+    pub invited_by: Uuid,
+    pub expires_at: OffsetDateTime,
+}
+
+/// Sends a new invitation; an open one to the same address is revoked first.
+pub async fn replace_invitation(
+    db: &mut PgConnection,
+    i: &NewInvitation<'_>,
+    now: OffsetDateTime,
+) -> sqlx::Result<InvitationRow> {
+    sqlx::query(
+        "UPDATE invitations SET revoked_at = $3 \
+         WHERE tenant_id = $1 AND email = $2 AND accepted_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(i.tenant_id)
+    .bind(i.email)
+    .bind(now)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query_as(concat!(
+        "INSERT INTO invitations (id, tenant_id, email, role, token_hash, invited_by, \
+                                  created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING ",
+        invitation_columns!()
+    ))
+    .bind(Uuid::new_v4())
+    .bind(i.tenant_id)
+    .bind(i.email)
+    .bind(i.role)
+    .bind(i.token_hash)
+    .bind(i.invited_by)
+    .bind(now)
+    .bind(i.expires_at)
+    .fetch_one(&mut *db)
+    .await
+}
+
+/// Invitations not accepted, revoked or expired.
+pub async fn open_invitations(
+    db: &PgPool,
+    tenant_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<Vec<InvitationRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        invitation_columns!(),
+        " FROM invitations \
+          WHERE tenant_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > $2 \
+          ORDER BY created_at DESC"
+    ))
+    .bind(tenant_id)
+    .bind(now)
+    .fetch_all(db)
+    .await
+}
+
+/// Revokes an open invitation of the workspace. `false` when there is none with this id.
+pub async fn revoke_invitation(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE invitations SET revoked_at = $3 \
+         WHERE tenant_id = $1 AND id = $2 AND accepted_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// The invitation of a token, locked; whatever its state.
+pub async fn lock_invitation_by_token(
+    db: impl PgExecutor<'_>,
+    token_hash: &[u8],
+) -> sqlx::Result<Option<InvitationRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        invitation_columns!(),
+        " FROM invitations WHERE token_hash = $1 FOR UPDATE"
+    ))
+    .bind(token_hash)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn mark_invitation_accepted(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    user_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE invitations SET accepted_at = $3, accepted_by = $2 WHERE id = $1")
+        .bind(id)
+        .bind(user_id)
+        .bind(now)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+// ---- accounts: e-mail outbox -------------------------------------------------------------------
+
+pub async fn enqueue_email(
+    db: impl PgExecutor<'_>,
+    to: &str,
+    subject: &str,
+    body: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "INSERT INTO outbound_emails (to_address, subject, body, next_attempt_at, created_at) \
+         VALUES ($1, $2, $3, $4, $4) RETURNING id",
+    )
+    .bind(to)
+    .bind(subject)
+    .bind(body)
+    .bind(now)
+    .fetch_one(db)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct OutboundEmail {
+    pub id: i64,
+    pub to_address: String,
+    pub subject: String,
+    pub body: String,
+    pub attempts: i32,
+}
+
+/// Claims e-mails that are due, each for this worker until `leased_until`.
+pub async fn claim_emails(
+    db: &PgPool,
+    now: OffsetDateTime,
+    leased_until: OffsetDateTime,
+    limit: i64,
+) -> sqlx::Result<Vec<OutboundEmail>> {
+    sqlx::query_as(
+        "UPDATE outbound_emails SET leased_until = $2 \
+         WHERE id IN (SELECT id FROM outbound_emails \
+                      WHERE status = 'pending' AND next_attempt_at <= $1 \
+                        AND (leased_until IS NULL OR leased_until <= $1) \
+                      ORDER BY next_attempt_at LIMIT $3 FOR UPDATE SKIP LOCKED) \
+         RETURNING id, to_address, subject, COALESCE(body, '') AS body, attempts",
+    )
+    .bind(now)
+    .bind(leased_until)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Sent: the body, with its links, is forgotten.
+pub async fn email_sent(db: &PgPool, id: i64, now: OffsetDateTime) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE outbound_emails SET status = 'sent', sent_at = $2, body = NULL, \
+             attempts = attempts + 1, leased_until = NULL, last_error = NULL \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Not sent: tried again at `next` or, with `None`, given up (and the body forgotten).
+pub async fn email_failed(
+    db: &PgPool,
+    id: i64,
+    error: &str,
+    next: Option<OffsetDateTime>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE outbound_emails SET attempts = attempts + 1, last_error = $2, leased_until = NULL, \
+             status = CASE WHEN $3::timestamptz IS NULL THEN 'failed' ELSE 'pending' END, \
+             next_attempt_at = COALESCE($3, next_attempt_at), \
+             body = CASE WHEN $3::timestamptz IS NULL THEN NULL ELSE body END \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(error)
+    .bind(next)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Deletes expired logins and tokens, and e-mails finished before `emails_before`. Returns how
+/// many rows went.
+pub async fn purge_accounts(
+    db: &PgPool,
+    now: OffsetDateTime,
+    tokens_before: OffsetDateTime,
+    emails_before: OffsetDateTime,
+) -> sqlx::Result<u64> {
+    let sessions = sqlx::query("DELETE FROM user_sessions WHERE expires_at <= $1")
+        .bind(now)
+        .execute(db)
+        .await?
+        .rows_affected();
+    let tokens = sqlx::query("DELETE FROM email_tokens WHERE expires_at <= $1")
+        .bind(tokens_before)
+        .execute(db)
+        .await?
+        .rows_affected();
+    let emails =
+        sqlx::query("DELETE FROM outbound_emails WHERE status <> 'pending' AND created_at <= $1")
+            .bind(emails_before)
+            .execute(db)
+            .await?
+            .rows_affected();
+    Ok(sessions + tokens + emails)
+}
+
 // ---- audit log --------------------------------------------------------------------------------
 
 pub struct AuditEntry<'a> {

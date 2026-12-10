@@ -68,6 +68,7 @@ upgrades and every setting: [docs/operations.md](docs/operations.md#behind-cloud
 | [docs/dashboard.md](docs/dashboard.md) | The SaaS dashboard plan: App, Console, billing, what is not in v1 |
 | [docs/architecture.md](docs/architecture.md) | Data model, health score, routing, **delivery semantics** |
 | [docs/api.md](docs/api.md) | HTTP API reference |
+| [docs/app-api.md](docs/app-api.md) | The dashboard's accounts API: sign-up, login, workspaces, members |
 | [docs/operations.md](docs/operations.md) | Deploy, configure, CLI, sizing, development |
 | [docs/networking.md](docs/networking.md) | Private networking (WireGuard) between msgproxy and its nodes |
 

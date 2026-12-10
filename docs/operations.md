@@ -327,6 +327,19 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `stale_after_secs` | `300` | A number not seen for this long is not used (> `poll_interval_secs`) |
 | `confirm_secs` | `120` | How long an attempt whose answer was lost waits for Meta's webhook before the message ends `unknown` (10–3600) |
 | `per_number_per_minute` | `600` | Sends through one number in any 60 s (1–10000). Meta's own limit is 80 per second by default |
+| **`[app]`** | | the dashboard's accounts API ([below](#the-dashboard)) |
+| `enabled` | `false` | `/app/v1` exists only when true |
+| `url` | none | Where people open the dashboard: `http(s)://host[:port]`, no path. Required when enabled. Links in e-mails point there; a browser request from another origin is refused. |
+| `signup` | `true` | Whether anyone may create an account |
+| `workspace_plan` | `default` | The plan of a workspace created in the dashboard. It must exist (`plan set`). |
+| `max_owned_workspaces` | `3` | Workspaces one person may own (1–100) |
+| `session_days` | `30` | How long a login lasts (1–365) |
+| `cookie_secure` | `true` | Send the login cookie over HTTPS only. Turn off only for local development over HTTP. |
+| `attempts_per_minute` | `20` | Requests a minute per client address to sign-up, login and password reset, in each instance (2–100000) |
+| **`[email]`** | | required when `app.enabled` |
+| `from` | none | The sender, e.g. `msgproxy <no-reply@example.com>` |
+| `smtp_url` | none | `smtps://user:password@host:465` (TLS) or `smtp://user:password@host:587?tls=required` (STARTTLS). `MSGPROXY_SMTP_URL` overrides it. |
+| `log_only` | `false` | Write e-mails to the log instead of sending them (development; bodies at `debug` level) |
 
 Logging: `MSGPROXY_LOG` (an `EnvFilter`, default `info`, e.g. `msgproxy=debug,info`) and
 `MSGPROXY_LOG_FORMAT=json` (the image's default). Logs go to stderr. Secrets are never logged
@@ -490,6 +503,36 @@ lost is cleaned up by the poller (audit action `session.unfinished_removed`; the
 session whose creation was never finished was deleted on the node`), and a deletion taken by an
 instance without access to the node is finished by one that has. Sessions named `mp-…` on a
 node are msgproxy's: do not create sessions with such names by hand.
+
+## The dashboard
+
+The accounts API of the dashboard ([app-api.md](app-api.md)) is off until it is configured:
+
+```toml
+[app]
+enabled = true
+url = "https://app.example.com"     # where people open the dashboard
+
+[email]
+from = "msgproxy <no-reply@example.com>"
+# smtp_url in MSGPROXY_SMTP_URL (it holds a password): smtps://user:password@smtp.example.com
+```
+
+- **One origin.** Serve the dashboard's pages and `/app/v1` from `app.url`: nginx sends
+  `/app/v1/` to msgproxy and everything else to the dashboard's files. The login cookie is
+  sent to `/app` on that host only.
+- **The plan.** Workspaces created in the dashboard start on `app.workspace_plan` (`default`):
+  set its limits before opening sign-up (`$MP plan set default …`).
+- **E-mail.** Sign-up, password resets and invitations send e-mail through an outbox in the
+  database, with retries for about an hour; a message's text (with its single-use link) is
+  deleted once it is sent or given up. Without a mail server, `email.log_only = true` writes them
+  to the log instead: for development only, since nobody can verify an address then.
+- **Several instances** share everything except the per-address request limit, which each
+  instance keeps for itself.
+- Expired logins and links, and e-mails older than 30 days, are deleted every 10 minutes.
+
+A workspace is a tenant: it shows in `tenant list`, and the CLI manages its plan, keys and
+sessions as before.
 
 ## Metrics
 

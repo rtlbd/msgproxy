@@ -5,7 +5,9 @@ into a self-service product. A customer signs up, links a WhatsApp number, gets 
 pays, without the operator doing anything. The operator runs the whole service from a console
 instead of `docker compose exec … msgproxy …`.
 
-Nothing here is built yet. Decisions still open are listed [at the end](#open-decisions).
+Status: phase 1's backend is built: accounts, logins, workspaces, members and invitations
+([app-api.md](app-api.md)). Two-factor login and the App's pages come next. Decisions still
+open are listed [at the end](#open-decisions).
 
 ## Two applications, one backend
 
@@ -244,7 +246,7 @@ with retries, like tenant webhooks.
 
 | Phase | Delivers | Depends on |
 |---|---|---|
-| **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell | An SMTP provider |
+| **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell. **Built:** everything but 2FA and the shell ([app-api.md](app-api.md)). | An SMTP provider |
 | **2. App core** | Overview, numbers with QR linking, messages log and detail, test send, API keys, webhooks and replay, usage, audit | Phase 1 |
 | **3. Console** | Every CLI action as a page, overview, view as tenant | Phase 1 |
 | **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page | Phase 2; merchant accounts |

@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::health::HealthPolicy;
+use crate::mail::Mailer;
 use crate::metrics::Metrics;
 use crate::nodes::NodeRegistry;
 use crate::ratelimit::RateLimiter;
@@ -22,6 +23,10 @@ pub struct AppState {
     pub policy: HealthPolicy,
     /// Per-tenant API rate limit buckets of this process.
     pub limiter: Arc<RateLimiter>,
+    /// Per-address buckets of the dashboard's login and sign-up routes, in this process.
+    pub address_limiter: Arc<RateLimiter>,
+    /// Where the dashboard's e-mail goes.
+    pub mailer: Arc<Mailer>,
     /// This process's counters (`GET /metrics`).
     pub metrics: Arc<Metrics>,
     /// HTTP client for deliveries to tenant webhook endpoints.
@@ -37,6 +42,7 @@ impl AppState {
     /// Builds the node clients. The configuration must already be validated.
     pub fn new(db: PgPool, config: Config) -> Result<Self, String> {
         let nodes = NodeRegistry::new(&config)?;
+        let mailer = Mailer::new(&config)?;
         Ok(Self {
             db,
             policy: HealthPolicy::new(&config.health, &config.limits),
@@ -44,6 +50,8 @@ impl AppState {
             config: Arc::new(config),
             nodes: Arc::new(nodes),
             limiter: Arc::new(RateLimiter::new()),
+            address_limiter: Arc::new(RateLimiter::new()),
+            mailer: Arc::new(mailer),
             metrics: Arc::new(Metrics::new()),
             shutdown: CancellationToken::new(),
             draining: Arc::new(AtomicBool::new(false)),

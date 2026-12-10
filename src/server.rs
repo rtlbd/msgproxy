@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::state::AppState;
-use crate::{api, dispatcher, poller, webhooks};
+use crate::{api, dispatcher, mail, poller, webhooks};
 
 /// How a server run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,9 @@ pub async fn run(
     }
     for worker in 0..config.webhooks.workers {
         workers.spawn(webhooks::run_worker(state.clone(), cancel.clone(), worker));
+    }
+    if config.app.enabled {
+        workers.spawn(mail::run_worker(state.clone(), cancel.clone()));
     }
 
     let app = api::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
