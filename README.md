@@ -65,6 +65,7 @@ upgrades and every setting: [docs/operations.md](docs/operations.md#behind-cloud
 | | |
 |---|---|
 | [docs/plan.md](docs/plan.md) | Goals, decisions, milestones, risks |
+| [docs/dashboard.md](docs/dashboard.md) | The SaaS dashboard plan: App, Console, billing, what is not in v1 |
 | [docs/architecture.md](docs/architecture.md) | Data model, health score, routing, **delivery semantics** |
 | [docs/api.md](docs/api.md) | HTTP API reference |
 | [docs/operations.md](docs/operations.md) | Deploy, configure, CLI, sizing, development |

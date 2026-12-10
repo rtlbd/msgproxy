@@ -1,0 +1,269 @@
+# msgproxy: dashboard and SaaS plan
+
+The plan for milestone M4 ([plan.md](plan.md#m4-saas)): turning msgproxy from an API and a CLI
+into a self-service product. A customer signs up, links a WhatsApp number, gets an API key and
+pays, without the operator doing anything. The operator runs the whole service from a console
+instead of `docker compose exec … msgproxy …`.
+
+Nothing here is built yet. Decisions still open are listed [at the end](#open-decisions).
+
+## Two applications, one backend
+
+| | **App** (customers) | **Console** (operator) |
+|---|---|---|
+| Who | A tenant's people: owner, admins, developers, viewers | The people who run msgproxy |
+| Where | `app.<domain>` | `console.<domain>`, behind Cloudflare Access or an IP allowlist |
+| Sees | One workspace at a time (its own data only) | Everything: every tenant, node, session, message |
+| Replaces | Asking the operator for keys, numbers and plan changes | The CLI (`tenant`, `plan`, `key`, `session`, `node`, `webhook`, `audit`) |
+
+Both are front ends to msgproxy. The delivery path (queue, dispatcher, poller, webhooks) does not
+change: the dashboard only reads what is there and calls the same `store` functions the API and
+CLI call.
+
+```
+browser ──▶ nginx (Cloudflare) ──┬─▶ static files of the App / Console (SPA)
+                                 └─▶ msgproxy
+                                       /v1/...        API keys (unchanged, for customers' code)
+                                       /app/v1/...    cookie session, a user in a workspace
+                                       /console/v1/.. cookie session, an operator, 2FA required
+                                       /billing/...   payment providers' callbacks
+```
+
+## Words
+
+| Word | Means | Today |
+|---|---|---|
+| **User** | A person with an e-mail and a password who logs in | New |
+| **Workspace** | What a customer pays for and sends from: numbers, keys, messages, a plan | The existing `tenants` row, unchanged. "Workspace" is only the UI's name for it. |
+| **Member** | A user in a workspace, with a role | New |
+| **Operator** | A user with access to the Console | New (today: whoever has a shell) |
+
+One user can be in several workspaces (an agency with several clients, or staging and
+production); one workspace has several users. This is the "projects" of the M4 list.
+
+## What the App has (v1)
+
+### Sign-up and account
+- Sign up with e-mail and password; the e-mail is verified before anything can be sent.
+- Log in, log out, forgot password, change password.
+- Optional two-factor login (TOTP: Google Authenticator and the like), with recovery codes.
+- "Sign in with Google": optional, see [open decisions](#open-decisions).
+- Sign-up creates a workspace on the **trial** plan and makes the user its owner.
+
+### Workspace switcher and members
+- Switch between workspaces; create another one.
+- Invite by e-mail, with a role; remove members; transfer ownership.
+
+| Role | Can |
+|---|---|
+| Owner | Everything, including billing and deleting the workspace. Exactly one. |
+| Admin | Everything except billing, ownership and deletion |
+| Developer | API keys, webhooks, sending test messages, reading everything |
+| Viewer | Reading only: numbers, messages, usage |
+
+### Overview (the home page)
+- Today and this month: messages accepted, sent, delivered, read, failed, unknown.
+- Quota bars: day and month used out of the plan's limit; messages waiting out of the queue cap.
+- Numbers at a glance: how many are ready, and any that need attention (disconnected, restricted,
+  low quality), with the reason in words.
+- Webhook endpoint state: healthy, failing, paused.
+- A chart of messages per day over 30 days, by final status.
+
+### Numbers (sessions)
+- The list, from `GET /v1/sessions`: phone, name, pool, provider, status, health score and the
+  reasons it is or is not eligible, translated into plain words (`cooling_down` → "Resting after
+  a failed send, back in 2 min").
+- **Add a number** (only where the plan's `max_sessions` allows): create, then link with the QR
+  code shown live (refreshed while it is open) or with a pairing code typed on the phone. The
+  page follows the session until it is `ready`.
+- Restart (`start`) and delete a number the workspace created. Numbers the operator assigned are
+  shown read-only, as the API already treats them.
+- Official API numbers (Cloud API) are shown with their quality rating; they are added by the
+  operator in v1.
+- Pools: set which pool a number belongs to (see [open decisions](#open-decisions): today only
+  the CLI's `session assign` sets the pool).
+
+### Messages (the log)
+- Search and filter: recipient, status, number, date range, idempotency key, message id.
+- A message's page: the request, every attempt (number, time, outcome), the status history
+  (`queued → sending → sent → delivered → read`), its webhook events and their deliveries, with
+  a **replay** button.
+- The text is shown only to Admin and Owner; others see the length and the first characters.
+- Inbound messages (replies from recipients) in their own tab, if the workspace receives them.
+- Export of the filtered list as CSV.
+- Kept for the plan's retention period ([below](#retention-export-and-deletion)), then gone.
+
+### Send a test message
+- A form: recipient, text (or a template on an official number), optional pool or number. It
+  calls the same code as `POST /v1/messages`, counts against the quota, and the result opens in
+  the message's page. Shows the matching `curl` beside it.
+
+### API keys
+- Create (name, the key shown once with a copy button), list (name, prefix, created by,
+  created at, last used), revoke.
+
+### Webhooks and events
+- The endpoint: URL, the event types, enable or disable, rotate the signing secret (shown once),
+  send a test event.
+- The delivery log: every request to the endpoint, its HTTP status, time taken, the response's
+  first bytes.
+- Replay one event, or everything that failed since a given time (`POST /v1/events/replay`).
+
+### Usage and billing
+- The current plan, its limits, what is used, when the period renews.
+- Change plan (upgrade at once; downgrade at the end of the period).
+- Pay: SSLCommerz (cards, bKash, Nagad, Rocket, internet banking) in Bangladesh, Stripe abroad.
+- Invoices and receipts as PDF; billing name, address, BIN/VAT number.
+- What happens when a payment fails: a reminder, a grace period, then the workspace is
+  **suspended** (sends refused with `402 payment_required`; reading, paying and exporting still
+  work). Nothing is deleted until the retention period after suspension runs out.
+
+### Audit log
+- What the workspace's users and keys did (`GET /v1/audit-logs`, plus the new dashboard
+  actions), filterable by actor and action.
+
+### Settings
+- Workspace name, the default pool, time zone for charts (the quota periods stay UTC: the
+  [API](api.md#limits) defines them that way).
+- Delete the workspace (owner only, typed confirmation, the retention rules apply).
+
+### Help
+- Links to the API reference and a quick start with the workspace's own base URL filled in.
+
+## What the Console has (v1)
+
+Everything the CLI does today, with a page instead of a command, and more visibility.
+
+| Page | Shows and does |
+|---|---|
+| **Overview** | Queue depth and age of the oldest message, sends per minute by outcome, nodes with an open circuit, numbers not ready, webhook endpoints paused. The same figures as `/metrics`, for people without Grafana. |
+| **Tenants** | List with plan, status (trial, active, past due, suspended), usage, numbers, last send. A tenant's page: members, numbers, keys (prefixes only), messages, invoices, audit. Change plan, extend a trial, suspend, reinstate, delete. |
+| **Plans** | `plan list/set/delete` with prices: rate limit, burst, day and month quotas, queue cap, max numbers, retention, price per currency and interval, whether it is offered on the pricing page. |
+| **Nodes** | `node list/add/remove/enable/disable/reset`: provider, address, sessions out of capacity, circuit state and its history, last good poll. Add a Cloud API account. |
+| **Numbers** | Every session on every node: owner, pool, health and reasons, assign and unassign, unassigned sessions waiting for an owner. |
+| **Messages** | Every tenant's messages, the same detail page as the App. Bodies hidden unless the operator asks to see one (and that is audited). |
+| **Webhooks** | Endpoints failing or paused, across tenants; replay on a tenant's behalf. |
+| **Billing** | Payments, failed payments, refunds, revenue per month, manual payments (bank transfer) marked paid. |
+| **Audit** | The whole audit log, every actor kind. |
+| **Operators** | Who may log in to the Console. 2FA is mandatory. |
+| **View as tenant** | Open the App as a tenant sees it, read-only, with a banner, for support. Every use is audited and shown to the tenant in its audit log. |
+
+## What is not in v1
+
+Each of these is a product of its own; they are left out on purpose so v1 ships.
+
+| Not in v1 | Why, and what instead |
+|---|---|
+| **Shared inbox / chat UI** (agents answering customers) | A CRM is a different product. Inbound messages already reach the tenant's webhook. |
+| **Bulk campaigns / broadcasts** (upload a CSV, send to all) | The biggest risk to linked-device numbers is a ban for bulk sending. When it comes, it goes through official API numbers and templates only. The API already sends at any volume for those who need it. |
+| **Contact book, groups, tags** | Recipients are numbers in requests; msgproxy stores no address book beyond sticky routing. |
+| **Chatbot / flow builder, auto-replies** | Belongs in the tenant's own system, fed by the inbound webhook. |
+| **Template management** (create and submit templates to Meta) | Done in Meta's Business Manager for now ([plan.md](plan.md#m5-providers) lists it under "not yet"). |
+| **Media messages** | The send path has text and templates only. |
+| **Tenants adding Cloud API accounts themselves** (Embedded Signup) | Needs Meta's Tech Provider status; the operator adds them in v1. |
+| **White-label / resellers** (own domain and logo for an agency's clients) | Later, on top of workspaces. |
+| **Mobile apps** | The App is responsive and works in a phone's browser. |
+| **SSO (SAML), SCIM** | Enterprise; later. |
+| **Per-message pricing / prepaid credit wallet** | v1 sells plans (monthly quotas). Credits can come later if customers ask. |
+| **Languages other than English in the UI** | Bangla next, once the text settles. |
+
+## Backend changes
+
+### New tables (one migration each, through the `add-migration` rules)
+
+| Table | Holds |
+|---|---|
+| `users` | E-mail (unique, case-folded), password hash (argon2id), verified at, TOTP secret (sealed like node keys, under `MSGPROXY_SECRET_KEY`), recovery code hashes, operator flag, disabled at |
+| `memberships` | `(user, tenant) → role` |
+| `invitations` | Tenant, e-mail, role, token hash, expires at, accepted at |
+| `user_sessions` | Login sessions: token hash, user, created, last seen, expires, address, user agent. Revocable ("log out everywhere"). |
+| `email_tokens` | Verification and password-reset tokens (hash, kind, expires, used) |
+| `subscriptions` | Tenant, plan, provider, provider's id, status (`trialing`, `active`, `past_due`, `suspended`, `cancelled`), current period, cancel at period end |
+| `invoices` | Number, tenant, amount, currency, VAT, status, period, PDF location |
+| `payments` | One row per attempt with a provider: amount, status, the provider's transaction id |
+| `payment_events` | Provider callbacks already processed (de-duplication, as `webhook_events` does for nodes) |
+| `message_stats_daily` | Counts per tenant, UTC day and final status, so charts do not scan `messages` |
+
+Changes to existing tables: `tenants` gets `display_name` (the slug `name` stays), `status` and
+`trial_ends_at`; `plans` gets prices, `retention_days` and `public`; `api_keys` gets
+`created_by` and `last_used_at` (written at most once a minute per key).
+
+### New API surfaces
+
+- `/app/v1/…`: the same shape as `/v1`, authenticated by a session cookie plus the workspace in
+  the path (`/app/v1/workspaces/{id}/messages`), checked against the user's role. Where a `/v1`
+  route exists, the handler is shared and only authentication differs.
+- `/console/v1/…`: operators only; every call writes the audit log as the operator (as the CLI
+  does with `MSGPROXY_OPERATOR`).
+- `/billing/sslcommerz/ipn`, `/billing/stripe/webhook`: signed callbacks, de-duplicated, applied
+  in one transaction with the subscription change.
+- `402 payment_required` on `POST /v1/messages` for a suspended workspace; a trial past its end
+  is suspended the same way.
+
+### Security
+
+| | |
+|---|---|
+| Cookies | `HttpOnly`, `Secure`, `SameSite=Lax`, host-only; the token is random, only its hash is stored |
+| CSRF | A per-session token in a header on every state-changing call, and the `Origin` checked |
+| Passwords | argon2id; breached-password check (k-anonymity) optional; login rate-limited per address and per account |
+| 2FA | TOTP; mandatory for operators, optional for customers (an owner can require it for the workspace) |
+| Console | Separate host, behind Cloudflare Access or an IP allowlist, on top of its own login |
+| Secrets shown once | API keys, webhook signing secrets, recovery codes |
+| Tenant isolation | Every `/app` query takes the workspace from the membership check, never from the request body |
+| Audit | Logins, failed logins, every change, every "view as tenant", every message body an operator opens |
+
+### E-mail
+
+Verification, password reset, invitations, payment receipts, payment failed, trial ending,
+number disconnected (optional per workspace). Sent through an SMTP provider from an outbox table
+with retries, like tenant webhooks.
+
+## Retention, export and deletion
+
+- `messages.body` and inbound texts are kept for the plan's `retention_days` (for example 30 on
+  small plans, 90 on large ones), then the body is cleared; counts in `message_stats_daily` and
+  billing records stay.
+- Export: the owner asks for an export of the workspace's messages, events and audit log; it is
+  built in the background and e-mailed as a link valid for 24 hours.
+- Deleting a workspace: sending stops at once; its numbers are deleted on their nodes (the
+  existing delete path); data is removed after a short grace period, except invoices, which the
+  law requires to be kept.
+
+## Front end
+
+| | |
+|---|---|
+| Stack | TypeScript, React, Vite; a component library such as shadcn/ui on Tailwind; TanStack Query for the API |
+| Build | Static files, served by the existing nginx; no Node server in production |
+| Where it lives | `web/` in this repository (`web/app`, `web/console`, shared `web/ui`), built and checked in CI next to the Rust checks |
+| Live data | Polling every few seconds where it matters (QR linking, a number's status, the overview); server-sent events later if polling proves too heavy |
+| Responsive | Works on a phone, since many customers will open it there |
+
+## Phases
+
+| Phase | Delivers | Depends on |
+|---|---|---|
+| **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell | An SMTP provider |
+| **2. App core** | Overview, numbers with QR linking, messages log and detail, test send, API keys, webhooks and replay, usage, audit | Phase 1 |
+| **3. Console** | Every CLI action as a page, overview, view as tenant | Phase 1 |
+| **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page | Phase 2; merchant accounts |
+| **5. Data** | Retention, export, workspace deletion, daily stats rollup | Phase 2 |
+| **Launch** | Landing page, terms of service and acceptable-use policy (opt-in only, no spam), privacy policy, status page | All of the above |
+
+Phases 2 and 3 can run side by side once phase 1 is in.
+
+## Open decisions
+
+1. **Pricing**: the plans, their limits and prices in BDT and USD; how long the trial runs and
+   how many messages and numbers it allows.
+2. **Billing in Bangladesh**: SSLCommerz alone (it carries bKash and Nagad), or bKash's own
+   tokenized checkout as well for automatic renewal. Manual renewal each month is simpler to
+   start with.
+3. **Sign in with Google**: at launch or later.
+4. **Pools in the App**: let a workspace move its numbers between pools, or keep pools an
+   operator setting.
+5. **Who may add numbers**: every plan (with a small `max_sessions`), or paid plans only, given
+   the ban risk on linked-device numbers.
+6. **Domain names** for the App, the Console and the API.
+7. **Message bodies**: keep them at all on the smallest plans, or store only metadata.

@@ -90,6 +90,8 @@ number of sessions is limited only by how many wa-gateway nodes are attached.
 
 ### M4: SaaS
 
+The detailed plan, with what is in and out of v1: [dashboard.md](dashboard.md).
+
 - Self-service signup, projects, plan management in the API (plans and quotas exist from M2;
   they are managed with the CLI).
 - Billing (SSLCommerz / bKash for Bangladesh, Stripe abroad).
