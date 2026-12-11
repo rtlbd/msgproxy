@@ -41,7 +41,8 @@ records `operator` with the operating-system user):
 - **Changes** are recorded in their own transaction, under the action the CLI uses
   (`tenant.set_plan`, `tenant.suspend`, `tenant.reinstate`, `tenant.delete`, `plan.set`,
   `plan.delete`, `node.add`, `node.update`, `node.remove`, `node.enable`, `node.disable`,
-  `node.circuit_reset`, `session.assign`, `session.unassign`, `event.replay`, `events.replay`),
+  `node.circuit_reset`, `session.assign`, `session.unassign`, `event.replay`, `events.replay`,
+  `workspace.delete_cancel`),
   in the tenant's log when the change is about one.
 - **Reads** are recorded before they are answered, as `console.read` with the path and query
   (in no tenant's log; `GET …/audit-logs?reads=true` shows them).
@@ -58,16 +59,16 @@ All below need an operator's login.
 |---|---|
 | `GET /console/v1/overview` | See [Overview](#overview) |
 | `GET /console/v1/tenants` | `{"tenants": [...]}`: `id`, `name`, `display_name`, `plan`, `status`, `status_reason`, `status_changed_at`, `created_at`, `messages_today`, `messages_month`, `numbers`, `members`, `last_message_at`, `billing_status` (the subscription's, `null` when not billed) |
-| `GET /console/v1/tenants/{id}` | `{"tenant", "usage", "members", "numbers", "keys", "messages", "webhook", "audit", "trial"}`: keys by prefix only, the latest 20 messages (no texts), the latest 50 audit records; and `"trial"` and `"billing"` ([Billing](#billing)) |
+| `GET /console/v1/tenants/{id}` | `{"tenant", "usage", "members", "numbers", "keys", "messages", "webhook", "audit", "trial", "deletion"}`: keys by prefix only, the latest 20 messages (no texts), the latest 50 audit records; `"trial"` and `"billing"` ([Billing](#billing)); `"deletion"` while it is being deleted ([Data](#data)) |
 | `POST /console/v1/tenants/{id}/plan` | `{"plan": "team"}`: as `tenant set-plan` (`422 unknown_plan` for a plan that does not exist) |
-| `POST /console/v1/tenants/{id}/suspend` | `{"reason": "…"}` (optional, at most 500 characters): as `tenant suspend`. `{"changed", "tenant"}` |
+| `POST /console/v1/tenants/{id}/suspend` | `{"reason": "…"}` (optional, at most 500 characters): as `tenant suspend`. `{"changed", "tenant"}`. A tenant being deleted is neither suspended nor reinstated (`409 workspace_deleting`): cancel the deletion first |
 | `POST /console/v1/tenants/{id}/reinstate` | As `tenant reinstate` |
-| `DELETE /console/v1/tenants/{id}` | `{"confirm": "<the tenant's name>"}`: as `tenant delete`. Only a suspended tenant (`409 not_suspended`); the name must match (`422 confirmation`). Answers `{"name", "numbers_deleted", "numbers_unassigned"}` |
+| `DELETE /console/v1/tenants/{id}` | `{"confirm": "<the tenant's name>"}`: as `tenant delete`, at once. Only a suspended tenant or one being deleted (`409 not_suspended`); the name must match (`422 confirmation`). Invoices, payments and refunds are kept under a stub of the tenant (status `deleted`). Answers `{"name", "numbers_deleted", "numbers_unassigned", "billing_kept"}` |
 | `GET /console/v1/tenants/{id}/events` | As `GET /v1/events` for the tenant |
 | `POST /console/v1/tenants/{id}/events/{event_id}/replay` | As `POST /v1/events/{id}/replay`, on the tenant's behalf |
 | `POST /console/v1/tenants/{id}/events/replay` | As `POST /v1/events/replay`, on the tenant's behalf |
-| `GET /console/v1/plans` | `{"plans": [...]}`: each plan's limits, `tenants` (how many are on it), `public` and `prices` (`[{"plan", "currency", "interval", "amount"}]`, amounts in minor units) |
-| `PUT /console/v1/plans/{name}` | As `plan set`: each limit (`requests_per_minute`, `burst`, `messages_per_day`, `messages_per_month`, `max_queued`, `max_sessions`) absent keeps its value, `null` removes it, a number sets it. `"public": true` offers the plan on the pricing page and in the App. `"prices": [{"currency": "BDT", "interval": "month", "amount": 150000}]` sets those prices (`"amount": null` removes one; prices not named are kept). `201` for a new plan, `200` otherwise; `422 invalid_plan` |
+| `GET /console/v1/plans` | `{"plans": [...]}`: each plan's limits, `retention_days`, `tenants` (how many are on it), `public` and `prices` (`[{"plan", "currency", "interval", "amount"}]`, amounts in minor units) |
+| `PUT /console/v1/plans/{name}` | As `plan set`: each limit (`requests_per_minute`, `burst`, `messages_per_day`, `messages_per_month`, `max_queued`, `max_sessions`) absent keeps its value, `null` removes it, a number sets it. `retention_days` the same way: 1 to 3650 days message texts are kept, `null` keeps them as long as the tenant (a new plan without it: 90). `"public": true` offers the plan on the pricing page and in the App. `"prices": [{"currency": "BDT", "interval": "month", "amount": 150000}]` sets those prices (`"amount": null` removes one; prices not named are kept). `201` for a new plan, `200` otherwise; `422 invalid_plan` |
 | `DELETE /console/v1/plans/{name}` | As `plan delete`: `204`; `409` while a tenant is on it, and for `default` |
 | `GET /console/v1/nodes` | `{"nodes": [...], "can_add"}`: as `node list` (source, in use, sessions out of capacity, circuit, last good poll). `can_add` is false without `secret_key` |
 | `POST /console/v1/nodes` | As `node add`: `{"name", "provider": "openwa" \| "meta-cloud", "base_url", "api_key", "webhook_secret", "account_id", "verify_token", "api_version", "timeout_secs", "max_sessions", "replace", "check"}`. The node is called first unless `"check": false` (`503 node_unreachable`). Secrets are sealed under `secret_key` (`503 no_secret_key` without it) and never answered or recorded, except a verify token made up here, answered once. `201` new, `200` replaced |
@@ -82,6 +83,17 @@ All below need an operator's login.
 | `GET /console/v1/webhooks` | `{"endpoints": [...]}`: tenants' endpoints that are `failing` or `paused`, with `consecutive_failures`, `paused_until`, the last error and `failed_events` (failed for good, replayable) |
 | `GET /console/v1/audit-logs` | The whole log, every actor type, newest first: `?tenant=`, `?action=`, `?actor_type=api_key\|operator\|system\|user`, `?actor_id=`, `?before=`, `?limit=`, `?reads=true` to include `console.read`. Each record with `tenant_name` |
 | `GET /console/v1/operators` | Read-only: `email`, `name`, `operator_since`, `two_factor_enabled`, `disabled`, `last_seen_at` |
+
+### Data
+
+| Route | |
+|---|---|
+| `GET /console/v1/deletions` | `{"deletions": [...], "grace_days": 7}`: the workspaces being deleted, soonest purge first, each as the App's deletion (`tenant_id`, `requested_at`, `requested_by`, `purge_at`, `purging`, `status_before`) with `name` and `display_name` |
+| `DELETE /console/v1/tenants/{id}/deletion` | Cancels a workspace's deletion, as its owner can ([app-api.md](app-api.md#data)): `{"status"}`, the standing it had before. `409 not_deleting`, `409 purge_started`. Recorded as `workspace.delete_cancel` in the tenant's log, as the operator; the owner is e-mailed |
+
+A tenant whose data was purged but that had invoices or payments stays in `GET …/tenants` with
+status `deleted` and a name `deleted-…`, so its billing records keep a tenant; nothing can be
+done to it.
 
 ### Billing
 
@@ -141,5 +153,6 @@ A suspended tenant's `POST /v1/messages`, and the App's test sends, answer
 `402 payment_required` (`msgproxy_api_refusals_total{reason="suspended"}`). Everything else
 works: reading messages, numbers, events and usage, keys, webhooks, replays. Messages already
 queued are still sent, so a retry of one of them (its `Idempotency-Key`, or a duplicate within
-`limits.dedupe_window_secs`) gets its first answer, not `402`. `tenants.status` is `active` or `suspended`; billing (phase 4) adds its
-states.
+`limits.dedupe_window_secs`) gets its first answer, not `402`. `tenants.status` is `active`,
+`suspended`, `deleting` (its owner asked to delete it: sends answer `409 workspace_deleting`)
+or `deleted` (a stub holding invoices); billing keeps its own states on the subscription.

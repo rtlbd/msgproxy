@@ -57,14 +57,29 @@ are in the database. Only the request-rate buckets are per instance.
 | `payments` | One per checkout started (or bank transfer recorded): provider (`sslcommerz`, `stripe`, `bank`), the provider's session and payment ids, amount, currency, status (`pending`, `paid`, `failed`, `cancelled`, `review`), refunded so far (at most the amount). |
 | `refunds` | Refunds an operator recorded: payment, amount, reason. |
 | `payment_events` | `(provider, event id)` of callbacks already applied: SSLCommerz's `val_id`, Stripe's event id. Written in the transaction that applies the payment, so a duplicate changes nothing. |
+| `exports` | A workspace's export, a job: who asked (user id and address), status (`queued`, `running`, `ready`, `failed`, `expired`), the lease (`locked_until`, `lease_id`) and tries, the gzip file (`data`, or `path` under `data.export_dir`), its size and `counts`, when its link expires, downloads. At most one queued or running per tenant (`exports_one_waiting`). |
+| `workspace_deletions` | One per tenant being deleted: when and by whom (`requested_by_type`, `_id`, `_name`), the status and reason it had before (restored on cancel), `purge_at`, and `purge_started_at` once the purge began (no cancelling after that). |
 
 `users.operator_since` marks an operator (set by `user operator grant`, the Console's only way
 in); `user_sessions.console` tells a Console login from an App login, so neither opens the
-other. `tenants.status` is `active` or `suspended` (with `status_changed_at` and
-`status_reason`): a suspended tenant's new messages are refused (`402`), checked in the
-transaction that accepts a message. `message_attempts` is read by `started_at` for the
+other. `tenants.status` is `active`, `suspended`, `deleting` or `deleted` (with
+`status_changed_at` and `status_reason`): a suspended tenant's new messages are refused
+(`402`), a deleting one's with `409 workspace_deleting`, both checked in the transaction that
+accepts a message; a `deleted` tenant is a stub (name `deleted-<id>`) that only holds the
+invoices, payments and refunds the law keeps after its purge. `message_attempts` is read by `started_at` for the
 Console's sends per minute. `plans.public` marks the plans offered on the pricing page and in
 the App.
+
+`plans.retention_days` is how long message texts are kept (`NULL`: as long as the tenant; new
+plans default to 90). The retention job clears them on finished messages and on
+`message.received` events and sets `messages.redacted_at` / `tenant_events.redacted_at`; it
+finds its rows through two partial indexes, `messages_retention (tenant_id, created_at) WHERE
+redacted_at IS NULL AND status IN (finished)` and `tenant_events_retention (tenant_id,
+created_at) WHERE type = 'message.received' AND redacted_at IS NULL`, and takes them with
+`FOR UPDATE SKIP LOCKED`, so instances share the work. A tenant's purge deletes its rows in
+batches, then the tenant (every table holding customer data cascades from `tenants`);
+`invoices`, `payments` and `refunds` keep it as a stub instead
+([operations.md](operations.md#data)).
 
 Billing changes lock, in this order, the subscription (with its tenant), the payment, then the
 invoice: applying a payment, its invoice and the subscription's new period (and lifting a

@@ -145,6 +145,20 @@ account end, this one stays. `403 wrong_password`.
 `GET`: the person, the login's `csrf_token` and their workspaces (as below). `PATCH {"name":
 "Ana B."}` changes the name.
 
+### `POST /app/v1/me/delete`
+
+Deletes the person's account, at once:
+`{"confirm": "ana@example.com", "password": "…", "code": "123456"}` (`code`, a code or a
+recovery code, only with two-factor login on). `204`, and the login cookie is cleared: every
+login of the account ends, and they leave every workspace they are in (`member.leave` in each
+workspace's log, with `"account_deleted": true`; `user.delete` in no workspace's). Audit
+records keep the actor's id and address as they were.
+
+`422 confirmation` (`confirm` is not their address), `403 wrong_password`, `422 invalid_code`,
+`409 owns_workspaces` (they still own a workspace, one being deleted included: transfer it or
+wait for its purge), `409 operator` (an operator's account is not deleted here: revoke the
+operator role at the CLI first). Limited per address like the login.
+
 ## Two-factor login
 
 An authenticator app (Google Authenticator, 1Password, Authy, …) as a second factor: TOTP, RFC
@@ -179,7 +193,9 @@ These routes need a login and are limited per address like the login itself.
 }
 ```
 
-`name` is the slug (the tenant's name in the CLI), `role` is the caller's. With billing on,
+`name` is the slug (the tenant's name in the CLI), `role` is the caller's. `status` is
+`active`, `suspended` or `deleting` (see [Data](#data)), and `purge_at` is when a workspace
+being deleted loses its data (`null` otherwise). With billing on,
 `billing` is the workspace's subscription, for a banner on every page:
 `{"status": "trialing", "trial_ends_at": "…", "paid_until": null}` (`null` for a workspace that
 is not billed).
@@ -457,6 +473,103 @@ No login. The public plans with their prices, for the pricing page (`/pricing` i
 
 `trial_days` and `trial_plan` are `null` while billing is off.
 
+## Data
+
+How long a workspace keeps message texts, its exports, and deleting it. The jobs behind these
+are described in [operations.md](operations.md#data).
+
+| | Role |
+|---|---|
+| `GET /app/v1/workspaces/{id}/data` | Admin |
+| `GET /app/v1/workspaces/{id}/exports`, `GET …/exports/{export_id}` | Admin |
+| `POST /app/v1/workspaces/{id}/exports` | Owner |
+| `GET /app/v1/workspaces/{id}/exports/{export_id}/download` | Admin |
+| `POST /app/v1/workspaces/{id}/deletion`, `DELETE …/deletion` | Owner |
+
+### `GET /app/v1/workspaces/{id}/data`
+
+```json
+{
+  "workspace": {"id": "…", "name": "acme-ltd", "status": "active"},
+  "retention_days": 90,
+  "exports": [{"id": "…", "status": "ready", "requested_by": "ana@example.com",
+               "created_at": "…", "started_at": "…", "finished_at": "…", "expires_at": "…",
+               "size_bytes": 48211, "counts": {"messages": 1200, "events": 3400, "audit": 31,
+               "truncated": false}, "attempts": 1, "error": null, "downloads": 0}],
+  "export_link_hours": 24,
+  "deletion": null,
+  "deletion_grace_days": 7,
+  "role": "owner"
+}
+```
+
+`retention_days` is the plan's: message texts (a message's `body`, a template's parameters and
+the text of an inbound message's event, and of the message it quotes) are cleared that many
+days after the message was created; `null` keeps them. Only finished messages are cleared; a
+message still queued or being sent keeps its text. A cleared message keeps everything else and
+shows `"text_removed_at": "…"` on its page (`GET …/messages/{message_id}`); its `text` is
+empty.
+
+### Exports
+
+`POST …/exports`: `202` with the export, `status` `queued`. A background job builds it (`running`,
+then `ready` or, after three tries, `failed` with `error`) and e-mails the person who asked a
+link to the Data page (`{app.url}/w/{id}/data?export={export_id}`). The link carries no token:
+the file is downloaded only by a logged-in owner or admin of the workspace, until `expires_at`
+(`data.export_link_hours`, 24); then it is `expired` and its file deleted. One export at a time:
+`409 export_running`.
+
+`GET …/exports/{export_id}/download`: the file, `application/gzip`, named
+`{workspace}-{export_id}.jsonl.gz`. `409 export_not_ready` while it is being built,
+`409 export_expired` once it is gone (or failed). Each download is recorded (`export.download`).
+Operators viewing the workspace from the Console cannot download it.
+
+The file is gzip JSON lines. The first line describes it:
+`{"type": "export", "format": 1, "id", "workspace": {"id", "name", "display_name"}, "created_at"}`;
+then, oldest first in each part:
+
+| `type` | Fields |
+|---|---|
+| `message` | `id`, `status`, `to`, `text`, `template`, `text_removed_at`, `pool`, `session_id`, `requested_session_id`, `attempts`, `provider_message_id`, `error`, `idempotency_key`, `created_at`, `updated_at`, `sent_at`, `expires_at`, and `sends`: each attempt (`session_id`, `started_at`, `finished_at`, `outcome`, `http_status`, `detail`) |
+| `event` | `id`, `event`, `message_id`, `payload` (as the webhook delivers it), `status`, `attempts`, `replays`, `created_at`, `delivered_at`, `text_removed_at` |
+| `audit` | `id`, `at`, `actor_type`, `actor_id`, `actor_name`, `action`, `target_type`, `target_id`, `detail`, `ip`, `request_id` |
+
+At most `data.export_max_rows` of each part; when a part is cut short the export's
+`counts.truncated` is `true`.
+
+### Deleting a workspace
+
+`POST …/deletion` `{"confirm": "acme-ltd"}` (its short name; `422 confirmation`): `202`
+
+```json
+{"deletion": {"tenant_id": "…", "requested_at": "…",
+              "requested_by": {"type": "user", "id": "…", "name": "ana@example.com"},
+              "purge_at": "…", "purging": false, "status_before": "active"},
+ "numbers_deleted": 1, "numbers_unassigned": 0}
+```
+
+At once, in one transaction: the workspace's status becomes `deleting`; its numbers are
+released (those it created are deleted on their nodes by the poller, the operator's go back to
+the pool unassigned), so nothing queued is sent; the owner is e-mailed. While it is `deleting`,
+sending (`/v1` and the App) answers `409 workspace_deleting`, and so does every other change on
+the workspace pages and through `/v1`; reading, exports and cancelling still work. A second
+request answers `409 workspace_deleting`.
+
+At `purge_at` (`data.deletion_grace_days`, 7, after the request) a job deletes the workspace's
+messages, events, members, keys, numbers' assignments, webhook, audit log and settings, in
+batches. Invoices, payments and refunds are kept: the tenant row stays as a stub (status
+`deleted`, its name replaced by `deleted-…`, no display name) holding them, and vanishes from
+every member's list. A workspace that was never billed is deleted entirely.
+
+`DELETE …/deletion`: cancels it, until the purge starts. `200 {"status": "active"}`: the
+workspace gets back the status it had (`active` or `suspended`, with its reason); its numbers
+do not come back. `409 not_deleting`, `409 purge_started`. An operator can cancel it too
+([console-api.md](console-api.md#data)).
+
+Recorded: `export.request`, `export.download` (the person), `export.ready` (system),
+`workspace.delete`, `workspace.delete_cancel` (the person or an operator), `workspace.purge`
+(system, in no workspace's log: the workspace is gone).
+
 ## Audit log
 
 Every change is recorded with the actor type `user` (the user's id and address): `user.signup`,
@@ -464,7 +577,7 @@ Every change is recorded with the actor type `user` (the user's id and address):
 `user.two_factor_disabled`, `user.recovery_codes`, `user.email_verified`, `user.password_reset`, `user.password_changed`,
 `user.logout_everywhere`, `workspace.create`, `workspace.update`, `workspace.transfer`,
 `member.role`, `member.remove`, `member.leave`, `invitation.create`, `invitation.revoke`,
-`invitation.accept`. Those about a workspace appear in its `GET /v1/audit-logs`.
+`invitation.accept`, `user.delete`, and those of [Data](#data). Those about a workspace appear in its `GET /v1/audit-logs`.
 
 What people do on the workspace pages is recorded under the same actions as through `/v1` or
 the CLI (`message.create`, `session.create`, `session.start`, `session.pairing_code`,

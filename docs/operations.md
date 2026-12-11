@@ -220,6 +220,7 @@ A plan is a named set of limits; every tenant is on one. `none` means "no limit"
 | Monthly quota | `--messages-per-month` | Messages accepted per UTC calendar month |
 | Queue cap | `--max-queued` | Messages of the tenant waiting (queued or sending) at once |
 | Sessions | `--max-sessions` | Sessions the tenant may have, its own and those assigned to it. **0 (the default for a new plan, and for every plan made before this existed): the tenant cannot create sessions itself.** |
+| Retention | `--retention-days` | Days message texts are kept (1–3650; `none`: as long as the tenant). **90 for a new plan; plans made before this existed keep texts until it is set** ([Data](#data)). |
 
 ```bash
 $MP plan set starter --requests-per-minute 300 --messages-per-day 1000 --messages-per-month 20000 --max-queued 2000
@@ -773,8 +774,8 @@ Invoice numbers (`INV-000042`) come from one counter in the database, taken in t
 transaction: no gaps, no duplicates. An invoice keeps the seller, the buyer (the billing details
 at the time), the period, the VAT rate and amounts. The App and the Console print it as an HTML
 page (`…/invoices/{id}/print`); the browser's Print saves it as PDF, and once paid the same page
-is the receipt. Invoices are removed with their tenant (`tenant delete`) for now; keep exports of
-paid invoices for the law until phase 5 keeps them by itself.
+is the receipt. Invoices, payments and refunds outlive their tenant: deleting a tenant keeps
+them under a stub tenant ([Data](#data)).
 
 ### Testing without merchant accounts
 
@@ -783,6 +784,77 @@ valid, forged, duplicate, wrong-amount and risky callbacks, the job's states, su
 reinstatement. To try the flows by hand, use SSLCommerz's sandbox store and Stripe's test mode
 (`stripe listen --forward-to localhost:8080/billing/stripe/webhook` prints a `whsec_` for a
 local run); `base_url` and `api_base` point msgproxy at another address for both.
+## Data
+
+How long message texts are kept, workspace exports, and deleting workspaces and accounts
+([app-api.md](app-api.md#data) for what people see). One job runs it on every instance, every
+`data.interval_secs` (300); a second worker builds exports. Both share the work through row
+locks (`FOR UPDATE SKIP LOCKED`) and leases, so any number of instances can run them, and each
+run's work is bounded.
+
+```toml
+[data]
+interval_secs = 300          # how often the retention, purge and expiry job runs
+retention_batch = 1000       # rows cleared per statement
+retention_max_batches = 50   # statements per run, over all tenants (round robin)
+deletion_grace_days = 7      # between a workspace's deletion and the purge of its data
+purge_batch = 2000           # rows deleted per statement while purging
+purge_max_batches = 50       # statements per run
+export_dir = "/var/lib/msgproxy/exports"   # optional; without it exports are kept in the database
+export_link_hours = 24       # how long a ready export can be downloaded
+export_max_rows = 1000000    # messages, events and audit records, each, per export
+export_poll_secs = 5         # how often the export worker looks for work
+```
+
+**Retention.** A plan's `retention_days` (`plan set --retention-days 30`, or the Console's
+Plans; `none` keeps texts) is applied to its tenants' finished messages (`sent`, `delivered`,
+`read`, `failed`, `unknown`) and their `message.received` events once they are older than that
+many days: `messages.body` becomes empty, a template keeps only its name and language, an
+inbound event's `text` (and its quoted message's) becomes `null`, and `redacted_at` is set.
+Nothing else changes: statuses, attempts, `message_stats_daily`, usage and invoices stay. A
+message still queued or being sent is never touched, so the dispatcher always has its text, and
+an event is cleared only once its delivery to the webhook has ended. The job reads through the
+partial indexes `messages_retention` and `tenant_events_retention` (rows not yet cleared), so a
+run costs the rows it clears, whatever the table's size. A first run on a large database clears
+the backlog over several runs (`retention_max_batches` × `retention_batch` rows each); it logs
+`retention: texts cleared`.
+
+**Exports.** The owner asks in the App; the worker claims a queued export (5-minute lease,
+renewed while it writes, taken over if an instance dies; three tries), writes gzip JSON lines
+and e-mails the link. With `export_dir` the file is written there (`export-<id>.jsonl.gz`,
+through a `.part` file and a rename), and **every instance must see the same directory** (a
+shared volume), since any one serves the download; without it the file is a `bytea` in
+`exports` (fine for small workspaces; mind the database's size). After `export_link_hours`
+the job marks it `expired` and deletes the file or the data.
+
+**Deleting a workspace.** The owner deletes a workspace in the App (typed short name): at once
+it is `deleting`, sending answers `409 workspace_deleting`, its numbers are released (those it
+created are deleted on their nodes by the poller, as `session delete` does; the operator's are
+unassigned) and the owner is e-mailed. `deletion_grace_days` later the job purges it in batches
+(`purge_batch` rows a statement, `purge_max_batches` a run over all due workspaces; a large
+workspace takes several runs), then removes the tenant: entirely when it has no invoices or
+payments, otherwise it leaves a stub (status `deleted`, name `deleted-<id>`) that keeps
+`invoices`, `payments` and `refunds`. Export files go with it. Until the purge starts, the
+owner (the Data page) or an operator (the Console's Deletions, or the tenant's page) can cancel:
+the workspace gets its standing back, not its numbers.
+
+`tenant delete` and the Console's delete still delete at once (a suspended tenant, or one in
+its grace period), and keep billing records the same way: the CLI says
+`billing records kept` when it leaves a stub.
+
+**Deleting an account.** A person who owns no workspace (nor one being deleted) deletes their
+account in the App; it is immediate. Operators' accounts are refused: revoke the role first
+(`user operator revoke`).
+
+The audit log records `export.request`, `export.ready`, `export.download`, `workspace.delete`,
+`workspace.delete_cancel`, `workspace.purge` (actor `system`, component `data`) and
+`user.delete`.
+
+**Rolling back** a release with this phase: the previous version ignores the new columns and
+tables, but treats a `deleting` tenant as able to send (cancel pending deletions first, or
+suspend those tenants), and it refuses a configuration file with a `[data]` section: remove the
+section before starting it.
+
 ## Metrics
 
 Set a token and point Prometheus at `/metrics`:

@@ -142,7 +142,9 @@ production); one workspace has several users. This is the "projects" of the M4 l
 ### Settings
 - Workspace name, the default pool, time zone for charts (the quota periods stay UTC: the
   [API](api.md#limits) defines them that way).
-- Delete the workspace (owner only, typed confirmation, the retention rules apply).
+- Its data (admins and the owner, the **Data** page): how long message texts are kept, exports,
+  and deleting the workspace (owner only, typed confirmation, a grace period; see
+  [below](#retention-export-and-deletion)).
 
 ### Help
 - Links to the API reference and a quick start with the workspace's own base URL filled in.
@@ -154,7 +156,8 @@ Everything the CLI does today, with a page instead of a command, and more visibi
 | Page | Shows and does |
 |---|---|
 | **Overview** | Queue depth and age of the oldest message, sends per minute by outcome, nodes with an open circuit, numbers not ready, webhook endpoints paused. The same figures as `/metrics`, for people without Grafana. |
-| **Tenants** | List with plan, status (trial, active, past due, suspended), usage, numbers, last send. A tenant's page: members, numbers, keys (prefixes only), messages, invoices, audit. Change plan, extend a trial, suspend, reinstate, delete. |
+| **Tenants** | List with plan, status (trial, active, past due, suspended, being deleted, deleted), usage, numbers, last send. A tenant's page: members, numbers, keys (prefixes only), messages, invoices, audit. Change plan, extend a trial, suspend, reinstate, delete, cancel a deletion. |
+| **Deletions** | Workspaces their owner asked to delete, with when their data goes; cancel one during its grace period. |
 | **Plans** | `plan list/set/delete` with prices: rate limit, burst, day and month quotas, queue cap, max numbers, retention, price per currency and interval, whether it is offered on the pricing page. |
 | **Nodes** | `node list/add/remove/enable/disable/reset`: provider, address, sessions out of capacity, circuit state and its history, last good poll. Add a Cloud API account. |
 | **Numbers** | Every session on every node: owner, pool, health and reasons, assign and unassign, unassigned sessions waiting for an owner. |
@@ -200,10 +203,13 @@ Each of these is a product of its own; they are left out on purpose so v1 ships.
 | `payments` | One row per attempt with a provider: amount, status, the provider's transaction id |
 | `payment_events` | Provider callbacks already processed (de-duplication, as `webhook_events` does for nodes) |
 | `message_stats_daily` | Counts per tenant, UTC day and final status, so charts do not scan `messages` |
+| `exports` | A workspace's export: who asked, status and lease (a job), the gzip file (in the database or a directory), its counts, when its link expires |
+| `workspace_deletions` | A workspace being deleted: who asked, when its data goes, the standing it gets back if the deletion is cancelled |
 
 Changes to existing tables: `tenants` gets `display_name` (the slug `name` stays), `status` and
 `trial_ends_at`; `plans` gets prices, `retention_days` and `public`; `api_keys` gets
-`created_by` and `last_used_at` (written at most once a minute per key).
+`created_by` and `last_used_at` (written at most once a minute per key); `messages` and
+`tenant_events` get `redacted_at` (the text was cleared by the retention job).
 
 ### New API surfaces
 
@@ -238,14 +244,37 @@ with retries, like tenant webhooks.
 
 ## Retention, export and deletion
 
-- `messages.body` and inbound texts are kept for the plan's `retention_days` (for example 30 on
-  small plans, 90 on large ones), then the body is cleared; counts in `message_stats_daily` and
-  billing records stay.
-- Export: the owner asks for an export of the workspace's messages, events and audit log; it is
-  built in the background and e-mailed as a link valid for 24 hours.
-- Deleting a workspace: sending stops at once; its numbers are deleted on their nodes (the
-  existing delete path); data is removed after a short grace period, except invoices, which the
-  law requires to be kept.
+Built in phase 5 ([app-api.md](app-api.md#data), [operations.md](operations.md#data)).
+
+- **Retention.** A plan's `retention_days` (new plans: 90; plans made before phase 5 and
+  `none`: kept as long as the workspace) is how long texts are kept. A job (`[data]`, every
+  5 minutes on every instance, rows claimed with `SKIP LOCKED`, at most
+  `retention_max_batches` batches a run) clears `messages.body`, a template's parameters and the
+  text of `message.received` events older than that, and sets `redacted_at`. Only finished
+  messages (`sent`, `delivered`, `read`, `failed`, `unknown`) are touched, so the dispatcher
+  never meets a queued message without its text; an inbound event still being delivered to the
+  webhook keeps its text until it is delivered or given up. Recipients, statuses, attempts,
+  `message_stats_daily` (whose recount counts rows, not texts) and billing records stay. The
+  App shows "text removed" for a cleared message.
+- **Export.** The owner asks for an export of the workspace's messages, events and audit log;
+  a background job (leases, so any instance builds it and a crashed one's is taken over) writes
+  one gzip file of JSON lines, in the database or in `data.export_dir`, and e-mails a link to
+  the Data page. The link carries no token: the file is downloaded only by the owner or an
+  admin of that workspace, logged in, for 24 hours; then the job deletes it.
+- **Deleting a workspace.** The owner types its short name; at once the workspace is
+  `deleting` (`/v1` and the App refuse to send with `409 workspace_deleting`; reading, exports
+  and cancelling still work), queued messages are no longer sent (its numbers are released at
+  once: those it created are deleted on their nodes through the existing path, the operator's
+  are unassigned) and the owner is e-mailed. After `data.deletion_grace_days` (7) a job deletes
+  its data in batches; invoices, payments and refunds stay, under a stub of the tenant
+  (`deleted`, its name replaced) when there are any. Until the purge starts, the owner or an
+  operator can cancel: the workspace gets its standing back (active or suspended), not its
+  numbers. An operator's immediate delete (`tenant delete`, the Console) keeps the invoices the
+  same way.
+- **Deleting an account.** A person who owns no workspace deletes their account from the
+  Account page, with their e-mail address, password and (if on) a two-factor code. It happens at
+  once: their logins end, they leave every workspace (each audit log records it) and the
+  workspaces' audit records keep their id and e-mail as they were.
 
 ## Front end
 
@@ -266,8 +295,8 @@ with retries, like tenant webhooks.
 | **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell. **Built** ([app-api.md](app-api.md), `web/`). | An SMTP provider |
 | **2. App core** | Overview, numbers with QR linking, messages log and detail, test send, API keys, webhooks and replay, usage, audit. **Built**, with the daily stats rollup (moved here from phase 5: the overview's chart needs it). | Phase 1 |
 | **3. Console** | Every CLI action as a page, overview, view as tenant. **Built** ([console-api.md](console-api.md), `web/console.html`), with `tenants.status` (suspended tenants answer `402`). Prices, trials and billing states wait for phase 4; the Console's message list needs a tenant (or a message id), so it reads `messages` through the tenant's index. | Phase 1 |
-| **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page. **Built** ([app-api.md](app-api.md#billing), [console-api.md](console-api.md#billing), [operations.md](operations.md#billing)), tested against mocked providers; live merchant accounts are the operator's to configure. The subscription's plan is the tenant's `plan`; invoices are deleted with their tenant until phase 5 keeps them for the law. | Phase 2; merchant accounts |
-| **5. Data** | Retention, the workspace export, workspace deletion | Phase 2 |
+| **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page. **Built** ([app-api.md](app-api.md#billing), [console-api.md](console-api.md#billing), [operations.md](operations.md#billing)), tested against mocked providers; live merchant accounts are the operator's to configure. The subscription's plan is the tenant's `plan`; invoices outlive their tenant since phase 5. | Phase 2; merchant accounts |
+| **5. Data** | Retention, the workspace export, workspace deletion. **Built** ([app-api.md](app-api.md#data), [console-api.md](console-api.md#data), [operations.md](operations.md#data)), with account deletion; invoices and payments now outlive their tenant. Deferred: see [below](#deferred-from-phase-5). | Phase 2 |
 | **Launch** | Landing page, terms of service and acceptable-use policy (opt-in only, no spam), privacy policy, status page | All of the above |
 
 Phases 2 and 3 can run side by side once phase 1 is in.
@@ -290,9 +319,23 @@ Taken, each a default an operator changes without a new release:
 | Sign in with Google | Not in v1 | — |
 | Pools in the App | Read-only: shown, set by the operator (`session assign`) | — |
 | Who may add numbers | Every plan, as many as its `max_sessions` (0: none) | `plan set --max-sessions` |
-| Message bodies | Kept for the plan's retention (phase 5); shown to admins and the owner only | Plan retention |
+| Message bodies | Kept for the plan's retention; shown to admins and the owner only | `plan set --retention-days`, the Console's Plans |
+| Retention | 90 days on a new plan; plans that existed before phase 5 keep texts until changed | `plan set --retention-days N\|none` |
+| Deletion grace period | 7 days; cancellable by the owner or an operator until the purge starts | `data.deletion_grace_days` |
+| Export link | 24 hours, downloadable by the owner and admins only, after logging in | `data.export_link_hours` |
+| Size of a workspace export | 1 000 000 rows of each kind; past that the file says it was cut short | `data.export_max_rows` |
 | Daily counts | Recounted every minute for the last 3 days | `[stats]` |
-| Size of an export | 100 000 messages | `app.export_max_rows` |
+| Size of the messages CSV | 100 000 messages | `app.export_max_rows` |
+
+## Deferred from phase 5
+
+| Not built | Why, and what instead |
+|---|---|
+| A token in the export's e-mailed link | The link opens the Data page; the download needs the owner's or an admin's login, so a forwarded e-mail gives nothing away. |
+| Restoring numbers when a deletion is cancelled | Self-service numbers were deleted on their nodes at once (sending had to stop); the owner adds them again. |
+| A grace period for account deletion | An account owns no workspace when it is deleted, so nothing of a customer's is lost; it happens at once. |
+| Clearing texts in the operator's copies (e-mail outbox, logs) | The outbox holds no message texts; logs never contain them. |
+| Retention per workspace | Retention is the plan's; a workspace needing another one gets its own plan. |
 
 ## Open decisions
 
