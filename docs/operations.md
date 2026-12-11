@@ -830,7 +830,9 @@ the job marks it `expired` and deletes the file or the data.
 **Deleting a workspace.** The owner deletes a workspace in the App (typed short name): at once
 it is `deleting`, sending answers `409 workspace_deleting`, its numbers are released (those it
 created are deleted on their nodes by the poller, as `session delete` does; the operator's are
-unassigned) and the owner is e-mailed. `deletion_grace_days` later the job purges it in batches
+unassigned) and the owner is e-mailed. While it is `deleting` it gets no new number:
+`POST /v1/sessions` and `session assign` answer `409 workspace_deleting`, and a number a node
+was still creating for it is deleted again. `deletion_grace_days` later the job purges it in batches
 (`purge_batch` rows a statement, `purge_max_batches` a run over all due workspaces; a large
 workspace takes several runs), then removes the tenant: entirely when it has no invoices or
 payments, otherwise it leaves a stub (status `deleted`, name `deleted-<id>`) that keeps

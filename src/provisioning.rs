@@ -161,6 +161,19 @@ fn gateway(node: &Node) -> Result<&NodeClient, ApiError> {
     })
 }
 
+/// A tenant being deleted (or gone) gets no new session, whichever door it asks by: its
+/// numbers were given up so that it sends nothing more.
+fn refuse_deleting(status: Option<String>) -> Result<(), ApiError> {
+    match status.as_deref() {
+        None | Some("deleted") => Err(ApiError::NotFound("no such workspace")),
+        Some("deleting") => Err(ApiError::conflict(
+            "workspace_deleting",
+            "this workspace is being deleted: it cannot add numbers",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Chooses a node and records the creation, with the tenant's limit and the node's capacity
 /// checked under locks. Nothing is held once this returns: the node is asked afterwards.
 async fn reserve(
@@ -181,7 +194,7 @@ async fn reserve(
         // A person's role is checked again, with the membership locked.
         tenant.recheck(&mut tx).await?;
         // The tenant's creations take turns from here, so the plan's limit holds exactly.
-        store::lock_tenant(&mut tx, tenant.tenant_id).await?;
+        refuse_deleting(store::lock_tenant(&mut tx, tenant.tenant_id).await?)?;
         if let Some(limit) = tenant.plan.max_sessions {
             let used = store::tenant_session_count(&mut tx, tenant.tenant_id).await?;
             if used >= i64::from(limit) {
@@ -265,6 +278,10 @@ async fn record(
     // not find the new row older than itself and mark it gone.
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
+    // The workspace may have been deleted while the node was creating the session: its
+    // numbers were given up then, and this one must not become a way to send again. The
+    // caller deletes it on the node.
+    refuse_deleting(store::lock_tenant(&mut tx, tenant.tenant_id).await?)?;
     if !store::take_provision(&mut tx, provision.id).await? {
         return Ok(None);
     }

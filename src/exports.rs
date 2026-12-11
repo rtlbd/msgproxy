@@ -69,6 +69,21 @@ pub async fn build_once(state: &AppState) -> anyhow::Result<bool> {
     let Some(claimed) = store::claim_export(&state.db, now, now + LEASE).await? else {
         return Ok(false);
     };
+    if claimed.attempts > MAX_ATTEMPTS {
+        // Taken over from workers whose leases ran out every time: building it may be what
+        // stops them (a file too big for memory). It is given up rather than tried forever.
+        tracing::warn!(export = %claimed.id, attempts = claimed.attempts,
+            "exports: an export whose workers kept stopping is given up");
+        store::export_failed(
+            &state.db,
+            &claimed,
+            "the export could not be built",
+            true,
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
+        return Ok(true);
+    }
     match build(state, &claimed).await {
         Ok(()) => {}
         Err(e) => {

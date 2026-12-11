@@ -1164,11 +1164,20 @@ pub async fn assign_session(
     }
     let now = OffsetDateTime::now_utc();
     let mut tx = db.begin().await?;
-    if store::lock_tenant_status(&mut tx, tenant_id)
+    let (_, status) = store::lock_tenant_status(&mut tx, tenant_id)
         .await?
-        .is_none()
-    {
-        return Err(no_tenant());
+        .ok_or_else(no_tenant)?;
+    match status.as_str() {
+        // A stub that only holds billing records.
+        "deleted" => return Err(no_tenant()),
+        // Its numbers were given up so that it sends nothing more.
+        "deleting" => {
+            return Err(ApiError::conflict(
+                "workspace_deleting",
+                "the tenant is being deleted: cancel the deletion first",
+            ));
+        }
+        _ => {}
     }
     let id = store::assign_session(&mut *tx, node, remote_id, tenant_id, pool, now).await?;
     let target = id.to_string();

@@ -280,7 +280,9 @@ Only sessions the tenant created can be linked, restarted or deleted by it
 Creates a session on the gateway node with the fewest sessions that is in use, answering and
 below its capacity, and starts it. **`201 Created`** with the session; `429 session_limit` when
 the plan allows no more (sessions the operator assigned, and sessions being created right now,
-count too); `503 no_node_available` when no node can take one.
+count too); `503 no_node_available` when no node can take one; `409 workspace_deleting` while
+the workspace is being deleted (a session the node was still creating when the deletion began
+is deleted on the node again, with the same answer).
 
 A creation runs to its end once the node has been asked, whatever happens to the request. If
 the request is cut off or times out, look at `GET /v1/sessions` before asking again: the

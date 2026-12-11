@@ -2210,13 +2210,14 @@ pub async fn node_session_counts(db: impl PgExecutor<'_>) -> sqlx::Result<Vec<(S
 
 /// Makes the tenant's session changes take turns for the rest of the transaction, so that two
 /// requests cannot both pass the plan's limit. (`NO KEY`: inserts that reference the tenant,
-/// such as messages, are not held up.)
-pub async fn lock_tenant(conn: &mut PgConnection, tenant_id: Uuid) -> sqlx::Result<()> {
-    sqlx::query("SELECT 1 FROM tenants WHERE id = $1 FOR NO KEY UPDATE")
+/// such as messages, are not held up.) Returns the tenant's status (`None`: no such tenant):
+/// a deletion (`deletion::request`) locks the tenant too, so a session recorded under this
+/// lock is either seen by the deletion's release of the numbers or sees `deleting`.
+pub async fn lock_tenant(conn: &mut PgConnection, tenant_id: Uuid) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar("SELECT status FROM tenants WHERE id = $1 FOR NO KEY UPDATE")
         .bind(tenant_id)
-        .execute(conn)
-        .await?;
-    Ok(())
+        .fetch_optional(conn)
+        .await
 }
 
 /// Makes placements on one node take turns for the rest of the transaction, so that two

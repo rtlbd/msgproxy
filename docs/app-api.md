@@ -513,7 +513,8 @@ empty.
 ### Exports
 
 `POST …/exports`: `202` with the export, `status` `queued`. A background job builds it (`running`,
-then `ready` or, after three tries, `failed` with `error`) and e-mails the person who asked a
+then `ready` or, after three tries, `failed` with `error`; a try whose worker stopped, its
+lease running out, counts too) and e-mails the person who asked a
 link to the Data page (`{app.url}/w/{id}/data?export={export_id}`). The link carries no token:
 the file is downloaded only by a logged-in owner or admin of the workspace, until `expires_at`
 (`data.export_link_hours`, 24); then it is `expired` and its file deleted. One export at a time:

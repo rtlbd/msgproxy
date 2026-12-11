@@ -683,7 +683,20 @@ async fn the_owner_deletes_a_workspace_it_stops_at_once_and_can_be_cancelled(db:
     .await
     .unwrap();
     assert_eq!(rows, vec![(created, None, true), (assigned, None, false)]);
-    // Nothing changes either, but reading and exporting work.
+    // Nothing changes either, through the API as in the App, but reading and exporting work.
+    let (status, body) = h
+        .call(
+            "PUT",
+            "/v1/webhook",
+            Some(&key),
+            &[],
+            Some(json!({ "url": "https://hooks.example.com/in" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "workspace_deleting");
+    let (status, _) = h.call("GET", "/v1/webhook", Some(&key), &[], None).await;
+    assert_ne!(status, StatusCode::CONFLICT, "reading works");
     let (status, body) = admin
         .post(&h, &format!("{base}/keys"), json!({ "name": "more" }))
         .await;
@@ -1023,4 +1036,75 @@ async fn a_person_deletes_their_account_once_they_own_no_workspace(db: PgPool) {
     assert_eq!(target, Some(bob_id.to_string()));
     let (subject, _) = emails_to(&h, "bob@example.com").await.pop().unwrap();
     assert_eq!(subject, "Your msgproxy account is deleted");
+}
+
+#[sqlx::test]
+async fn an_export_whose_workers_keep_stopping_is_given_up(db: PgPool) {
+    let h = harness_with_app(db, "").await;
+    let (ana, _, base) = workspace(&h, "ana@example.com", "acme-ltd").await;
+    let (_, export) = ana.post(&h, &format!("{base}/exports"), json!({})).await;
+    let id = Uuid::parse_str(export["id"].as_str().unwrap()).unwrap();
+    // Every worker that took it stopped (a crash, out of memory) and its lease ran out: as
+    // many times as an export is tried.
+    sqlx::query(
+        "UPDATE exports SET status = 'running', attempts = $2, lease_id = gen_random_uuid(), \
+                            locked_until = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .bind(exports::MAX_ATTEMPTS)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    // The next worker gives it up instead of building it again (and stopping again).
+    assert!(exports::build_once(&h.state).await.unwrap());
+    let (status, attempts, built): (String, i32, bool) =
+        sqlx::query_as("SELECT status, attempts, data IS NOT NULL FROM exports WHERE id = $1")
+            .bind(id)
+            .fetch_one(&h.state.db)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), built), ("failed", false));
+    assert_eq!(attempts, exports::MAX_ATTEMPTS + 1);
+    assert!(
+        !exports::build_once(&h.state).await.unwrap(),
+        "nothing left"
+    );
+    // The owner can ask for another.
+    let (status, _) = ana.post(&h, &format!("{base}/exports"), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+#[sqlx::test]
+async fn an_operator_cannot_give_a_number_to_a_workspace_being_deleted(db: PgPool) {
+    let h = harness_with_app(db, "").await;
+    let (ana, ws, base) = workspace(&h, "ana@example.com", "acme-ltd").await;
+    ready_on_node(&h, &["s1"]).await;
+    let (status, _) = ana
+        .post(
+            &h,
+            &format!("{base}/deletion"),
+            json!({ "confirm": "acme-ltd" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let actor = msgproxy::audit::Actor::Operator {
+        user: "root".into(),
+    };
+    let e = ops::assign_session(
+        &h.state.db,
+        &h.state.nodes,
+        Who::cli(&actor),
+        common::NODE,
+        "s1",
+        ws,
+        "default",
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("being deleted"), "{e}");
+    assert_eq!(
+        h.count("SELECT count(*) FROM sessions WHERE tenant_id IS NOT NULL")
+            .await,
+        0
+    );
 }

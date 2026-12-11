@@ -124,10 +124,11 @@ pub struct Caller {
 impl Caller {
     /// For a person: their membership, locked for the transaction, still has the role the
     /// action needs. A change by somebody whose role is taken away at the same moment waits for
-    /// that, and is then refused. Nothing to check for an API key.
+    /// that, and is then refused. For an API key there is no role to check. Either way a
+    /// workspace being deleted changes nothing ([`refuse_deleting`]).
     pub async fn recheck(&self, conn: &mut sqlx::PgConnection) -> Result<(), ApiError> {
         let Some((user_id, min)) = self.member else {
-            return Ok(());
+            return refuse_deleting(&mut *conn, self.tenant_id).await;
         };
         let role = store::lock_member_role(&mut *conn, self.tenant_id, user_id)
             .await?

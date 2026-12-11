@@ -1582,3 +1582,59 @@ async fn a_nodes_key_does_not_open_for_another_address(db: PgPool) {
         "and nothing was sent to the other address"
     );
 }
+
+// ---- a workspace being deleted gets no new number ------------------------------------------------
+
+/// Marks the harness's tenant as being deleted, as `deletion::request` does (its numbers given
+/// up, the status `deleting`), straight in the database.
+async fn start_deleting(h: &Harness) {
+    sqlx::query("UPDATE tenants SET status = 'deleting' WHERE id = $1")
+        .bind(h.tenant_id)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test]
+async fn a_workspace_being_deleted_cannot_add_a_number_through_the_api(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(3)).await;
+    start_deleting(&h).await;
+    let (status, body) = create(&h, &h.key, json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "workspace_deleting");
+    assert!(fake.sessions().is_empty(), "the node was not asked");
+    assert_eq!(h.count("SELECT count(*) FROM sessions").await, 0);
+    assert!(provisions(&h).await.is_empty());
+}
+
+#[sqlx::test]
+async fn a_number_created_while_the_workspace_is_deleted_is_not_kept(db: PgPool) {
+    let (h, fake) = provisioning(db, Some(3)).await;
+    fake.inner.lock().unwrap().create_delay = Some(std::time::Duration::from_millis(500));
+    let (app, key) = (h.app.clone(), h.key.clone());
+    let creating = tokio::spawn(async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/sessions")
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        app.oneshot(request).await.unwrap().status()
+    });
+    // The node is creating it when the owner deletes the workspace.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(fake.sessions().len(), 1);
+    start_deleting(&h).await;
+
+    // The creation does not hand the workspace a number to send through: the session is
+    // deleted on the node again and belongs to nobody.
+    assert_eq!(creating.await.unwrap(), StatusCode::CONFLICT);
+    assert_eq!(
+        h.count("SELECT count(*) FROM sessions WHERE tenant_id IS NOT NULL")
+            .await,
+        0
+    );
+    assert!(fake.sessions().is_empty(), "{:?}", fake.calls());
+    assert!(provisions(&h).await.is_empty());
+}
