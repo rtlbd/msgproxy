@@ -6,6 +6,7 @@ import {
   useEffect,
   useId,
   useRef,
+  useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
@@ -279,4 +280,157 @@ export function formatDate(iso: string) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+export function formatDateTime(iso: string | null | undefined) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+/** `3 min ago`, `in 2 h`: a time near now, in words. */
+export function relativeTime(iso: string | null | undefined, now = Date.now()) {
+  if (!iso) return "never";
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return iso;
+  const secs = Math.round((t - now) / 1000);
+  const abs = Math.abs(secs);
+  const [n, unit] =
+    abs < 60
+      ? [abs, "s"]
+      : abs < 3600
+        ? [Math.round(abs / 60), "min"]
+        : abs < 86400
+          ? [Math.round(abs / 3600), "h"]
+          : [Math.round(abs / 86400), abs < 2 * 86400 ? "day" : "days"];
+  if (abs < 5) return "just now";
+  return secs < 0 ? `${n} ${unit} ago` : `in ${n} ${unit}`;
+}
+
+export function formatCount(n: number) {
+  return n.toLocaleString(undefined);
+}
+
+const STATUS_STYLE: Record<string, string> = {
+  queued: "bg-paddy text-moss border border-line",
+  sending: "bg-paddy text-ink border border-line",
+  sent: "bg-sky/12 text-sky",
+  delivered: "bg-bottle/12 text-bottle",
+  read: "bg-bottle text-leaf",
+  failed: "bg-brick-soft text-brick",
+  unknown: "bg-jute-soft text-ink",
+};
+
+/** A message's status, always in words; the colour only repeats it. */
+export function StatusPill({ status }: { status: string }) {
+  return (
+    <span
+      className={cx(
+        "inline-flex items-center rounded-full px-2.5 py-0.5 text-[0.8rem] font-semibold whitespace-nowrap",
+        STATUS_STYLE[status] ?? STATUS_STYLE.queued,
+      )}
+    >
+      {status}
+    </span>
+  );
+}
+
+/** Text the person may copy: a key, a secret, an id. */
+export function CopyField({ value, label }: { value: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <code
+        aria-label={label}
+        className="min-w-0 flex-1 rounded-field border border-line bg-white px-3 py-2 font-mono text-[0.9rem] break-all text-ink"
+      >
+        {value}
+      </code>
+      <Button
+        variant="secondary"
+        size="sm"
+        onClick={() => {
+          void navigator.clipboard?.writeText(value).then(
+            () => setCopied(true),
+            () => setCopied(false),
+          );
+        }}
+      >
+        {copied ? "Copied" : "Copy"}
+      </Button>
+    </div>
+  );
+}
+
+/** A meter: how much of a limit is used. No limit: the count alone. */
+export function Meter({
+  label,
+  used,
+  limit,
+  note,
+}: {
+  label: string;
+  used: number;
+  limit: number | null;
+  note?: ReactNode;
+}) {
+  const share = limit ? Math.min(1, used / Math.max(limit, 1)) : 0;
+  const tone = share >= 0.9 ? "bg-brick" : share >= 0.75 ? "bg-jute" : "bg-bottle";
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="font-semibold text-ink">{label}</span>
+        <span className="text-[0.95rem] text-ink tabular-nums">
+          {formatCount(used)}
+          {limit !== null ? <span className="text-moss"> of {formatCount(limit)}</span> : <span className="text-moss"> (no limit)</span>}
+        </span>
+      </div>
+      {limit !== null && (
+        <div
+          role="meter"
+          aria-label={label}
+          aria-valuemin={0}
+          aria-valuemax={limit}
+          aria-valuenow={Math.min(used, limit)}
+          className="h-2 overflow-hidden rounded-full bg-bottle/12"
+        >
+          <div className={cx("h-full rounded-full", tone)} style={{ width: `${share * 100}%` }} />
+        </div>
+      )}
+      {note && <p className="text-sm text-moss">{note}</p>}
+    </div>
+  );
+}
+
+/** A table that scrolls sideways on a phone rather than squeezing its columns. */
+export function Table({ children, caption }: { children: ReactNode; caption?: string }) {
+  return (
+    <div className="-mx-1 overflow-x-auto px-1">
+      <table className="w-full border-collapse text-left text-[0.95rem]">
+        {caption && <caption className="sr-only">{caption}</caption>}
+        {children}
+      </table>
+    </div>
+  );
+}
+
+export const th = "border-b border-line py-2 pr-4 text-[0.85rem] font-semibold text-moss whitespace-nowrap";
+export const td = "border-b border-line/70 py-2.5 pr-4 align-top";
+
+/** Nothing here yet: says why, and what to do. */
+export function Empty({ title, children }: { title: string; children?: ReactNode }) {
+  return (
+    <div className="rounded-field border border-dashed border-line px-5 py-8 text-center">
+      <p className="font-semibold text-ink">{title}</p>
+      {children && <div className="mx-auto mt-1 max-w-[46ch] text-[0.95rem] text-moss">{children}</div>}
+    </div>
+  );
 }

@@ -6,7 +6,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate, useParams } from "react-router";
 import { api } from "../api/client";
 import { errorMessage } from "../api/errors";
-import { keys, useMe } from "../api/queries";
+import { atLeast, keys, useMe } from "../api/queries";
 import type { Me, Workspace } from "../api/types";
 import { Mark } from "../ui/brand";
 import { Button, Notice, Spinner, cx } from "../ui";
@@ -164,13 +164,32 @@ function Rail({ me, open }: { me: Me; open: boolean }) {
       </Link>
       <WorkspaceSwitcher workspaces={me.workspaces} current={current} />
       {current && (
-        <ul className="flex flex-col gap-0.5">
-          <RailLink to={`/w/${current.id}`} end>
-            Workspace
-          </RailLink>
-          <RailLink to={`/w/${current.id}/members`}>Members</RailLink>
-          <RailLink to={`/w/${current.id}/invitations`}>Invitations</RailLink>
-        </ul>
+        <div className="flex flex-col gap-4 overflow-y-auto">
+          <ul className="flex flex-col gap-0.5" aria-label="Messages">
+            <RailLink to={`/w/${current.id}`} end>
+              Overview
+            </RailLink>
+            <RailLink to={`/w/${current.id}/numbers`}>Numbers</RailLink>
+            <RailLink to={`/w/${current.id}/messages`}>Messages</RailLink>
+            <RailLink to={`/w/${current.id}/inbound`}>Inbound</RailLink>
+            {atLeast(current.role, "developer") && <RailLink to={`/w/${current.id}/send`}>Send a test</RailLink>}
+          </ul>
+          <ul className="flex flex-col gap-0.5 border-t border-leaf/15 pt-4" aria-label="Integration">
+            {atLeast(current.role, "developer") && (
+              <>
+                <RailLink to={`/w/${current.id}/keys`}>API keys</RailLink>
+                <RailLink to={`/w/${current.id}/webhook`}>Webhook</RailLink>
+              </>
+            )}
+            <RailLink to={`/w/${current.id}/usage`}>Usage</RailLink>
+            {atLeast(current.role, "developer") && <RailLink to={`/w/${current.id}/audit`}>Audit log</RailLink>}
+          </ul>
+          <ul className="flex flex-col gap-0.5 border-t border-leaf/15 pt-4" aria-label="Workspace">
+            <RailLink to={`/w/${current.id}/members`}>Members</RailLink>
+            {atLeast(current.role, "admin") && <RailLink to={`/w/${current.id}/invitations`}>Invitations</RailLink>}
+            <RailLink to={`/w/${current.id}/settings`}>Settings</RailLink>
+          </ul>
+        </div>
       )}
       <div className="mt-auto flex flex-col gap-1 border-t border-leaf/15 pt-4">
         <NavLink

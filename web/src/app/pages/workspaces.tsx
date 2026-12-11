@@ -142,7 +142,7 @@ export function NewWorkspacePage() {
 }
 
 /** Loads the workspace of the address, or says it is not there. */
-function useCurrentWorkspace(): { id: string; workspace?: Workspace; view?: ReactNode } {
+export function useCurrentWorkspace(): { id: string; workspace?: Workspace; view?: ReactNode } {
   const { workspaceId = "" } = useParams();
   const workspace = useWorkspace(workspaceId);
   useEffect(() => {

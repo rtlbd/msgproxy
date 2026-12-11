@@ -2,6 +2,23 @@
 // browser); every change carries X-CSRF-Token, the csrf_token of the login or of GET /me.
 
 import type {
+  ApiKey,
+  AuditPage,
+  DeliveryPage,
+  Endpoint,
+  InboundPage,
+  Message,
+  MessageDetail,
+  MessageFilters,
+  MessagePage,
+  NumberView,
+  Numbers,
+  Overview,
+  SendTest,
+  Usage,
+  WebhookInfo,
+  WebhookTest,
+  WorkspaceEvent,
   Invitation,
   LoginResult,
   Me,
@@ -34,7 +51,7 @@ export function isApiError(e: unknown, code?: string): e is ApiError {
   return e instanceof ApiError && (code === undefined || e.code === code);
 }
 
-type Method = "GET" | "POST" | "PATCH" | "DELETE";
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export interface ClientOptions {
   fetch?: typeof fetch;
@@ -58,8 +75,14 @@ export class Client {
     return this.csrf;
   }
 
-  async request<T>(method: Method, path: string, body?: unknown, retried = false): Promise<T> {
-    const headers: Record<string, string> = { Accept: "application/json" };
+  async request<T>(
+    method: Method,
+    path: string,
+    body?: unknown,
+    extra: { headers?: Record<string, string>; retried?: boolean } = {},
+  ): Promise<T> {
+    const retried = extra.retried ?? false;
+    const headers: Record<string, string> = { Accept: "application/json", ...extra.headers };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (method !== "GET" && this.csrf) headers["X-CSRF-Token"] = this.csrf;
     let response: Response;
@@ -78,7 +101,7 @@ export class Client {
       const error = await readError(response);
       if (error.code !== "csrf") throw error;
       await this.refreshCsrf();
-      return this.request<T>(method, path, body, true);
+      return this.request<T>(method, path, body, { ...extra, retried: true });
     }
     if (!response.ok) throw await readError(response);
     if (response.status === 204) return undefined as T;
@@ -248,6 +271,156 @@ export class Client {
   acceptInvitation(token: string) {
     return this.request<Workspace>("POST", "/invitations/accept", { token });
   }
+
+  // ---- a workspace's pages -------------------------------------------------------------------
+
+  overview(id: string) {
+    return this.request<Overview>("GET", `${ws(id)}/overview`);
+  }
+
+  usage(id: string) {
+    return this.request<Usage>("GET", `${ws(id)}/usage`);
+  }
+
+  numbers(id: string) {
+    return this.request<Numbers>("GET", `${ws(id)}/sessions`);
+  }
+
+  number(id: string, sessionId: string) {
+    return this.request<NumberView>("GET", `${ws(id)}/sessions/${enc(sessionId)}`);
+  }
+
+  addNumber(id: string, pool?: string) {
+    return this.request<NumberView>("POST", `${ws(id)}/sessions`, pool ? { pool } : {});
+  }
+
+  startNumber(id: string, sessionId: string) {
+    return this.request<NumberView>("POST", `${ws(id)}/sessions/${enc(sessionId)}/start`);
+  }
+
+  qrCode(id: string, sessionId: string) {
+    return this.request<{ qr_code: string; status: string }>(
+      "GET",
+      `${ws(id)}/sessions/${enc(sessionId)}/qr`,
+    );
+  }
+
+  pairingCode(id: string, sessionId: string, phone: string) {
+    return this.request<{ pairing_code: string; status: string }>(
+      "POST",
+      `${ws(id)}/sessions/${enc(sessionId)}/pairing-code`,
+      { phone },
+    );
+  }
+
+  deleteNumber(id: string, sessionId: string) {
+    return this.request<void>("DELETE", `${ws(id)}/sessions/${enc(sessionId)}`);
+  }
+
+  messages(id: string, filters: MessageFilters, before?: string | null, limit = 50) {
+    return this.request<MessagePage>(
+      "GET",
+      `${ws(id)}/messages${query({ ...filters, before: before ?? undefined, limit: String(limit) })}`,
+    );
+  }
+
+  /** The address of the CSV export of the filtered log (a download, not a fetch). */
+  exportUrl(id: string, filters: MessageFilters) {
+    return `${BASE}${ws(id)}/messages/export${query({ ...filters })}`;
+  }
+
+  message(id: string, messageId: string) {
+    return this.request<MessageDetail>("GET", `${ws(id)}/messages/${enc(messageId)}`);
+  }
+
+  sendTest(id: string, message: SendTest, idempotencyKey?: string) {
+    return this.request<Message>("POST", `${ws(id)}/messages`, message, {
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+    });
+  }
+
+  inbound(id: string, before?: string | null) {
+    return this.request<InboundPage>("GET", `${ws(id)}/inbound${query({ before: before ?? undefined })}`);
+  }
+
+  async apiKeys(id: string): Promise<ApiKey[]> {
+    return (await this.request<{ keys: ApiKey[] }>("GET", `${ws(id)}/keys`)).keys;
+  }
+
+  createApiKey(id: string, name: string) {
+    return this.request<ApiKey>("POST", `${ws(id)}/keys`, { name });
+  }
+
+  revokeApiKey(id: string, keyId: string) {
+    return this.request<void>("DELETE", `${ws(id)}/keys/${enc(keyId)}`);
+  }
+
+  webhook(id: string) {
+    return this.request<WebhookInfo>("GET", `${ws(id)}/webhook`);
+  }
+
+  setWebhook(id: string, endpoint: { url: string; events: string[]; enabled: boolean }) {
+    return this.request<Endpoint>("PUT", `${ws(id)}/webhook`, endpoint);
+  }
+
+  deleteWebhook(id: string) {
+    return this.request<void>("DELETE", `${ws(id)}/webhook`);
+  }
+
+  rotateWebhookSecret(id: string) {
+    return this.request<Endpoint>("POST", `${ws(id)}/webhook/secret`);
+  }
+
+  testWebhook(id: string) {
+    return this.request<WebhookTest>("POST", `${ws(id)}/webhook/test`);
+  }
+
+  deliveries(id: string, success?: boolean, before?: number | null) {
+    return this.request<DeliveryPage>(
+      "GET",
+      `${ws(id)}/webhook/deliveries${query({
+        success: success === undefined ? undefined : String(success),
+        before: before == null ? undefined : String(before),
+      })}`,
+    );
+  }
+
+  event(id: string, eventId: string) {
+    return this.request<WorkspaceEvent>("GET", `${ws(id)}/events/${enc(eventId)}`);
+  }
+
+  replayEvent(id: string, eventId: string) {
+    return this.request<WorkspaceEvent>("POST", `${ws(id)}/events/${enc(eventId)}/replay`);
+  }
+
+  replayFailed(id: string, since: string) {
+    return this.request<{ replayed: number; more: boolean; next_after: string | null }>(
+      "POST",
+      `${ws(id)}/events/replay`,
+      { since },
+    );
+  }
+
+  auditLog(id: string, filters: { action?: string; actor_type?: string }, before?: number | null) {
+    return this.request<AuditPage>(
+      "GET",
+      `${ws(id)}/audit-logs${query({ ...filters, before: before == null ? undefined : String(before) })}`,
+    );
+  }
+}
+
+function ws(id: string) {
+  return `/workspaces/${enc(id)}`;
+}
+
+/** `?a=1&b=2` of the parameters that are set; empty when none is. */
+export function query(params: Record<string, string | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== "") q.set(k, v);
+  }
+  const s = q.toString();
+  return s ? `?${s}` : "";
 }
 
 function enc(segment: string) {

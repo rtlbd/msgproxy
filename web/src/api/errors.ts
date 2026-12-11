@@ -45,10 +45,34 @@ const MESSAGES: Record<string, string> = {
   already_member: "That person is already a member of this workspace.",
   invitation_for_another_address:
     "This invitation was sent to a different e-mail address. Log in with the invited address.",
+
+  invalid_query: "One of the filters is not valid.",
+  invalid_recipient: "Enter the recipient in international format, for example +8801712345678.",
+  invalid_phone: "Enter the phone number in international format, for example +8801712345678.",
+  invalid_url: "Enter an https:// address that is reachable from the internet.",
+  invalid_events: "Choose event types from the list.",
+  quota_exceeded: "Your plan's message limit is used up for now.",
+  queue_full: "Too many messages are waiting to be sent. Try again once some have gone out.",
+  rate_limited: "Too many requests a minute for your plan.",
+  session_limit: "Your plan allows no more numbers. Delete one, or ask for a larger plan.",
+  not_self_service: "This number is managed by the operator; it cannot be changed here.",
+  session_not_startable: "This number is already running.",
+  qr_not_available: "There is no QR code for this number right now.",
+  node_unavailable: "The number's gateway is not answering. Try again in a minute.",
+  webhook_not_configured: "Set a webhook endpoint first.",
 };
 
 /** Codes whose API message is more precise than the general text above. */
-const PREFER_SERVER = new Set(["invalid_name", "weak_password", "invalid_body"]);
+const PREFER_SERVER = new Set([
+  "invalid_name",
+  "weak_password",
+  "invalid_body",
+  "invalid_query",
+  "invalid_url",
+  "invalid_recipient",
+  "invalid_events",
+  "quota_exceeded",
+]);
 
 export function errorMessage(error: unknown): string {
   if (!(error instanceof ApiError)) {

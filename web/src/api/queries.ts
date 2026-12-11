@@ -2,6 +2,8 @@
 // change needs.
 
 import {
+  keepPreviousData,
+  useInfiniteQuery,
   MutationCache,
   QueryCache,
   QueryClient,
@@ -10,13 +12,26 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { api, isApiError } from "./client";
-import type { Me, Role } from "./types";
+import type { Me, MessageFilters, Role } from "./types";
 
 export const keys = {
   me: ["me"] as const,
   workspace: (id: string) => ["workspace", id] as const,
   members: (id: string) => ["workspace", id, "members"] as const,
   invitations: (id: string) => ["workspace", id, "invitations"] as const,
+  overview: (id: string) => ["workspace", id, "overview"] as const,
+  usage: (id: string) => ["workspace", id, "usage"] as const,
+  numbers: (id: string) => ["workspace", id, "numbers"] as const,
+  number: (id: string, sessionId: string) => ["workspace", id, "numbers", sessionId] as const,
+  messages: (id: string, filters: MessageFilters) => ["workspace", id, "messages", filters] as const,
+  message: (id: string, messageId: string) => ["workspace", id, "message", messageId] as const,
+  inbound: (id: string) => ["workspace", id, "inbound"] as const,
+  apiKeys: (id: string) => ["workspace", id, "keys"] as const,
+  webhook: (id: string) => ["workspace", id, "webhook"] as const,
+  deliveries: (id: string, success?: boolean) => ["workspace", id, "deliveries", success ?? "all"] as const,
+  event: (id: string, eventId: string) => ["workspace", id, "event", eventId] as const,
+  audit: (id: string, filters: { action?: string; actor_type?: string }) =>
+    ["workspace", id, "audit", filters] as const,
 };
 
 /**
@@ -126,3 +141,86 @@ export const ROLE_TEXT: Record<Role, string> = {
   developer: "API keys, webhooks and test messages; reads everything",
   viewer: "Reads numbers, messages and usage",
 };
+
+// ---- a workspace's pages -----------------------------------------------------------------------
+
+/** How often live pages (the overview, a number being linked) ask again. */
+export const LIVE_MS = 10_000;
+
+export function useOverview(id: string) {
+  return useQuery({
+    queryKey: keys.overview(id),
+    queryFn: () => api.overview(id),
+    refetchInterval: LIVE_MS * 3,
+  });
+}
+
+export function useUsage(id: string) {
+  return useQuery({ queryKey: keys.usage(id), queryFn: () => api.usage(id) });
+}
+
+export function useNumbers(id: string) {
+  return useQuery({
+    queryKey: keys.numbers(id),
+    queryFn: () => api.numbers(id),
+    refetchInterval: LIVE_MS * 3,
+  });
+}
+
+export function useMessages(id: string, filters: MessageFilters) {
+  return useInfiniteQuery({
+    queryKey: keys.messages(id, filters),
+    queryFn: ({ pageParam }) => api.messages(id, filters, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.next_before,
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useMessage(id: string, messageId: string) {
+  return useQuery({
+    queryKey: keys.message(id, messageId),
+    queryFn: () => api.message(id, messageId),
+    // A message on its way changes by itself.
+    refetchInterval: (q) => {
+      const status = q.state.data?.message.status;
+      return status === "queued" || status === "sending" || status === "sent" ? LIVE_MS / 2 : false;
+    },
+  });
+}
+
+export function useInbound(id: string) {
+  return useInfiniteQuery({
+    queryKey: keys.inbound(id),
+    queryFn: ({ pageParam }) => api.inbound(id, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.next_before,
+  });
+}
+
+export function useApiKeys(id: string) {
+  return useQuery({ queryKey: keys.apiKeys(id), queryFn: () => api.apiKeys(id) });
+}
+
+export function useWebhook(id: string) {
+  return useQuery({ queryKey: keys.webhook(id), queryFn: () => api.webhook(id) });
+}
+
+export function useDeliveries(id: string, success?: boolean) {
+  return useInfiniteQuery({
+    queryKey: keys.deliveries(id, success),
+    queryFn: ({ pageParam }) => api.deliveries(id, success, pageParam),
+    initialPageParam: null as number | null,
+    getNextPageParam: (last) => last.next_before,
+  });
+}
+
+export function useAuditLog(id: string, filters: { action?: string; actor_type?: string }) {
+  return useInfiniteQuery({
+    queryKey: keys.audit(id, filters),
+    queryFn: ({ pageParam }) => api.auditLog(id, filters, pageParam),
+    initialPageParam: null as number | null,
+    getNextPageParam: (last) => last.next_before,
+    placeholderData: keepPreviousData,
+  });
+}

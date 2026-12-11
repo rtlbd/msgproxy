@@ -27,6 +27,8 @@ export interface Me {
   /** Present while two-factor login is on. */
   recovery_codes_left: number | null;
   workspaces: Workspace[];
+  /** Where programs reach /v1 (`app.api_url`); null: the dashboard's own origin. */
+  api_url?: string | null;
 }
 
 export interface Member {
@@ -55,4 +57,302 @@ export interface TwoFactorSetup {
   otpauth_uri: string;
   digits: number;
   period: number;
+}
+
+// ---- a workspace's pages (docs/app-api.md#workspace-pages) ------------------------------------
+
+export const MESSAGE_STATUSES = [
+  "queued",
+  "sending",
+  "sent",
+  "delivered",
+  "read",
+  "failed",
+  "unknown",
+] as const;
+export type MessageStatus = (typeof MESSAGE_STATUSES)[number];
+export type ByStatus = Record<MessageStatus, number>;
+
+export interface Explanation {
+  code: string;
+  text: string;
+}
+
+export interface NumberView {
+  id: string;
+  node: string;
+  provider: string | null;
+  remote_id: string;
+  pool: string;
+  name: string | null;
+  phone: string | null;
+  status: string;
+  quality: string | null;
+  engine_loaded: boolean;
+  eligible: boolean;
+  score: number;
+  reasons: string[];
+  recovering: boolean;
+  webhook_registered: boolean;
+  self_service: boolean;
+  consecutive_failures: number;
+  sent_last_minute: number;
+  sent_last_day: number;
+  cooldown_until: string | null;
+  last_active_at: string | null;
+  last_seen_at: string | null;
+  last_success_at: string | null;
+  explanations: Explanation[];
+  needs_attention: boolean;
+}
+
+export interface Numbers {
+  sessions: NumberView[];
+  pools: string[];
+  limit: { used: number; limit: number | null };
+  can_manage: boolean;
+}
+
+export interface Quota {
+  used: number;
+  limit: number | null;
+  resets_at: string;
+}
+
+export interface Usage {
+  plan: string;
+  rate_limit: { requests_per_minute: number; burst: number } | null;
+  messages: { day: Quota; month: Quota };
+  queue: { waiting: number; limit: number | null };
+  sessions: { used: number; limit: number | null };
+}
+
+export type EndpointState = "none" | "disabled" | "paused" | "failing" | "healthy";
+
+export interface ChartDay {
+  day: string;
+  total: number;
+  by_status: ByStatus;
+}
+
+export interface Overview {
+  today: { accepted: number; by_status: ByStatus };
+  month: { accepted: number; by_status: ByStatus };
+  usage: Usage;
+  numbers: { total: number; ready: number; attention: NumberView[] };
+  webhook: {
+    state: EndpointState;
+    url: string | null;
+    consecutive_failures: number | null;
+    paused_until: string | null;
+    last_error: string | null;
+    last_success_at: string | null;
+  };
+  chart: { from: string; to: string; days: ChartDay[] };
+  stats_updated_at: string | null;
+  stats_interval_secs: number;
+}
+
+export interface Message {
+  id: string;
+  status: MessageStatus;
+  to: string;
+  pool: string;
+  session: { id: string; phone: string | null } | null;
+  attempts: number;
+  provider_message_id: string | null;
+  error: string | null;
+  idempotency_key: string | null;
+  template: string | null;
+  created_at: string;
+  updated_at: string;
+  sent_at: string | null;
+  expires_at: string;
+}
+
+export interface MessageListItem extends Message {
+  text_length: number;
+  text_preview: string;
+}
+
+export interface MessagePage {
+  messages: MessageListItem[];
+  next_before: string | null;
+}
+
+export interface MessageFilters {
+  recipient?: string;
+  status?: string;
+  session?: string;
+  since?: string;
+  until?: string;
+  idempotency_key?: string;
+  id?: string;
+}
+
+export interface Delivery {
+  attempt: number;
+  replay: number;
+  success: boolean;
+  http_status: number | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  response_excerpt: string | null;
+}
+
+export interface WorkspaceEvent {
+  id: string;
+  type: string;
+  status: string;
+  message_id: string | null;
+  attempts: number;
+  replays: number;
+  next_attempt_at: string | null;
+  last_http_status: number | null;
+  last_error: string | null;
+  delivered_at: string | null;
+  created_at: string;
+  updated_at: string;
+  payload?: unknown;
+  log?: Delivery[];
+}
+
+export interface Step {
+  status: string;
+  at: string;
+  note: string | null;
+}
+
+export interface Attempt {
+  session: { id: string; phone: string | null };
+  started_at: string;
+  finished_at: string;
+  duration_ms: number;
+  outcome: string;
+  http_status: number | null;
+  detail: string | null;
+}
+
+export interface MessageDetail {
+  message: Message;
+  text: string | null;
+  text_visible: boolean;
+  text_length: number;
+  text_preview: string;
+  template: { name: string; language: string; components: unknown } | null;
+  requested_session: string | null;
+  pinned: boolean;
+  next_attempt_at: string;
+  queued_by: { type: "api_key"; prefix: string } | { type: "dashboard" };
+  attempts: Attempt[];
+  timeline: Step[];
+  events: WorkspaceEvent[];
+}
+
+export interface SendTest {
+  to: string;
+  text: string;
+  pool?: string;
+  session?: string;
+}
+
+export interface InboundMessage {
+  event_id: string;
+  received_at: string;
+  delivery: string;
+  session: { id: string; phone: string | null } | null;
+  id: string | null;
+  from: string | null;
+  chat_id: string | null;
+  sender_name: string | null;
+  type: string | null;
+  sent_at: string | null;
+  text: string | null;
+  text_length: number;
+  text_preview: string;
+}
+
+export interface InboundPage {
+  messages: InboundMessage[];
+  next_before: string | null;
+  receiving: boolean;
+}
+
+export interface ApiKey {
+  id: string;
+  name: string;
+  prefix: string;
+  created_at: string;
+  created_by: { id: string; email: string | null } | null;
+  last_used_at: string | null;
+  /** Only in the answer that creates it. */
+  key?: string;
+}
+
+export interface Endpoint {
+  url: string;
+  events: string[];
+  enabled: boolean;
+  consecutive_failures: number;
+  paused_until: string | null;
+  last_success_at: string | null;
+  last_failure_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  /** Only when it is new or rotated. */
+  secret?: string | null;
+}
+
+export interface WebhookInfo {
+  endpoint: Endpoint | null;
+  state: EndpointState;
+  event_types: string[];
+}
+
+export interface WebhookTest {
+  success: boolean;
+  http_status: number | null;
+  error: string | null;
+  response_excerpt: string | null;
+  duration_ms: number;
+  event_id: string;
+}
+
+export interface LoggedDelivery {
+  id: number;
+  event_id: string;
+  type: string;
+  message_id: string | null;
+  attempt: number;
+  replay: number;
+  success: boolean;
+  http_status: number | null;
+  error: string | null;
+  response_excerpt: string | null;
+  started_at: string;
+  duration_ms: number;
+}
+
+export interface DeliveryPage {
+  deliveries: LoggedDelivery[];
+  next_before: number | null;
+}
+
+export interface AuditRecord {
+  id: number;
+  at: string;
+  actor: { type: string; id: string | null; name: string | null };
+  action: string;
+  target: { type: string; id: string | null } | null;
+  detail: unknown;
+  ip: string | null;
+  request_id: string | null;
+}
+
+export interface AuditPage {
+  records: AuditRecord[];
+  next_before: number | null;
 }

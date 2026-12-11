@@ -11,7 +11,11 @@ import {
   SignupPage,
   VerifyEmailPage,
 } from "./pages/auth";
+import { ApiKeysPage, AuditPage, UsagePage, WebhookPage } from "./pages/developer";
 import { InvitationPage } from "./pages/invitation";
+import { InboundPage, MessagePage, MessagesPage, SendPage } from "./pages/messages";
+import { NumbersPage } from "./pages/numbers";
+import { OverviewPage } from "./pages/overview";
 import {
   HomePage,
   InvitationsPage,
@@ -51,7 +55,17 @@ export const routes: RouteObject[] = [
           { path: "/", element: <HomePage /> },
           { path: "/account", element: <AccountPage /> },
           { path: "/workspaces/new", element: <NewWorkspacePage /> },
-          { path: "/w/:workspaceId", element: <WorkspacePage /> },
+          { path: "/w/:workspaceId", element: <OverviewPage /> },
+          { path: "/w/:workspaceId/numbers", element: <NumbersPage /> },
+          { path: "/w/:workspaceId/messages", element: <MessagesPage /> },
+          { path: "/w/:workspaceId/messages/:messageId", element: <MessagePage /> },
+          { path: "/w/:workspaceId/inbound", element: <InboundPage /> },
+          { path: "/w/:workspaceId/send", element: <SendPage /> },
+          { path: "/w/:workspaceId/keys", element: <ApiKeysPage /> },
+          { path: "/w/:workspaceId/webhook", element: <WebhookPage /> },
+          { path: "/w/:workspaceId/usage", element: <UsagePage /> },
+          { path: "/w/:workspaceId/audit", element: <AuditPage /> },
+          { path: "/w/:workspaceId/settings", element: <WorkspacePage /> },
           { path: "/w/:workspaceId/members", element: <MembersPage /> },
           { path: "/w/:workspaceId/invitations", element: <InvitationsPage /> },
         ],
