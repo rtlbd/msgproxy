@@ -10,6 +10,8 @@ const backend = process.env.MSGPROXY_URL ?? "http://127.0.0.1:8080";
 const proxy = {
   "/app/v1": { target: backend, changeOrigin: false },
   "/console/v1": { target: backend, changeOrigin: false },
+  // Billing's callbacks (SSLCommerz, Stripe), as nginx/app.conf passes them on.
+  "/billing": { target: backend, changeOrigin: false },
 };
 
 // Two pages, one build: the App (index.html) and the operator Console (console.html), served

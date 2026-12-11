@@ -1,10 +1,24 @@
-// Plans: `plan list / set / delete` as a page. An empty limit is no limit.
+// Plans: `plan list / set / delete` as a page. An empty limit is no limit; an empty price is
+// none (the plan cannot be bought in that currency and interval). Public plans are offered in
+// the App and on the pricing page.
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { errorMessage } from "../../api/errors";
 import { Button, ConfirmDialog, Field, Input, Notice, PageHeader, Panel, Spinner, Table, cx, td, th } from "../../ui";
-import { LIMITS, consoleApi, limitText, planChange, type LimitKey, type Plan } from "../api";
+import { formatMoney } from "../../app/pages/billing";
+import {
+  LIMITS,
+  PRICE_SLOTS,
+  amountText,
+  consoleApi,
+  limitText,
+  planChange,
+  priceChanges,
+  priceKey,
+  type LimitKey,
+  type Plan,
+} from "../api";
 
 const PLAN_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
@@ -23,7 +37,8 @@ export function PlansPage() {
   return (
     <>
       <PageHeader title="Plans">
-        Each tenant is on one plan; its limits apply at once. Prices come with billing.
+        Each tenant is on one plan; its limits apply at once. Prices are what workspaces pay
+        each period; public plans are the ones they can choose.
       </PageHeader>
       <div className="mb-4">
         <Button onClick={() => setEditing("new")}>New plan</Button>
@@ -47,6 +62,7 @@ export function PlansPage() {
                   {label}
                 </th>
               ))}
+              <th className={th}>Prices</th>
               <th className={cx(th, "text-right")}>Tenants</th>
               <th className={th}>
                 <span className="sr-only">Actions</span>
@@ -56,12 +72,26 @@ export function PlansPage() {
           <tbody>
             {plans.data.map((p) => (
               <tr key={p.name}>
-                <td className={cx(td, "font-semibold")}>{p.name}</td>
+                <td className={cx(td, "font-semibold")}>
+                  {p.name}
+                  <span className="block text-sm font-normal text-moss">{p.public ? "Public" : "Not offered"}</span>
+                </td>
                 {LIMITS.map(([key]) => (
                   <td key={key} className={cx(td, "text-right tabular-nums", p[key] === null && "text-moss")}>
                     {limitText(p[key])}
                   </td>
                 ))}
+                <td className={cx(td, "text-sm whitespace-nowrap tabular-nums")}>
+                  {p.prices.length === 0 ? (
+                    <span className="text-moss">none</span>
+                  ) : (
+                    p.prices.map((x) => (
+                      <span key={priceKey(x.currency, x.interval)} className="block">
+                        {formatMoney(x.amount, x.currency)} a {x.interval}
+                      </span>
+                    ))
+                  )}
+                </td>
                 <td className={cx(td, "text-right tabular-nums")}>{p.tenants}</td>
                 <td className={cx(td, "whitespace-nowrap")}>
                   <Button size="sm" variant="quiet" onClick={() => setEditing(p)}>
@@ -101,6 +131,15 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
   const [fields, setFields] = useState<Partial<Record<LimitKey, string>>>(() =>
     Object.fromEntries(LIMITS.map(([k]) => [k, plan?.[k] == null ? "" : String(plan[k])])),
   );
+  const [prices, setPrices] = useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      PRICE_SLOTS.map(([c, i]) => {
+        const amount = plan?.prices.find((x) => x.currency === c && x.interval === i)?.amount;
+        return [priceKey(c, i), amount === undefined ? "" : amountText(amount)];
+      }),
+    ),
+  );
+  const [isPublic, setPublic] = useState(plan?.public ?? false);
   const [problem, setProblem] = useState<string | null>(null);
   const qc = useQueryClient();
   const save = useMutation({
@@ -123,8 +162,15 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
       setProblem(result.error);
       return;
     }
+    const priced = priceChanges(prices, plan);
+    if ("error" in priced) {
+      setProblem(priced.error);
+      return;
+    }
     setProblem(null);
-    save.mutate({ name: n, change: result.change });
+    const change = { ...result.change, ...(priced.prices.length ? { prices: priced.prices } : {}) };
+    if (!plan || plan.public !== isPublic) change.public = isPublic;
+    save.mutate({ name: n, change });
   };
   return (
     <Panel className="mb-6" title={plan ? `Plan ${plan.name}` : "New plan"} description="Leave a limit empty for no limit.">
@@ -150,6 +196,28 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
             </Field>
           ))}
         </div>
+        <fieldset className="flex flex-col gap-3">
+          <legend className="mb-2 font-semibold text-ink">Prices a period, before VAT</legend>
+          <div className="grid gap-4 sm:grid-cols-4">
+            {PRICE_SLOTS.map(([c, i]) => (
+              <Field key={priceKey(c, i)} label={`${c} ${i === "month" ? "monthly" : "yearly"}`}>
+                {(p) => (
+                  <Input
+                    {...p}
+                    inputMode="decimal"
+                    placeholder="none"
+                    value={prices[priceKey(c, i)] ?? ""}
+                    onChange={(e) => setPrices({ ...prices, [priceKey(c, i)]: e.target.value })}
+                  />
+                )}
+              </Field>
+            ))}
+          </div>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" className="size-4 accent-bottle" checked={isPublic} onChange={(e) => setPublic(e.target.checked)} />
+            Public: offered on the pricing page and in the App
+          </label>
+        </fieldset>
         <div className="flex gap-2">
           <Button type="submit" busy={save.isPending}>
             Save plan

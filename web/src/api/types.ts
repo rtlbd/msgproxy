@@ -19,6 +19,16 @@ export interface Workspace {
   /** The caller's role in it. */
   role: Role;
   created_at: string;
+  /** Its subscription, when billing is on and the workspace is billed; null otherwise. */
+  billing?: WorkspaceBilling | null;
+}
+
+export type BillingStatus = "trialing" | "active" | "past_due" | "suspended" | "cancelled";
+
+export interface WorkspaceBilling {
+  status: BillingStatus;
+  trial_ends_at: string | null;
+  paid_until: string | null;
 }
 
 export interface Me {
@@ -355,4 +365,136 @@ export interface AuditRecord {
 export interface AuditPage {
   records: AuditRecord[];
   next_before: number | null;
+}
+
+// ---- billing (docs/app-api.md "Billing") --------------------------------------------------------
+
+export type Currency = "BDT" | "USD";
+export type Interval = "month" | "year";
+
+export interface Price {
+  plan: string;
+  currency: Currency;
+  interval: Interval;
+  /** In the currency's minor unit: poisha, cents. */
+  amount: number;
+}
+
+export interface PlanOffer {
+  name: string;
+  public: boolean;
+  requests_per_minute: number | null;
+  burst: number | null;
+  messages_per_day: number | null;
+  messages_per_month: number | null;
+  max_queued: number | null;
+  max_sessions: number | null;
+  prices: Price[];
+  /** Whether the workspace is on it (the billing page only). */
+  current?: boolean;
+}
+
+export interface Subscription {
+  status: BillingStatus;
+  plan: string;
+  next_plan: string | null;
+  currency: Currency;
+  interval: Interval;
+  trial_ends_at: string | null;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  cancel_at_period_end: boolean;
+  past_due_since: string | null;
+  suspends_at: string | null;
+  status_changed_at: string;
+}
+
+export interface BillingDetails {
+  name: string | null;
+  address: string | null;
+  tax_id: string | null;
+  email: string | null;
+}
+
+export interface Invoice {
+  id: string;
+  number: string;
+  kind: "renewal" | "upgrade";
+  plan: string;
+  currency: Currency;
+  interval: Interval;
+  period_start: string;
+  period_end: string;
+  subtotal: number;
+  vat_rate: number;
+  vat: number;
+  total: number;
+  status: "open" | "paid" | "void";
+  issued_at: string;
+  due_at: string;
+  paid_at: string | null;
+  seller: { name: string | null; address: string | null; tax_id: string | null };
+  buyer: { name: string | null; address: string | null; tax_id: string | null; email: string | null };
+}
+
+export type PaymentStatus = "pending" | "paid" | "failed" | "cancelled" | "review";
+
+export interface Payment {
+  id: string;
+  invoice_id: string;
+  provider: "sslcommerz" | "stripe" | "bank";
+  status: PaymentStatus;
+  amount: number;
+  currency: Currency;
+  refunded: number;
+  detail: string | null;
+  created_at: string;
+  paid_at: string | null;
+}
+
+export interface Due {
+  plan: string;
+  currency: Currency;
+  interval: Interval;
+  subtotal: number;
+  vat: number;
+  total: number;
+  period_start: string;
+  period_end: string;
+}
+
+export interface BillingPage {
+  enabled: boolean;
+  subscription: Subscription | null;
+  tenant_status: string;
+  plan: PlanOffer;
+  usage: Usage;
+  plans: PlanOffer[];
+  details: BillingDetails | null;
+  due: Due | null;
+  vat_rate: number;
+  providers: { id: "sslcommerz" | "stripe"; currency: Currency }[];
+  bank_transfer: string | null;
+  invoices: Invoice[];
+  payments: Payment[];
+}
+
+export interface PlanChangeResult {
+  change: "none" | "now" | "at_period_end" | "upgrade";
+  invoice: Invoice | null;
+}
+
+export interface Checkout {
+  payment_id: string;
+  /** The provider's hosted checkout: the browser goes there. */
+  url: string;
+  invoice: Invoice;
+}
+
+export interface Pricing {
+  plans: PlanOffer[];
+  trial_days: number | null;
+  trial_plan: string | null;
+  vat_rate: number;
+  currencies: Currency[];
 }

@@ -30,6 +30,9 @@ export const keys = {
   webhook: (id: string) => ["workspace", id, "webhook"] as const,
   deliveries: (id: string, success?: boolean) => ["workspace", id, "deliveries", success ?? "all"] as const,
   event: (id: string, eventId: string) => ["workspace", id, "event", eventId] as const,
+  billing: (id: string) => ["workspace", id, "billing"] as const,
+  payment: (id: string, paymentId: string) => ["workspace", id, "payment", paymentId] as const,
+  pricing: ["pricing"] as const,
   audit: (id: string, filters: { action?: string; actor_type?: string }) =>
     ["workspace", id, "audit", filters] as const,
 };
@@ -152,6 +155,24 @@ export function useOverview(id: string) {
     queryKey: keys.overview(id),
     queryFn: () => api.overview(id),
     refetchInterval: LIVE_MS * 3,
+  });
+}
+
+export function useBilling(id: string) {
+  return useQuery({ queryKey: keys.billing(id), queryFn: () => api.billing(id) });
+}
+
+export function usePricing() {
+  return useQuery({ queryKey: keys.pricing, queryFn: () => api.pricing(), staleTime: 5 * 60_000 });
+}
+
+/** A payment after the provider sent the person back: asked again until it is settled. */
+export function usePayment(id: string, paymentId: string | null) {
+  return useQuery({
+    queryKey: keys.payment(id, paymentId ?? ""),
+    queryFn: () => api.payment(id, paymentId ?? ""),
+    enabled: paymentId !== null,
+    refetchInterval: (q) => (q.state.data?.status === "pending" ? 2000 : false),
   });
 }
 

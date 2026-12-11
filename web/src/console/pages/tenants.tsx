@@ -4,6 +4,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
+import { STATUS_WORDS } from "../../app/pages/billing";
 import { isApiError } from "../../api/client";
 import { errorMessage } from "../../api/errors";
 import {
@@ -29,6 +30,7 @@ import {
   th,
 } from "../../ui";
 import { consoleApi, type Tenant, type TenantStatus } from "../api";
+import { TenantBilling } from "./billing";
 import { AuditTable } from "./audit";
 
 export const link = "font-semibold text-bottle underline underline-offset-4 hover:text-bottle-2";
@@ -99,6 +101,7 @@ export function TenantsPage() {
               <th className={th}>Tenant</th>
               <th className={th}>Plan</th>
               <th className={th}>Status</th>
+              <th className={th}>Billing</th>
               <th className={cx(th, "text-right")}>Today</th>
               <th className={cx(th, "text-right")}>This month</th>
               <th className={cx(th, "text-right")}>Numbers</th>
@@ -118,6 +121,9 @@ export function TenantsPage() {
                 <td className={td}>{t.plan}</td>
                 <td className={td}>
                   <TenantStatusBadge status={t.status} />
+                </td>
+                <td className={cx(td, !t.billing_status && "text-moss")}>
+                  {t.billing_status ? STATUS_WORDS[t.billing_status] : "—"}
                 </td>
                 <td className={cx(td, "text-right tabular-nums")}>{formatCount(t.messages_today)}</td>
                 <td className={cx(td, "text-right tabular-nums")}>{formatCount(t.messages_month)}</td>
@@ -239,8 +245,8 @@ export function TenantPage() {
               </dd>
               <dt className="text-moss">Last message</dt>
               <dd>{relativeTime(tenant.last_message_at)}</dd>
-              <dt className="text-moss">Trial</dt>
-              <dd className="text-moss">None (trials come with billing)</dd>
+              <dt className="text-moss">Billing</dt>
+              <dd>{page.data.billing ? STATUS_WORDS[page.data.billing.subscription.status] : <span className="text-moss">Not billed</span>}</dd>
             </dl>
           </Panel>
           <Panel title="Plan" description="Its limits apply at once.">
@@ -256,6 +262,8 @@ export function TenantPage() {
             {setPlan.error && <Notice tone="error" className="mt-3">{errorMessage(setPlan.error)}</Notice>}
           </Panel>
         </div>
+
+        <TenantBilling tenantId={tenantId} page={page.data} />
 
         <Panel title={`Members (${members.length})`}>
           {members.length === 0 ? (

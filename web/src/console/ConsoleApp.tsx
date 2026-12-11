@@ -36,6 +36,7 @@ import { Mark } from "../ui/brand";
 import { Button, Field, Input, Notice, Spinner, cx } from "../ui";
 import { consoleApi, type ConsoleMe } from "./api";
 import { AuditLogPage } from "./pages/audit";
+import { BillingOverviewPage } from "./pages/billing";
 import { MessageLookupPage, ConsoleMessagePage } from "./pages/messages";
 import { NodesPage } from "./pages/nodes";
 import { NumbersOverviewPage } from "./pages/numbers";
@@ -228,6 +229,7 @@ const SECTIONS: { to: string; label: string; end?: boolean }[] = [
   { to: "/", label: "Overview", end: true },
   { to: "/tenants", label: "Tenants" },
   { to: "/plans", label: "Plans" },
+  { to: "/billing", label: "Billing" },
   { to: "/nodes", label: "Nodes" },
   { to: "/numbers", label: "Numbers" },
   { to: "/messages", label: "Messages" },
@@ -365,6 +367,7 @@ export const routes: RouteObject[] = [
           { path: "/tenants", element: <TenantsPage /> },
           { path: "/tenants/:tenantId", element: <TenantPage /> },
           { path: "/plans", element: <PlansPage /> },
+          { path: "/billing", element: <BillingOverviewPage /> },
           { path: "/nodes", element: <NodesPage /> },
           { path: "/numbers", element: <NumbersOverviewPage /> },
           { path: "/messages", element: <MessageLookupPage /> },

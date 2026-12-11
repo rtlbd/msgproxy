@@ -11,6 +11,7 @@ import {
   SignupPage,
   VerifyEmailPage,
 } from "./pages/auth";
+import { BillingPage, PricingPage } from "./pages/billing";
 import { ApiKeysPage, AuditPage, UsagePage, WebhookPage } from "./pages/developer";
 import { InvitationPage } from "./pages/invitation";
 import { InboundPage, MessagePage, MessagesPage, SendPage } from "./pages/messages";
@@ -49,6 +50,7 @@ export const routes: RouteObject[] = [
       { path: "/forgot-password", element: <ForgotPasswordPage /> },
       { path: "/reset-password", element: <ResetPasswordPage /> },
       { path: "/invitation", element: <InvitationPage /> },
+      { path: "/pricing", element: <PricingPage /> },
       {
         element: <RequireLogin />,
         children: [
@@ -68,6 +70,7 @@ export const routes: RouteObject[] = [
           { path: "/w/:workspaceId/settings", element: <WorkspacePage /> },
           { path: "/w/:workspaceId/members", element: <MembersPage /> },
           { path: "/w/:workspaceId/invitations", element: <InvitationsPage /> },
+          { path: "/w/:workspaceId/billing", element: <BillingPage /> },
         ],
       },
       { path: "*", element: <NotFound /> },

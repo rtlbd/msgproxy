@@ -12,7 +12,8 @@ import { api } from "../api/client";
 import { KNOWN_ERROR_CODES } from "../api/errors";
 import { apiError, fakeApi } from "../test/http";
 import { makeConsoleQueryClient, routes } from "./ConsoleApp";
-import { duration, planChange, pointAtConsole, type Plan, type Tenant } from "./api";
+import { amountText, duration, parseAmount, planChange, pointAtConsole, priceChanges, type Plan, type Tenant } from "./api";
+import { revenueByMonth } from "./pages/billing";
 import { dayBefore } from "./pages/webhooks";
 
 pointAtConsole();
@@ -81,12 +82,13 @@ function tenantPage(t: Tenant = acme) {
     webhook: null,
     audit: [],
     trial: null,
+    billing: null,
   };
 }
 
 const plans: Plan[] = [
-  { name: "default", requests_per_minute: 3000, burst: 300, messages_per_day: null, messages_per_month: null, max_queued: 10000, max_sessions: 0, tenants: 1 },
-  { name: "team", requests_per_minute: null, burst: null, messages_per_day: 1000, messages_per_month: null, max_queued: null, max_sessions: 3, tenants: 0 },
+  { name: "default", requests_per_minute: 3000, burst: 300, messages_per_day: null, messages_per_month: null, max_queued: 10000, max_sessions: 0, tenants: 1, public: true, prices: [{ plan: "default", currency: "BDT", interval: "month", amount: 150000 }] },
+  { name: "team", requests_per_minute: null, burst: null, messages_per_day: 1000, messages_per_month: null, max_queued: null, max_sessions: 3, tenants: 0, public: false, prices: [] },
 ];
 
 describe("the Console's pure logic", () => {
@@ -340,5 +342,85 @@ describe("view as tenant", () => {
     expect(screen.queryByRole("link", { name: "Download as CSV" })).not.toBeInTheDocument();
     expect(calls.every((c) => c.method === "GET")).toBe(true);
     expect(calls.some((c) => c.path.startsWith("/workspaces"))).toBe(false);
+  });
+});
+
+describe("billing in the Console", () => {
+  it("reads prices as the currency's unit and sends only what changed", () => {
+    expect(parseAmount("1,500.5")).toBe(150050);
+    expect(parseAmount("")).toBeNull();
+    for (const bad of ["1.234", "-1", "abc", "1e3"]) expect(parseAmount(bad)).toBeUndefined();
+    expect(amountText(150005)).toBe("1500.05");
+    expect(priceChanges({ "BDT:month": "1500", "USD:month": "" }, plans[0])).toEqual({ prices: [] });
+    expect(priceChanges({ "BDT:month": "", "USD:year": "99" }, plans[0])).toEqual({
+      prices: [
+        { currency: "BDT", interval: "month", amount: null },
+        { currency: "USD", interval: "year", amount: 9900 },
+      ],
+    });
+    expect(priceChanges({ "BDT:year": "x" })).toEqual({ error: expect.stringMatching(/BDT yearly/) });
+    expect(
+      revenueByMonth([
+        { month: "2026-11-01", currency: "BDT", payments: 1, gross: 1, refunds: 0, net: 1 },
+        { month: "2026-12-01", currency: "BDT", payments: 1, gross: 1, refunds: 0, net: 1 },
+        { month: "2026-12-01", currency: "USD", payments: 1, gross: 1, refunds: 0, net: 1 },
+      ]).map(([m, rows]) => [m, rows.length]),
+    ).toEqual([
+      ["2026-12-01", 2],
+      ["2026-11-01", 1],
+    ]);
+  });
+
+  it("prices a plan and makes it public", async () => {
+    const { calls } = fakeApi({ ...me, "GET /plans": { body: { plans } }, "PUT /plans/team": { body: plans[1] } });
+    renderConsole("/plans");
+    await screen.findAllByText("team");
+    await userEvent.click(screen.getAllByRole("button").find((b) => b.textContent === "Edit team")!);
+    await userEvent.type(screen.getByLabelText("USD monthly"), "25");
+    await userEvent.click(screen.getByLabelText(/Public/));
+    await userEvent.click(screen.getByRole("button", { name: "Save plan" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
+    expect(calls.find((c) => c.method === "PUT")!.body).toEqual({
+      public: true,
+      prices: [{ currency: "USD", interval: "month", amount: 2500 }],
+    });
+  });
+
+  it("shows revenue, marks a bank transfer paid and accepts a payment under review", async () => {
+    const invoice = {
+      id: "inv-1", number: "INV-000007", kind: "renewal", plan: "default", currency: "BDT", interval: "month",
+      period_start: "2026-12-01T00:00:00Z", period_end: "2027-01-01T00:00:00Z", subtotal: 100000, vat_rate: 15,
+      vat: 15000, total: 115000, status: "open", issued_at: "2026-12-01T00:00:00Z", due_at: "2026-12-01T00:00:00Z",
+      paid_at: null, seller: { name: null, address: null, tax_id: null },
+      buyer: { name: "Acme Ltd", address: null, tax_id: null, email: null }, tenant: { id: "t-acme", name: "acme" },
+    };
+    const review = {
+      id: "p-2", invoice_id: "inv-2", provider: "sslcommerz", status: "review", amount: 115000, currency: "BDT",
+      refunded: 0, detail: "charged 1000.00 BDT, the invoice is 1150.00 BDT", created_at: "2026-12-10T10:00:00Z",
+      paid_at: null, tenant: { id: "t-acme", name: "acme" }, invoice_number: "INV-000008",
+      provider_payment: null, provider_session: null,
+    };
+    const { calls } = fakeApi({
+      ...me,
+      "GET /billing/revenue?months=12": {
+        body: { from: "2026-01-01", months: [{ month: "2026-12-01", currency: "BDT", payments: 3, gross: 345000, refunds: 15000, net: 330000 }] },
+      },
+      "GET /billing/invoices?status=open": { body: { invoices: [invoice] } },
+      "GET /billing/payments": { body: { payments: [review], next_before: null } },
+      "POST /billing/invoices/inv-1/bank-payment": { body: { payment: { ...review, status: "paid" } } },
+      "POST /billing/payments/p-2/accept": { body: { payment: { ...review, status: "paid" } } },
+    });
+    renderConsole("/billing");
+    expect(await screen.findByText("BDT 3,300.00")).toBeInTheDocument();
+    await screen.findAllByText("INV-000007");
+    await userEvent.click(screen.getAllByRole("button").find((b) => b.textContent === "Mark paid INV-000007")!);
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.type(within(dialog).getByLabelText("The bank's reference"), "CITY-77");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Mark paid" }));
+    await waitFor(() => expect(calls.some((c) => c.path.endsWith("/bank-payment"))).toBe(true));
+    expect(calls.find((c) => c.path.endsWith("/bank-payment"))!.body).toEqual({ reference: "CITY-77" });
+    await userEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Accept payment" }));
+    await waitFor(() => expect(calls.some((c) => c.path.endsWith("/accept"))).toBe(true));
   });
 });

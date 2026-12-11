@@ -112,12 +112,13 @@ export function Select({ className, ...rest }: SelectHTMLAttributes<HTMLSelectEl
   return <select className={cx(fieldClass, "pr-8", className)} {...rest} />;
 }
 
-type Tone = "error" | "info" | "success";
+type Tone = "error" | "info" | "success" | "warning";
 
 const TONES: Record<Tone, string> = {
   error: "border-brick/40 bg-brick-soft text-brick",
   info: "border-sky/30 bg-sky/8 text-ink",
   success: "border-bottle/30 bg-bottle/8 text-bottle",
+  warning: "border-jute/60 bg-jute-soft text-ink",
 };
 
 /** A message about the page's last action. Errors are announced to screen readers at once. */

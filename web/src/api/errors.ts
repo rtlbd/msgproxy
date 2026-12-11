@@ -61,7 +61,21 @@ const MESSAGES: Record<string, string> = {
   node_unavailable: "The number's gateway is not answering. Try again in a minute.",
   webhook_not_configured: "Set a webhook endpoint first.",
   payment_required:
-    "This workspace is suspended, so it cannot send messages. Everything else still works; contact the operator.",
+    "This workspace is suspended, so it cannot send messages. Everything else still works; the owner can pay on the Billing page.",
+
+  // Billing.
+  not_billed: "This workspace is not billed here: the operator sets its plan.",
+  no_price: "That plan has no price for this currency and interval. Choose another one.",
+  invalid_interval: "Choose monthly or yearly.",
+  invalid_currency: "Choose BDT or USD.",
+  invalid_details: "Keep each billing detail on one line (the address may have several) and under 200 characters.",
+  nothing_to_cancel: "There is nothing to cancel or resume.",
+  unknown_provider: "Choose SSLCommerz or Stripe.",
+  provider_not_configured: "That way of paying is not set up on this server.",
+  wrong_currency: "That way of paying takes another currency. Change the billing currency first.",
+  invoice_not_open: "That invoice is already paid or void.",
+  nothing_to_pay: "There is nothing to pay right now.",
+  provider_unavailable: "The payment page could not be opened. Try again in a minute.",
 
   // The Console (docs/console-api.md).
   two_factor_required:
@@ -85,6 +99,12 @@ const MESSAGES: Record<string, string> = {
   nothing_to_reset: "This node's circuit is closed: there is nothing to reset.",
   invalid_pool: "Use lower-case letters, digits and hyphens for the pool.",
   invalid_session: "Enter the number's id on its node (1 to 200 characters).",
+  invalid_amount: "Enter an amount above zero and no more than what is left of the payment.",
+  invalid_reference: "Enter the bank's reference for the transfer (up to 200 characters).",
+  invalid_days: "Enter 1 to 365 days.",
+  no_trial: "Only a workspace that has never paid can have its trial extended.",
+  not_in_review: "Only a payment waiting for review can be accepted.",
+  not_paid: "Only a paid payment can be refunded.",
 };
 
 /** Codes whose API message is more precise than the general text above. */
@@ -104,6 +124,8 @@ const PREFER_SERVER = new Set([
   "sealed_secret",
   "provider_change",
   "configured_node",
+  "invalid_amount",
+  "no_price",
 ]);
 
 export function errorMessage(error: unknown): string {

@@ -9,6 +9,7 @@ import { errorMessage } from "../api/errors";
 import { atLeast, keys, useMe } from "../api/queries";
 import type { Me, Workspace } from "../api/types";
 import { Mark } from "../ui/brand";
+import { BillingBanner } from "./pages/billing";
 import { Button, Notice, Spinner, cx } from "../ui";
 
 const LAST_WORKSPACE = "msgproxy.workspace";
@@ -100,12 +101,19 @@ function Shell({ me }: { me: Me }) {
       <Rail me={me} open={open} />
       <main id="main" tabIndex={-1} className="min-w-0 px-5 py-8 sm:px-8 lg:px-12 lg:py-12">
         {!me.user.email_verified && <VerifyBanner email={me.user.email} />}
+        <CurrentBillingBanner me={me} />
         <div className="max-w-[56rem]">
           <Outlet />
         </div>
       </main>
     </div>
   );
+}
+
+function CurrentBillingBanner({ me }: { me: Me }) {
+  const { workspaceId } = useParams();
+  const current = workspaceId ? me.workspaces.find((w) => w.id === workspaceId) : undefined;
+  return current ? <BillingBanner workspace={current} /> : null;
 }
 
 function VerifyBanner({ email }: { email: string }) {
@@ -187,6 +195,7 @@ function Rail({ me, open }: { me: Me; open: boolean }) {
           <ul className="flex flex-col gap-0.5 border-t border-leaf/15 pt-4" aria-label="Workspace">
             <RailLink to={`/w/${current.id}/members`}>Members</RailLink>
             {atLeast(current.role, "admin") && <RailLink to={`/w/${current.id}/invitations`}>Invitations</RailLink>}
+            {current.role === "owner" && current.billing && <RailLink to={`/w/${current.id}/billing`}>Billing</RailLink>}
             <RailLink to={`/w/${current.id}/settings`}>Settings</RailLink>
           </ul>
         </div>

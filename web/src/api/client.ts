@@ -3,6 +3,16 @@
 
 import type {
   ApiKey,
+  BillingDetails,
+  BillingPage,
+  Checkout,
+  Currency,
+  Interval,
+  Invoice,
+  Payment,
+  PlanChangeResult,
+  Pricing,
+  Subscription,
   AuditPage,
   DeliveryPage,
   Endpoint,
@@ -436,6 +446,60 @@ export class Client {
       "GET",
       `${this.ws(id)}/audit-logs${query({ ...filters, before: before == null ? undefined : String(before) })}`,
     );
+  }
+
+  // ---- billing (the owner's) ------------------------------------------------------------------
+
+  pricing() {
+    return this.request<Pricing>("GET", "/pricing");
+  }
+
+  billing(id: string) {
+    return this.request<BillingPage>("GET", `${this.ws(id)}/billing`);
+  }
+
+  setBillingDetails(id: string, details: Partial<BillingDetails> & { currency?: Currency }) {
+    return this.request<{ details: BillingDetails; currency: Currency }>(
+      "PUT",
+      `${this.ws(id)}/billing/details`,
+      details,
+    );
+  }
+
+  changePlan(id: string, plan: string, interval?: Interval) {
+    return this.request<PlanChangeResult>("POST", `${this.ws(id)}/billing/plan`, {
+      plan,
+      ...(interval ? { interval } : {}),
+    });
+  }
+
+  setCancel(id: string, cancel: boolean) {
+    return this.request<{ subscription: Subscription }>("POST", `${this.ws(id)}/billing/cancel`, { cancel });
+  }
+
+  checkout(id: string, provider: string, invoiceId?: string) {
+    return this.request<Checkout>("POST", `${this.ws(id)}/billing/checkout`, {
+      provider,
+      ...(invoiceId ? { invoice_id: invoiceId } : {}),
+    });
+  }
+
+  /** The next period's invoice (issued now, or the open one), to pay by bank transfer. */
+  issueInvoice(id: string) {
+    return this.request<{ invoice: Invoice }>("POST", `${this.ws(id)}/billing/invoice`, {});
+  }
+
+  payment(id: string, paymentId: string) {
+    return this.request<Payment>("GET", `${this.ws(id)}/billing/payments/${enc(paymentId)}`);
+  }
+
+  async invoices(id: string): Promise<Invoice[]> {
+    return (await this.request<{ invoices: Invoice[] }>("GET", `${this.ws(id)}/billing/invoices`)).invoices;
+  }
+
+  /** The printable invoice (a page the browser opens, not a fetch). */
+  invoicePrintUrl(id: string, invoiceId: string) {
+    return `${this.endpoints.base}${this.ws(id)}/billing/invoices/${enc(invoiceId)}/print`;
   }
 }
 

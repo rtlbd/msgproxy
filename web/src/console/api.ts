@@ -5,6 +5,14 @@
 import { api, query } from "../api/client";
 import type {
   AuditPage,
+  BillingDetails,
+  BillingStatus,
+  Currency,
+  Interval,
+  Invoice,
+  Payment,
+  Price,
+  Subscription,
   AuditRecord,
   Member,
   Message,
@@ -37,6 +45,8 @@ export interface Tenant {
   numbers: number;
   members: number;
   last_message_at: string | null;
+  /** The subscription's status; null when the tenant is not billed. */
+  billing_status?: BillingStatus | null;
 }
 
 export interface ConsoleMessage extends Message {
@@ -60,7 +70,37 @@ export interface TenantPage {
     last_success_at: string | null;
   } | null;
   audit: AuditRecord[];
-  trial: null;
+  /** The trial, while the tenant has never paid; null otherwise. */
+  trial: { ends_at: string; extendable: boolean } | null;
+  billing: {
+    subscription: Subscription;
+    details: BillingDetails;
+    invoices: Invoice[];
+    payments: Payment[];
+  } | null;
+}
+
+export interface ConsolePayment extends Payment {
+  tenant: { id: string; name: string };
+  invoice_number: string;
+  provider_payment: string | null;
+  provider_session: string | null;
+}
+
+export interface RevenueMonth {
+  month: string;
+  currency: Currency;
+  payments: number;
+  gross: number;
+  refunds: number;
+  net: number;
+}
+
+export interface PaymentQuery {
+  tenant?: string;
+  status?: string;
+  provider?: string;
+  before?: string;
 }
 
 export interface Plan {
@@ -72,6 +112,8 @@ export interface Plan {
   max_queued: number | null;
   max_sessions: number | null;
   tenants: number;
+  public: boolean;
+  prices: Price[];
 }
 
 export const LIMITS = [
@@ -85,7 +127,55 @@ export const LIMITS = [
 
 export type LimitKey = (typeof LIMITS)[number][0];
 /** A plan change: absent keeps, null removes, a number sets. */
-export type PlanChange = Partial<Record<LimitKey, number | null>>;
+export type PlanChange = Partial<Record<LimitKey, number | null>> & {
+  public?: boolean;
+  /** Prices to set (an amount) or remove (null); those not named are kept. */
+  prices?: { currency: Currency; interval: Interval; amount: number | null }[];
+};
+
+/** The prices a plan form shows: each currency, monthly and yearly. */
+export const PRICE_SLOTS = [
+  ["BDT", "month"],
+  ["BDT", "year"],
+  ["USD", "month"],
+  ["USD", "year"],
+] as const satisfies readonly (readonly [Currency, Interval])[];
+
+export function priceKey(currency: Currency, interval: Interval) {
+  return `${currency}:${interval}`;
+}
+
+/** `1500.5` as minor units (150050); null for empty; undefined when it is no amount. */
+export function parseAmount(text: string): number | null | undefined {
+  const t = text.trim().replace(/[\s,_]/g, "");
+  if (t === "") return null;
+  if (!/^\d+(\.\d{1,2})?$/.test(t)) return undefined;
+  const [whole, frac = ""] = t.split(".");
+  const n = Number(whole) * 100 + Number(frac.padEnd(2, "0"));
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+/** Minor units as the form shows them: 150050 as `1500.50`. */
+export function amountText(minor: number) {
+  return `${Math.floor(minor / 100)}.${String(minor % 100).padStart(2, "0")}`;
+}
+
+/** The price changes of a plan form: only what differs from `before`. */
+export function priceChanges(
+  fields: Record<string, string>,
+  before?: Plan,
+): { prices: NonNullable<PlanChange["prices"]> } | { error: string } {
+  const prices: NonNullable<PlanChange["prices"]> = [];
+  for (const [currency, interval] of PRICE_SLOTS) {
+    const amount = parseAmount(fields[priceKey(currency, interval)] ?? "");
+    if (amount === undefined) {
+      return { error: `${currency} ${interval === "month" ? "monthly" : "yearly"}: an amount such as 1500 or 1500.50, or empty for none.` };
+    }
+    const was = before?.prices.find((p) => p.currency === currency && p.interval === interval)?.amount ?? null;
+    if (amount !== was) prices.push({ currency, interval, amount });
+  }
+  return { prices };
+}
 
 export interface NodeInfo {
   name: string;
@@ -292,6 +382,35 @@ export const consoleApi = {
         before: before == null ? undefined : String(before),
       })}`,
     ),
+
+  payments: (q: PaymentQuery) =>
+    api.request<{ payments: ConsolePayment[]; next_before: string | null }>(
+      "GET",
+      `/billing/payments${query({ ...q })}`,
+    ),
+  acceptPayment: (id: string) =>
+    api.request<{ payment: Payment }>("POST", `/billing/payments/${enc(id)}/accept`, {}),
+  refund: (id: string, amount: number, reason: string) =>
+    api.request<{ payment: Payment }>("POST", `/billing/payments/${enc(id)}/refunds`, {
+      amount,
+      ...(reason.trim() ? { reason: reason.trim() } : {}),
+    }),
+  revenue: (months = 12) =>
+    api.request<{ from: string; months: RevenueMonth[] }>("GET", `/billing/revenue${query({ months: String(months) })}`),
+  invoices: async (q: { tenant?: string; status?: string }) =>
+    (
+      await api.request<{ invoices: (Invoice & { tenant: { id: string; name: string | null } })[] }>(
+        "GET",
+        `/billing/invoices${query({ ...q })}`,
+      )
+    ).invoices,
+  bankPayment: (invoiceId: string, reference: string) =>
+    api.request<{ payment: Payment }>("POST", `/billing/invoices/${enc(invoiceId)}/bank-payment`, {
+      reference: reference.trim(),
+    }),
+  invoicePrintUrl: (invoiceId: string) => `${CONSOLE_BASE}/billing/invoices/${enc(invoiceId)}/print`,
+  extendTrial: (tenantId: string, days: number) =>
+    api.request<{ subscription: Subscription }>("POST", `/tenants/${enc(tenantId)}/trial`, { days }),
 
   operators: async () => (await api.request<{ operators: Operator[] }>("GET", "/operators")).operators,
 };
