@@ -248,6 +248,19 @@ of instances.
 Refusals are not written to the audit log; they are logged at `info`
 (`message refused: quota used up`, `…: queue full`) and at `debug` (`rate limited`).
 
+Prices and the pricing page are part of a plan too ([Billing](#billing)):
+
+```bash
+$MP plan set starter --price BDT:month:1500 --price USD:month:15 --price BDT:year:15000 --public true
+$MP plan set starter --price USD:month:none     # removes one price; the others stay
+$MP plan list                                   # PUBLIC and PRICES columns
+```
+
+`--price CURRENCY:INTERVAL:AMOUNT` (repeatable) takes `BDT` or `USD`, `month` or `year`, and an
+amount in the currency's unit with at most two decimals; `none` removes it. `--public true`
+offers the plan on the pricing page and in the App's plan list; a plan without `--public` is
+still usable for tenants an operator puts on it.
+
 ## Configuration
 
 A TOML file, `--config` / `MSGPROXY_CONFIG` (default `/etc/msgproxy/config.toml`). Unknown keys are
@@ -675,6 +688,99 @@ certificate in `./certs` must cover it), and uncomment its line in `compose.prod
 the App's. In development the Vite server serves both: the Console is at
 `http://localhost:5173/console/` (with `console.url` left out, it shares `app.url`).
 
+
+## Billing
+
+Workspaces pay for their plan in the App ([app-api.md](app-api.md#billing)): a trial when the
+workspace is made, then one period at a time through a hosted checkout (SSLCommerz in BDT, Stripe
+in USD) or by bank transfer. Nothing renews by itself and no card is stored. Off until
+`[billing] enabled = true`, which needs the App (`[app]` with `url`). Tenants made with the CLI,
+or before billing was turned on, have no subscription and are never billed or suspended by it.
+
+### What an operator configures
+
+1. **Prices**: none are in the code. `plan set NAME --price BDT:month:1500 --price USD:month:15
+   --public true` for each plan to sell, or the Console's Plans page. The trial runs on
+   `app.workspace_plan`; give that plan prices too, or workspaces cannot pay to stay on it.
+2. **The invoice's seller** (`seller_name`, `seller_address`, `seller_tax_id`: your BIN) and
+   `vat_percent` (0 by default; 15 adds 15 % VAT to every invoice).
+3. **Bank transfer** (optional): `bank_transfer`, the account details shown in the App. The
+   owner asks for an invoice there and uses its number as the reference; an operator marks it
+   paid in the Console (Billing, Open invoices) when the money arrives.
+4. **SSLCommerz** (BDT): a store from SSLCommerz (a sandbox store from
+   developer.sslcommerz.com first). `[billing.sslcommerz]` with `store_id`, and the store
+   password in `MSGPROXY_SSLCOMMERZ_STORE_PASSWORD` (or `store_password`); `sandbox = true`
+   uses `sandbox.sslcommerz.com`, `false` the live `securepay.sslcommerz.com`. In the merchant
+   panel, set the IPN URL to `https://<app host>/billing/sslcommerz/ipn`. msgproxy sends the
+   success, fail and cancel addresses with each session.
+5. **Stripe** (USD): `[billing.stripe]` with the secret key in `MSGPROXY_STRIPE_SECRET_KEY`
+   (`sk_test_…` or a restricted `rk_test_…` with Checkout Sessions write; `sk_live_…` only with
+   `live = true`, and a test key is refused with `live = true`, so a mix-up does not start). In
+   the Stripe dashboard, add a webhook endpoint `https://<app host>/billing/stripe/webhook` with
+   the events `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+   `checkout.session.async_payment_failed` and `checkout.session.expired`; its signing secret
+   (`whsec_…`) goes in `MSGPROXY_STRIPE_WEBHOOK_SECRET`.
+6. **The callbacks' address**: `billing.callback_url` (default `app.url`) must reach msgproxy at
+   `/billing/`: `nginx/app.conf` passes `/billing/` on the App's host. The providers call it
+   from the internet, so it cannot sit behind Cloudflare Access.
+
+Secrets are never logged: the configuration's debug output shows `<redacted>`, and errors from
+SSLCommerz's API are logged without the address (which carries the store password). Keep them in
+`.env` (`MSGPROXY_…`), not in `config.toml`. A provider without its section is simply not
+offered.
+
+### How a payment counts
+
+- **SSLCommerz**: the IPN (`POST /billing/sslcommerz/ipn`) and the browser coming back
+  (`/billing/sslcommerz/return/{payment}/success|fail|cancel`, then a redirect to the App) are
+  never trusted as they are. msgproxy asks SSLCommerz's validation API about the `val_id`, and
+  applies the payment only if it is `VALID` (or `VALIDATED`), for this transaction, with the
+  invoice's amount and currency. A failure or cancellation is confirmed with SSLCommerz's
+  transaction query before the payment is marked so.
+- **Stripe**: only the webhook counts. Its `Stripe-Signature` is checked (HMAC-SHA256 with the
+  signing secret, at most `tolerance_secs` (300) old; `400` otherwise), the session must be the
+  one msgproxy opened for the payment, paid, with the invoice's amount and currency.
+- A callback seen before changes nothing (`payment_events`, written in the same transaction as
+  the payment). Applying a payment, the invoice and the subscription's new period (and lifting a
+  suspension that billing made, never an operator's) is one transaction.
+- What does not match (amount, currency, a plan that no longer exists, an invoice voided
+  meanwhile, SSLCommerz's risk flag) is not applied: the payment waits in **review**. In the
+  Console, Billing, filter Payments by "Needs review": accept it (it then pays its invoice), or
+  refund it in the provider's dashboard and record the refund.
+
+### The billing job
+
+Every `interval_secs` (60) each instance takes due subscriptions with `FOR UPDATE SKIP LOCKED`,
+so several instances never handle one twice, and moves each one step, in one transaction with its
+audit record and e-mail:
+
+| When | Then |
+|---|---|
+| `reminder_days` (3) before a trial or paid period ends | E-mail the owner (and the billing address) once |
+| A trial or period ends unpaid | `past_due`; e-mail that a payment is due. Sending goes on. |
+| A paid period ends on a plan priced 0 | The next period starts by itself (`billing.renewed`) |
+| `grace_days` (7) after the end, still unpaid | `suspended`: the tenant's sends answer `402 payment_required`; reading, paying and exporting work. E-mail. |
+| A subscription cancelled for its period's end | `cancelled` at the end, and suspended the same way |
+
+A payment makes the subscription `active` at once and lifts the suspension it caused. Trials can
+be extended from the Console (the tenant's page) for a workspace that never paid.
+
+### Invoices and receipts
+
+Invoice numbers (`INV-000042`) come from one counter in the database, taken in the invoice's
+transaction: no gaps, no duplicates. An invoice keeps the seller, the buyer (the billing details
+at the time), the period, the VAT rate and amounts. The App and the Console print it as an HTML
+page (`…/invoices/{id}/print`); the browser's Print saves it as PDF, and once paid the same page
+is the receipt. Invoices are removed with their tenant (`tenant delete`) for now; keep exports of
+paid invoices for the law until phase 5 keeps them by itself.
+
+### Testing without merchant accounts
+
+The integration tests (`tests/billing.rs`) run both providers against local mocks (wiremock):
+valid, forged, duplicate, wrong-amount and risky callbacks, the job's states, suspension and
+reinstatement. To try the flows by hand, use SSLCommerz's sandbox store and Stripe's test mode
+(`stripe listen --forward-to localhost:8080/billing/stripe/webhook` prints a `whsec_` for a
+local run); `base_url` and `api_base` point msgproxy at another address for both.
 ## Metrics
 
 Set a token and point Prometheus at `/metrics`:

@@ -50,13 +50,27 @@ are in the database. Only the request-rate buckets are per instance.
 | `outbound_emails` | The e-mail outbox: recipient, subject, body (deleted once sent or given up), attempts, lease. |
 | `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
 | `session_provisions` | One row per session creation in flight, written before the node is asked; `abandoned_at` marks one nobody will finish. |
+| `plan_prices` | A plan's price per currency (`BDT`, `USD`) and interval (`month`, `year`; the column is `cycle`), in the currency's minor unit (poisha, cents). No row: not sold that way. |
+| `subscriptions` | One per billed tenant (made in the App while billing is on): status (`trialing`, `active`, `past_due`, `suspended`, `cancelled`), currency, interval, trial end, the paid period, cancel at its end, the plan of the next period, since when past due, whether billing suspended the tenant, the last reminder, and the billing details printed on invoices. Its plan is `tenants.plan`. |
+| `invoice_numbers` | One row: the last invoice number, taken in the invoice's transaction, so numbers have no gaps. |
+| `invoices` | Renewal and upgrade invoices: number, plan, currency, interval, period, subtotal, VAT rate and amount, total (checked to be their sum), status (`open`, `paid`, `void`), seller and buyer as printed. At most one open of each kind per tenant. |
+| `payments` | One per checkout started (or bank transfer recorded): provider (`sslcommerz`, `stripe`, `bank`), the provider's session and payment ids, amount, currency, status (`pending`, `paid`, `failed`, `cancelled`, `review`), refunded so far (at most the amount). |
+| `refunds` | Refunds an operator recorded: payment, amount, reason. |
+| `payment_events` | `(provider, event id)` of callbacks already applied: SSLCommerz's `val_id`, Stripe's event id. Written in the transaction that applies the payment, so a duplicate changes nothing. |
 
 `users.operator_since` marks an operator (set by `user operator grant`, the Console's only way
 in); `user_sessions.console` tells a Console login from an App login, so neither opens the
 other. `tenants.status` is `active` or `suspended` (with `status_changed_at` and
 `status_reason`): a suspended tenant's new messages are refused (`402`), checked in the
 transaction that accepts a message. `message_attempts` is read by `started_at` for the
-Console's sends per minute.
+Console's sends per minute. `plans.public` marks the plans offered on the pricing page and in
+the App.
+
+Billing changes lock, in this order, the subscription (with its tenant), the payment, then the
+invoice: applying a payment, its invoice and the subscription's new period (and lifting a
+suspension billing made, never an operator's) is one transaction, as is every step of the
+periodic job, which takes due subscriptions with `FOR UPDATE SKIP LOCKED` so several instances
+share the work. Timestamps are bound from Rust, never the database's clock.
 
 `nodes` also defines the nodes added at runtime (`managed`, `provider`, `base_url`, the sealed
 key and secret, `timeout_secs`, `max_sessions`, and for a Cloud API account `account_id`,

@@ -57,8 +57,8 @@ All below need an operator's login.
 | Route | |
 |---|---|
 | `GET /console/v1/overview` | See [Overview](#overview) |
-| `GET /console/v1/tenants` | `{"tenants": [...]}`: `id`, `name`, `display_name`, `plan`, `status`, `status_reason`, `status_changed_at`, `created_at`, `messages_today`, `messages_month`, `numbers`, `members`, `last_message_at` |
-| `GET /console/v1/tenants/{id}` | `{"tenant", "usage", "members", "numbers", "keys", "messages", "webhook", "audit", "trial"}`: keys by prefix only, the latest 20 messages (no texts), the latest 50 audit records. `trial` is `null` until billing (phase 4) |
+| `GET /console/v1/tenants` | `{"tenants": [...]}`: `id`, `name`, `display_name`, `plan`, `status`, `status_reason`, `status_changed_at`, `created_at`, `messages_today`, `messages_month`, `numbers`, `members`, `last_message_at`, `billing_status` (the subscription's, `null` when not billed) |
+| `GET /console/v1/tenants/{id}` | `{"tenant", "usage", "members", "numbers", "keys", "messages", "webhook", "audit", "trial"}`: keys by prefix only, the latest 20 messages (no texts), the latest 50 audit records; and `"trial"` and `"billing"` ([Billing](#billing)) |
 | `POST /console/v1/tenants/{id}/plan` | `{"plan": "team"}`: as `tenant set-plan` (`422 unknown_plan` for a plan that does not exist) |
 | `POST /console/v1/tenants/{id}/suspend` | `{"reason": "…"}` (optional, at most 500 characters): as `tenant suspend`. `{"changed", "tenant"}` |
 | `POST /console/v1/tenants/{id}/reinstate` | As `tenant reinstate` |
@@ -66,8 +66,8 @@ All below need an operator's login.
 | `GET /console/v1/tenants/{id}/events` | As `GET /v1/events` for the tenant |
 | `POST /console/v1/tenants/{id}/events/{event_id}/replay` | As `POST /v1/events/{id}/replay`, on the tenant's behalf |
 | `POST /console/v1/tenants/{id}/events/replay` | As `POST /v1/events/replay`, on the tenant's behalf |
-| `GET /console/v1/plans` | `{"plans": [...]}`: each plan's limits and `tenants` (how many are on it) |
-| `PUT /console/v1/plans/{name}` | As `plan set`: each limit (`requests_per_minute`, `burst`, `messages_per_day`, `messages_per_month`, `max_queued`, `max_sessions`) absent keeps its value, `null` removes it, a number sets it. `201` for a new plan, `200` otherwise; `422 invalid_plan` |
+| `GET /console/v1/plans` | `{"plans": [...]}`: each plan's limits, `tenants` (how many are on it), `public` and `prices` (`[{"plan", "currency", "interval", "amount"}]`, amounts in minor units) |
+| `PUT /console/v1/plans/{name}` | As `plan set`: each limit (`requests_per_minute`, `burst`, `messages_per_day`, `messages_per_month`, `max_queued`, `max_sessions`) absent keeps its value, `null` removes it, a number sets it. `"public": true` offers the plan on the pricing page and in the App. `"prices": [{"currency": "BDT", "interval": "month", "amount": 150000}]` sets those prices (`"amount": null` removes one; prices not named are kept). `201` for a new plan, `200` otherwise; `422 invalid_plan` |
 | `DELETE /console/v1/plans/{name}` | As `plan delete`: `204`; `409` while a tenant is on it, and for `default` |
 | `GET /console/v1/nodes` | `{"nodes": [...], "can_add"}`: as `node list` (source, in use, sessions out of capacity, circuit, last good poll). `can_add` is false without `secret_key` |
 | `POST /console/v1/nodes` | As `node add`: `{"name", "provider": "openwa" \| "meta-cloud", "base_url", "api_key", "webhook_secret", "account_id", "verify_token", "api_version", "timeout_secs", "max_sessions", "replace", "check"}`. The node is called first unless `"check": false` (`503 node_unreachable`). Secrets are sealed under `secret_key` (`503 no_secret_key` without it) and never answered or recorded, except a verify token made up here, answered once. `201` new, `200` replaced |
@@ -82,6 +82,29 @@ All below need an operator's login.
 | `GET /console/v1/webhooks` | `{"endpoints": [...]}`: tenants' endpoints that are `failing` or `paused`, with `consecutive_failures`, `paused_until`, the last error and `failed_events` (failed for good, replayable) |
 | `GET /console/v1/audit-logs` | The whole log, every actor type, newest first: `?tenant=`, `?action=`, `?actor_type=api_key\|operator\|system\|user`, `?actor_id=`, `?before=`, `?limit=`, `?reads=true` to include `console.read`. Each record with `tenant_name` |
 | `GET /console/v1/operators` | Read-only: `email`, `name`, `operator_since`, `two_factor_enabled`, `disabled`, `last_seen_at` |
+
+### Billing
+
+With `[billing] enabled` ([operations.md](operations.md#billing)). Amounts are in the currency's
+minor unit. Every change is audited as the operator, in its transaction.
+
+| Route | |
+|---|---|
+| `GET /console/v1/billing/payments` | Payments, newest first: `?tenant=`, `?status=pending\|paid\|failed\|cancelled\|review`, `?provider=sslcommerz\|stripe\|bank`, `?before=` (the `next_before` of the page before), `?limit=` (50, at most 500). Each as the App's payment, with `tenant` (`id`, `name`), `invoice_number`, `provider_payment` and `provider_session`. `{"payments", "next_before"}` |
+| `POST /console/v1/billing/payments/{id}/accept` | Accepts a payment in `review` (the wrong amount or currency, SSLCommerz's risk flag, or an invoice that was no longer open): it pays its invoice as if it had matched. `409 not_in_review`; `409 invoice_not_open` when its invoice is paid or void (refund it instead). `{"payment"}` |
+| `POST /console/v1/billing/payments/{id}/refunds` | `{"amount": 15000, "reason": "…"}`: records a refund made in the provider's own dashboard (msgproxy does not call the provider). Only a paid payment (`409 not_paid`), never more than is left (`422 invalid_amount`); `reason` at most 500 characters (`422 invalid_reason`). Audited as `billing.refund`. `{"payment"}` |
+| `GET /console/v1/billing/revenue` | `?months=12`: per UTC month and currency, the paid payments, their total, the refunds recorded and the net: `{"from", "months": [{"month", "currency", "payments", "gross", "refunds", "net"}]}` |
+| `GET /console/v1/billing/invoices` | `?tenant=`, `?status=open\|paid\|void`, `?limit=` (100): `{"invoices": [...]}`, each with `tenant` (`id`, `name`) |
+| `GET /console/v1/billing/invoices/{id}` | `{"invoice", "tenant", "payments"}` |
+| `GET /console/v1/billing/invoices/{id}/print` | The printable invoice or receipt, as in the App (`/console/v1/invoice.css`, `/console/v1/invoice.js`) |
+| `POST /console/v1/billing/invoices/{id}/bank-payment` | `{"reference": "CITY-TRX-77"}` (1 to 200 characters, `422 invalid_reference`): a bank transfer arrived for this open invoice (`409 invoice_not_open`). Records a `bank` payment and applies it as any other: the period, the plan, lifting a suspension billing made, the receipt. `{"payment"}` |
+| `POST /console/v1/tenants/{id}/trial` | `{"days": 7}` (1 to 365, `422 invalid_days`): extends the trial of a tenant that never paid, from its end or from today once it has passed, and lifts a suspension billing made (`409 no_trial` otherwise; `409 not_billed` for a tenant without a subscription). Audited as `billing.trial_extended`. `{"subscription"}` |
+
+On a tenant's page, `trial` is `{"ends_at", "extendable"}` while it has never paid (else
+`null`), and `billing` is `{"subscription", "details", "invoices", "payments"}` (the latest 20
+of each; `null` for a tenant that is not billed). A suspension an operator made is never lifted
+by a payment; one billing made is lifted by a payment or a trial extension, and also by
+`tenant reinstate`.
 
 ### Overview
 

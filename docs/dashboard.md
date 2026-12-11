@@ -5,7 +5,7 @@ into a self-service product. A customer signs up, links a WhatsApp number, gets 
 pays, without the operator doing anything. The operator runs the whole service from a console
 instead of `docker compose exec … msgproxy …`.
 
-Status: phases 1, 2 and 3 are built. Phase 1: accounts, logins with optional two-factor login,
+Status: phases 1 to 4 are built. Phase 1: accounts, logins with optional two-factor login,
 workspaces, members and invitations. Phase 2: each workspace's overview, numbers with QR and
 pairing-code linking, the message log with each message's page and CSV export, inbound
 messages, test messages, API keys, the webhook endpoint with its delivery log and replay, usage
@@ -15,8 +15,14 @@ in `web/` ([operations.md](operations.md#the-app-web)). Phase 3: the operator Co
 at the CLI with two-factor login required, the overview, tenants (plan, suspend, reinstate,
 delete), plans, nodes, numbers, messages with an audited text reveal, failing webhooks with
 replay, the whole audit log, operators, and "view as tenant"; the CLI's logic is shared with it
-(`src/ops.rs`). Billing (phase 4) comes next. The decisions taken so far, as defaults an operator
-can change, are [at the end](#decisions).
+(`src/ops.rs`). Phase 4, billing ([app-api.md](app-api.md#billing),
+[console-api.md](console-api.md#billing), [operations.md](operations.md#billing)): prices per
+plan, currency and interval set by the operator, a trial for each new workspace, subscriptions
+whose job reminds, marks unpaid ones past due and suspends them after a grace period, invoices
+with gapless numbers and a printable page, payment through SSLCommerz (BDT) and Stripe (USD)
+hosted checkouts validated server-side, bank transfers marked paid in the Console, refunds
+recorded, revenue per month, and the public pricing page. Data (phase 5) comes next. The
+decisions taken so far, as defaults an operator can change, are [at the end](#decisions).
 
 ## Two applications, one backend
 
@@ -260,7 +266,7 @@ with retries, like tenant webhooks.
 | **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell. **Built** ([app-api.md](app-api.md), `web/`). | An SMTP provider |
 | **2. App core** | Overview, numbers with QR linking, messages log and detail, test send, API keys, webhooks and replay, usage, audit. **Built**, with the daily stats rollup (moved here from phase 5: the overview's chart needs it). | Phase 1 |
 | **3. Console** | Every CLI action as a page, overview, view as tenant. **Built** ([console-api.md](console-api.md), `web/console.html`), with `tenants.status` (suspended tenants answer `402`). Prices, trials and billing states wait for phase 4; the Console's message list needs a tenant (or a message id), so it reads `messages` through the tenant's index. | Phase 1 |
-| **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page | Phase 2; merchant accounts |
+| **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page. **Built** ([app-api.md](app-api.md#billing), [console-api.md](console-api.md#billing), [operations.md](operations.md#billing)), tested against mocked providers; live merchant accounts are the operator's to configure. The subscription's plan is the tenant's `plan`; invoices are deleted with their tenant until phase 5 keeps them for the law. | Phase 2; merchant accounts |
 | **5. Data** | Retention, the workspace export, workspace deletion | Phase 2 |
 | **Launch** | Landing page, terms of service and acceptable-use policy (opt-in only, no spam), privacy policy, status page | All of the above |
 
@@ -272,9 +278,13 @@ Taken, each a default an operator changes without a new release:
 
 | Decision | Default | Where it is changed |
 |---|---|---|
-| Prices | None in the code: plans have limits; prices come with phase 4 as plan data the operator sets (price per currency and interval) | `plan set`, the Console's Plans |
-| Trial | 14 days on `app.workspace_plan`, the number of days a setting (phase 4 enforces the end; the Console extends a trial only where one exists) | `app.workspace_plan`, the plan's limits |
-| Renewal | Manual each period through SSLCommerz or Stripe (phase 4); a bank transfer is marked paid by an operator in the Console | Configuration of phase 4 |
+| Prices | None in the code: a price per plan, currency (BDT, USD) and interval (month, year), set by the operator; only `public` plans are offered | `plan set --price BDT:month:1500 --public true`, the Console's Plans |
+| Trial | 14 days on `app.workspace_plan` for every workspace made in the App; the Console extends one that never paid | `billing.trial_days`, `app.workspace_plan` |
+| Renewal | Manual each period through hosted checkouts, SSLCommerz in BDT and Stripe in USD; no card is stored and nothing renews by itself; a bank transfer is marked paid by an operator in the Console | `[billing]`, `[billing.sslcommerz]`, `[billing.stripe]` |
+| Late payment | A reminder 3 days before a trial or period ends; past due when it ends unpaid; suspended (sends `402`) 7 days later; a payment reinstates it at once | `billing.reminder_days`, `billing.grace_days` |
+| Plan changes | During a trial or while unpaid: at once. While paid: a dearer plan at once once the prorated difference is paid; anything else at the period's end | — |
+| Payments that do not match | An amount, currency or plan that does not match the invoice, or SSLCommerz's risk flag, puts the payment in review for an operator to accept or refund | The Console's Billing |
+| VAT | None unless set; added to every invoice and printed with the seller's BIN | `billing.vat_percent`, `billing.seller_*` |
 | Suspension | By an operator, with a reason; new messages answer `402`, reading keeps working | `tenant suspend` / `reinstate`, the Console |
 | Operators | Made at the CLI only, two-factor login required, the Console on its own host | `user operator grant` / `revoke`, `[console]` |
 | Sign in with Google | Not in v1 | — |
@@ -288,9 +298,8 @@ Taken, each a default an operator changes without a new release:
 
 1. **Pricing**: the plans, their limits and prices in BDT and USD; how long the trial runs and
    how many messages and numbers it allows.
-2. **Billing in Bangladesh**: SSLCommerz alone (it carries bKash and Nagad), or bKash's own
-   tokenized checkout as well for automatic renewal. Manual renewal each month is simpler to
-   start with.
+2. **Billing in Bangladesh**: SSLCommerz alone (it carries bKash and Nagad) is built, with manual
+   renewal; bKash's own tokenized checkout for automatic renewal remains open.
 3. **Sign in with Google**: at launch or later.
 4. **Pools in the App**: let a workspace move its numbers between pools, or keep pools an
    operator setting.

@@ -179,7 +179,10 @@ These routes need a login and are limited per address like the login itself.
 }
 ```
 
-`name` is the slug (the tenant's name in the CLI), `role` is the caller's.
+`name` is the slug (the tenant's name in the CLI), `role` is the caller's. With billing on,
+`billing` is the workspace's subscription, for a banner on every page:
+`{"status": "trialing", "trial_ends_at": "…", "paid_until": null}` (`null` for a workspace that
+is not billed).
 
 | Role | Can, in this API |
 |---|---|
@@ -199,7 +202,7 @@ A workspace the caller is not a member of answers `404`, whether it exists or no
 
 | | |
 |---|---|
-| `POST /app/v1/workspaces` | `{"name": "acme-ltd", "display_name": "Acme Ltd"}`: `201`, the caller is the owner, the plan is `app.workspace_plan`. Needs a verified address (`403 email_not_verified`). `name`: 1–63 of `[a-z0-9-]`, starting with a letter or digit (`422 invalid_name`), unique among all tenants (`409 name_taken`). A person owns at most `app.max_owned_workspaces` (3): `403 workspace_limit`. |
+| `POST /app/v1/workspaces` | `{"name": "acme-ltd", "display_name": "Acme Ltd"}`: `201`, the caller is the owner, the plan is `app.workspace_plan`. Needs a verified address (`403 email_not_verified`). `name`: 1–63 of `[a-z0-9-]`, starting with a letter or digit (`422 invalid_name`), unique among all tenants (`409 name_taken`). A person owns at most `app.max_owned_workspaces` (3): `403 workspace_limit`. With `[billing] enabled`, the workspace starts a trial of `billing.trial_days` (14) on that plan, in the same transaction ([Billing](#billing)). |
 | `GET /app/v1/workspaces` | `{"workspaces": [...]}`: every workspace the caller belongs to. |
 | `GET /app/v1/workspaces/{id}` | One workspace. |
 | `PATCH /app/v1/workspaces/{id}` | `{"display_name": "Acme Limited"}`. Admin. |
@@ -354,6 +357,99 @@ The delivery log (`GET …/webhook/deliveries`) lists every request to the endpo
 first: `id`, `event_id`, `type`, `message_id`, `attempt`, `replay`, `success`, `http_status`,
 `error`, `response_excerpt` (the first 256 bytes of the answer), `started_at`, `duration_ms`.
 
+## Billing
+
+Only with `[billing] enabled = true` ([operations.md](operations.md#billing)). A workspace made
+in the App while billing is on has a **subscription**; others (made with the CLI, or before
+billing) are not billed: their plan is the operator's, and the routes that change billing answer
+`409 not_billed`.
+
+Every route below is the owner's: another member gets `403 role`, a non-member `404`. Amounts
+are integers in the currency's minor unit (poisha, cents): `115000` is BDT 1,150.00. Times are
+RFC 3339.
+
+| Status | Means | Sends |
+|---|---|---|
+| `trialing` | The trial runs until `trial_ends_at`. | Yes |
+| `active` | Paid until `current_period_end`. | Yes |
+| `past_due` | A trial or period ended unpaid; `suspends_at` says when sending stops (`billing.grace_days` later). | Yes |
+| `suspended` | Unpaid past the grace period: `POST /v1/messages` answers `402 payment_required`; reading, paying and exporting still work. A payment makes it `active` at once. | No |
+| `cancelled` | Cancelled, and its period ended. Paying starts it again. | No |
+
+Nothing renews by itself: the owner pays each period through a hosted checkout (SSLCommerz in
+BDT, Stripe in USD) or by bank transfer. Paying during a trial or a paid period adds the next
+period after it; paying late starts a period at once. A reminder is e-mailed
+`billing.reminder_days` (3) before a trial or period ends, and e-mails go out when a payment is
+due, fails, is received (the receipt) and when sending is suspended: to the owner and the
+billing e-mail address.
+
+### `GET /app/v1/workspaces/{id}/billing`
+
+The billing page in one answer:
+
+```json
+{
+  "enabled": true,
+  "subscription": {
+    "status": "trialing", "plan": "default", "next_plan": null,
+    "currency": "BDT", "interval": "month",
+    "trial_ends_at": "2026-12-25T10:00:00Z",
+    "current_period_start": null, "current_period_end": null,
+    "cancel_at_period_end": false, "past_due_since": null,
+    "suspends_at": "2027-01-01T10:00:00Z", "status_changed_at": "2026-12-11T10:00:00Z"
+  },
+  "tenant_status": "active",
+  "plan": {"name": "default", "public": true, "max_sessions": 2, "…": "…", "prices": [
+    {"plan": "default", "currency": "BDT", "interval": "month", "amount": 100000}
+  ]},
+  "usage": {"…": "as GET …/usage"},
+  "plans": [{"name": "default", "current": true, "…": "…"}, {"name": "pro", "current": false, "…": "…"}],
+  "details": {"name": "Acme Ltd", "address": "…", "tax_id": "…", "email": null},
+  "due": {"plan": "default", "currency": "BDT", "interval": "month", "subtotal": 100000,
+          "vat": 15000, "total": 115000,
+          "period_start": "2026-12-25T10:00:00Z", "period_end": "2027-01-25T10:00:00Z"},
+  "vat_rate": 15.0,
+  "providers": [{"id": "sslcommerz", "currency": "BDT"}, {"id": "stripe", "currency": "USD"}],
+  "bank_transfer": "Account name, number, bank; reference: the invoice number",
+  "invoices": [],
+  "payments": []
+}
+```
+
+`plans` are the public plans and the workspace's own. `due` is what the next period costs as it
+would be invoiced now (`null` when the plan has no price in the workspace's currency and
+interval). `providers` are those configured; each takes one currency. `invoices` and `payments`
+are the latest 20.
+
+| | |
+|---|---|
+| `PUT …/billing/details` | `{"name", "address", "tax_id", "email", "currency"}`, each optional; `""` clears. Printed on invoices issued from now on. `name` one line, at most 200 characters; `address` 500; `tax_id` (BIN/VAT) 50 (`422 invalid_details`); `email`, an accounts address that also gets receipts (`422 invalid_email`); `currency` `BDT` or `USD` (`422 invalid_currency`): changing it voids the open invoices. Audited as `billing.details`. |
+| `POST …/billing/plan` | `{"plan": "pro", "interval": "month"}` (`interval` optional, `month` or `year`: `422 invalid_interval`). A plan that is not public: `422 unknown_plan`; without a price in the workspace's currency and that interval: `409 no_price`. Answers `{"change", "invoice"}`: `now` during a trial or while unpaid (the plan changes at once); `upgrade` while paid for a dearer plan (an invoice for the difference over the rest of the period, prorated, with VAT; the plan changes when it is paid); `at_period_end` for anything else while paid (`next_plan`); `none`. Audited as `billing.plan_change`. |
+| `POST …/billing/cancel` | `{"cancel": true}` ends the subscription with its trial or period (no reminders); `{"cancel": false}` keeps it. Only a trial or a paid period: `409 nothing_to_cancel`. Audited as `billing.cancel` or `billing.resume`. |
+| `POST …/billing/checkout` | `{"provider": "sslcommerz", "invoice_id": "…"}`: opens the provider's hosted checkout for an open invoice, or (without `invoice_id`) the next period's, issued now or the open one. `201 {"payment_id", "url", "invoice"}`: send the browser to `url`. `422 unknown_provider`; `409 provider_not_configured`; `404` (another workspace's invoice); `409 invoice_not_open`; `422 wrong_currency` (the provider takes the other currency: change it in the details); `409 nothing_to_pay`; `503 provider_unavailable` (the provider did not open the checkout; the payment is marked failed). Audited as `billing.checkout`. |
+| `POST …/billing/invoice` | The next period's invoice, issued now (or the open one): `{"invoice"}`, for paying by bank transfer with its number as the reference. An operator marks it paid. Audited as `billing.invoice` when issued. |
+| `GET …/billing/payments/{payment_id}` | One payment: `{"id", "invoice_id", "provider", "status", "amount", "currency", "refunded", "detail", "created_at", "paid_at"}`. `status`: `pending`, `paid`, `failed`, `cancelled`, or `review` (it arrived but did not match the invoice, or was flagged; an operator decides). The App asks for it after the provider sends the owner back. |
+| `GET …/billing/invoices` | `{"invoices": [...]}`, newest first. |
+| `GET …/billing/invoices/{invoice_id}` | One invoice: number (`INV-000042`), kind (`renewal` or `upgrade`), plan, currency, interval, period, subtotal, VAT rate and amount, total, status (`open`, `paid`, `void`), issued, due and paid at, seller and buyer. |
+| `GET …/billing/invoices/{invoice_id}/print` | The invoice (or, once paid, the receipt) as an HTML page to print or save as PDF from the browser. Its style and print button are `/app/v1/invoice.css` and `/app/v1/invoice.js`, files of their own for the App's Content-Security-Policy. |
+
+After a checkout the provider sends the browser back to
+`{app.url}/w/{id}/billing?payment={payment_id}`; the payment counts only once msgproxy has
+confirmed it with the provider itself (SSLCommerz's validation API, Stripe's signed webhook),
+whatever the browser says.
+
+### `GET /app/v1/pricing`
+
+No login. The public plans with their prices, for the pricing page (`/pricing` in the App):
+
+```json
+{"plans": [{"name": "default", "public": true, "messages_per_month": 10000, "max_sessions": 2,
+            "…": "…", "prices": [{"plan": "default", "currency": "BDT", "interval": "month", "amount": 100000}]}],
+ "trial_days": 14, "trial_plan": "default", "vat_rate": 15.0, "currencies": ["BDT", "USD"]}
+```
+
+`trial_days` and `trial_plan` are `null` while billing is off.
+
 ## Audit log
 
 Every change is recorded with the actor type `user` (the user's id and address): `user.signup`,
@@ -368,6 +464,15 @@ the CLI (`message.create`, `session.create`, `session.start`, `session.pairing_c
 `session.delete`, `key.create`, `key.revoke`, `webhook.set`, `webhook.rotate_secret`,
 `webhook.delete`, `event.replay`, `events.replay`), and two of their own: `webhook.test` and
 `messages.export`.
+
+Billing records, in the transaction of each change: by the owner `billing.details`,
+`billing.plan_change`, `billing.cancel`, `billing.resume`, `billing.checkout`,
+`billing.invoice`; by msgproxy itself (actor type `system`, component `billing`)
+`billing.trial_reminder`, `billing.renewal_reminder`, `billing.past_due`, `billing.suspended`,
+`billing.cancelled`, `billing.renewed` (a free plan's period), `billing.payment` (with the
+provider, amount and new period), `billing.payment_failed`, `billing.payment_cancelled` and
+`billing.payment_review`; by operators `billing.trial_extended`, `billing.refund` and
+`billing.payment` for a bank transfer or an accepted payment.
 
 What operators do about a workspace in the Console ([console-api.md](console-api.md)) shows in
 its log too, with the actor type `operator`: changes (`tenant.suspend`, `tenant.reinstate`,

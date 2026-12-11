@@ -46,6 +46,10 @@ services:
       MSGPROXY_DATABASE_URL: postgres://msgproxy:${POSTGRES_PASSWORD}@postgres:5432/msgproxy
       # Only for nodes added at runtime (`msgproxy node add`).
       MSGPROXY_SECRET_KEY: ${MSGPROXY_SECRET_KEY:-}
+      # Billing's provider secrets (docs/operations.md#billing); empty: taken from config.toml.
+      MSGPROXY_SSLCOMMERZ_STORE_PASSWORD: ${MSGPROXY_SSLCOMMERZ_STORE_PASSWORD:-}
+      MSGPROXY_STRIPE_SECRET_KEY: ${MSGPROXY_STRIPE_SECRET_KEY:-}
+      MSGPROXY_STRIPE_WEBHOOK_SECRET: ${MSGPROXY_STRIPE_WEBHOOK_SECRET:-}
     volumes:
       - ./config.toml:/etc/msgproxy/config.toml:ro
     ports:
