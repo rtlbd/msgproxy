@@ -117,5 +117,6 @@ read is recorded in the tenant's own log (`tenant.view_as`).
 A suspended tenant's `POST /v1/messages`, and the App's test sends, answer
 `402 payment_required` (`msgproxy_api_refusals_total{reason="suspended"}`). Everything else
 works: reading messages, numbers, events and usage, keys, webhooks, replays. Messages already
-queued are still sent. `tenants.status` is `active` or `suspended`; billing (phase 4) adds its
+queued are still sent, so a retry of one of them (its `Idempotency-Key`, or a duplicate within
+`limits.dedupe_window_secs`) gets its first answer, not `402`. `tenants.status` is `active` or `suspended`; billing (phase 4) adds its
 states.

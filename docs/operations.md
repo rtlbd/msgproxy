@@ -658,7 +658,8 @@ actions, reads as `console.read`, a look at a tenant's pages as `tenant.view_as`
 message text as `message.text_viewed` in that tenant's own log.
 
 **Suspending a tenant** (`$MP tenant suspend acme --reason "…"`, or the Console) refuses its
-new messages with `402 payment_required` until `$MP tenant reinstate acme`; reading, keys and
+new messages with `402 payment_required` (a retry of a message accepted before, with its
+`Idempotency-Key`, still gets its first answer: that message is sent) until `$MP tenant reinstate acme`; reading, keys and
 webhooks keep working and queued messages are still sent. `$MP tenant delete acme --confirm
 acme` deletes a suspended tenant with its keys, messages, events, members and audit records:
 the numbers it created are deleted on their nodes, those assigned to it are unassigned.

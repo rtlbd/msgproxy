@@ -497,6 +497,59 @@ async fn the_api_refuses_a_suspended_tenants_sends_with_402(db: PgPool) {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// A message accepted before the suspension is still sent: a client that retries it with its
+/// Idempotency-Key must be told so (the original answer), not `402`, or it would believe the
+/// message refused and send it again under another key.
+#[sqlx::test]
+async fn a_retry_of_a_message_accepted_before_the_suspension_gets_its_original_answer(db: PgPool) {
+    let h = console(db).await;
+    let (console, _, _) = operator(&h).await;
+    let body = json!({ "to": TO, "text": TEXT });
+    let key = [("idempotency-key", "order-1")];
+    let (status, first) = h
+        .call(
+            "POST",
+            "/v1/messages",
+            Some(&h.key),
+            &key,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let (status, _) = console
+        .post(
+            &h,
+            &format!("/console/v1/tenants/{}/suspend", h.tenant_id),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, again) = h
+        .call(
+            "POST",
+            "/v1/messages",
+            Some(&h.key),
+            &key,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["id"], first["id"]);
+    // A new message is still refused, and nothing new was stored.
+    let (status, _) = h
+        .call(
+            "POST",
+            "/v1/messages",
+            Some(&h.key),
+            &[("idempotency-key", "order-2")],
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(h.count("SELECT count(*) FROM messages").await, 1);
+}
+
 #[sqlx::test]
 async fn a_tenants_plan_is_changed_and_a_suspended_tenant_deleted(db: PgPool) {
     let h = console(db).await;

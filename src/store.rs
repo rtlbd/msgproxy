@@ -910,17 +910,6 @@ pub async fn accept_message(db: &PgPool, a: &Acceptance<'_>) -> sqlx::Result<Acc
     let m = a.message;
     let mut tx = db.begin().await?;
 
-    // A suspended tenant sends nothing. Read without a lock: a message racing the suspension
-    // by a moment is accepted, as it would have been a moment earlier.
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM tenants WHERE id = $1")
-        .bind(m.tenant_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if status.as_deref() == Some("suspended") {
-        tx.rollback().await?;
-        return Ok(Accepted::Suspended);
-    }
-
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO messages (id, tenant_id, api_key_id, idempotency_key, request_hash, \
                                recipient, body, pool, requested_session_id, status, \
@@ -987,6 +976,20 @@ pub async fn accept_message(db: &PgPool, a: &Acceptance<'_>) -> sqlx::Result<Acc
             .await?;
             return Ok(Accepted::Duplicate(existing));
         }
+    }
+
+    // A suspended tenant sends nothing new. Checked only now: a retry of a message accepted
+    // before the suspension (its Idempotency-Key, or a duplicate) is answered as it was, since
+    // that message is still sent; a `402` would tell the client it was refused. The insert
+    // above holds a key-share lock on the tenant, which `lock_tenant_status` waits for, so no
+    // message is accepted after a suspension commits.
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM tenants WHERE id = $1")
+        .bind(m.tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if status.as_deref() == Some("suspended") {
+        tx.rollback().await?;
+        return Ok(Accepted::Suspended);
     }
 
     // Both counters in one statement, always in the same order: this row lock also makes the
