@@ -514,6 +514,29 @@ async fn step_one(
     Ok(true)
 }
 
+/// The reasons billing gives the tenant's suspension start with this, and only such a
+/// suspension is lifted by billing: an operator may have reinstated the tenant and suspended it
+/// again for a reason of their own since.
+pub const SUSPENSION_REASON_PREFIX: &str = "billing: ";
+
+/// Lifts the tenant's suspension if billing made it (its reason is billing's), never an
+/// operator's own.
+pub async fn lift_suspension(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    let (status, reason) = store::tenant_standing(&mut *conn, tenant_id).await?;
+    if status == "suspended"
+        && reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(SUSPENSION_REASON_PREFIX))
+    {
+        store::set_tenant_status(&mut *conn, tenant_id, "active", None, now).await?;
+    }
+    Ok(())
+}
+
 /// The tenant is suspended by billing unless it already is (by an operator): `true` when
 /// billing did it, and so lifts it on payment.
 async fn suspend_tenant(
@@ -830,9 +853,7 @@ pub async fn apply_payment(
             u.next_plan_at = None;
         }
         if s.suspended_tenant {
-            if store::tenant_status(&mut *conn, s.tenant_id).await? == "suspended" {
-                store::set_tenant_status(&mut *conn, s.tenant_id, "active", None, now).await?;
-            }
+            lift_suspension(&mut *conn, s.tenant_id, now).await?;
             u.suspended_tenant = false;
         }
         (start, end)

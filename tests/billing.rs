@@ -1889,3 +1889,32 @@ async fn the_periodic_check_is_not_held_up_by_subscriptions_with_nothing_to_do(d
     billing::tick(&h.state, at).await.unwrap();
     assert_eq!(subscription(&h, id).await.0, "past_due");
 }
+
+#[sqlx::test]
+async fn a_payment_does_not_lift_a_suspension_an_operator_made_after_reinstating(db: PgPool) {
+    let Billing { h, .. } = billing_harness(db, "").await;
+    let (browser, id) = owner(&h).await;
+    let t0 = OffsetDateTime::now_utc();
+    billing::tick(&h.state, t0 + time::Duration::days(15))
+        .await
+        .unwrap();
+    billing::tick(&h.state, t0 + time::Duration::days(23))
+        .await
+        .unwrap();
+    assert_eq!(tenant(&h, id).await.0, "suspended");
+    // The operator reinstates it, then suspends it for a reason of their own.
+    let actor = cli();
+    ops::set_tenant_suspended(&h.state.db, Who::cli(&actor), id, false, None)
+        .await
+        .unwrap();
+    ops::set_tenant_suspended(&h.state.db, Who::cli(&actor), id, true, Some("abuse"))
+        .await
+        .unwrap();
+    pay_by_bank(&h, &browser, id, "TRX-1").await;
+    assert_eq!(subscription(&h, id).await.0, "active");
+    assert_eq!(
+        tenant(&h, id).await.0,
+        "suspended",
+        "the operator's own suspension stays"
+    );
+}

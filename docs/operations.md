@@ -742,7 +742,9 @@ offered.
   one msgproxy opened for the payment, paid, with the invoice's amount and currency.
 - A callback seen before changes nothing (`payment_events`, written in the same transaction as
   the payment). Applying a payment, the invoice and the subscription's new period (and lifting a
-  suspension that billing made, never an operator's) is one transaction.
+  suspension that billing made, never an operator's) is one transaction. Billing's suspensions
+  carry a reason starting `billing: `; one an operator made (with their own reason) stays, even
+  on a tenant billing had suspended before and the operator had reinstated.
 - What does not match (amount, currency, a plan that no longer exists, an invoice voided
   meanwhile, SSLCommerz's risk flag) is not applied: the payment waits in **review**. In the
   Console, Billing, filter Payments by "Needs review": accept it (it then pays its invoice), or

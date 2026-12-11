@@ -5188,6 +5188,18 @@ pub async fn billing_recipients(
     .await
 }
 
+/// The tenant's standing and its reason, without locking (the subscription's lock covers
+/// changes).
+pub async fn tenant_standing(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+) -> sqlx::Result<(String, Option<String>)> {
+    sqlx::query_as("SELECT status, status_reason FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .fetch_one(db)
+        .await
+}
+
 /// The tenant's standing, without locking (the subscription's lock covers changes).
 pub async fn tenant_status(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Result<String> {
     sqlx::query_scalar("SELECT status FROM tenants WHERE id = $1")

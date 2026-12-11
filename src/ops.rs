@@ -1425,9 +1425,7 @@ pub async fn extend_trial(
     u.past_due_since = None;
     u.reminded_for = None;
     if s.suspended_tenant {
-        if store::tenant_status(&mut *tx, tenant_id).await? == "suspended" {
-            store::set_tenant_status(&mut *tx, tenant_id, "active", None, now).await?;
-        }
+        crate::billing::lift_suspension(&mut tx, tenant_id, now).await?;
         u.suspended_tenant = false;
     }
     store::update_subscription(&mut *tx, tenant_id, &u, now).await?;
