@@ -129,6 +129,14 @@ per_poll = 5
 # smtp_url = "smtps://user:password@smtp.example.com"   # or MSGPROXY_SMTP_URL
 # log_only = false                       # true: log e-mails instead of sending (development)
 
+# The operator Console (/console/v1): every tenant, node, number and message, for operators.
+# Needs [app]. Operators are made with `msgproxy user operator grant EMAIL` and must have
+# two-factor login on. docs/console-api.md, docs/operations.md "The Console".
+# [console]
+# enabled = true
+# url = "https://console.example.com"    # where operators open it (no path); default: app.url
+# session_hours = 12                     # how long a Console login lasts (1–720)
+
 # One block per wa-gateway node. REQUIRED to send anything.
 [[nodes]]
 name = "node-1"                          # stable id; sessions are keyed by it

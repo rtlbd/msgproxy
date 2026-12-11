@@ -5,13 +5,18 @@ into a self-service product. A customer signs up, links a WhatsApp number, gets 
 pays, without the operator doing anything. The operator runs the whole service from a console
 instead of `docker compose exec … msgproxy …`.
 
-Status: phases 1 and 2 are built. Phase 1: accounts, logins with optional two-factor login,
+Status: phases 1, 2 and 3 are built. Phase 1: accounts, logins with optional two-factor login,
 workspaces, members and invitations. Phase 2: each workspace's overview, numbers with QR and
 pairing-code linking, the message log with each message's page and CSV export, inbound
 messages, test messages, API keys, the webhook endpoint with its delivery log and replay, usage
 and the audit log ([app-api.md](app-api.md#workspace-pages)), with the App's pages for all of it
-in `web/` ([operations.md](operations.md#the-app-web)). Phase 3 (the Console) comes next. The
-decisions taken so far, as defaults an operator can change, are [at the end](#decisions).
+in `web/` ([operations.md](operations.md#the-app-web)). Phase 3: the operator Console
+([console-api.md](console-api.md), [operations.md](operations.md#the-console)): operators made
+at the CLI with two-factor login required, the overview, tenants (plan, suspend, reinstate,
+delete), plans, nodes, numbers, messages with an audited text reveal, failing webhooks with
+replay, the whole audit log, operators, and "view as tenant"; the CLI's logic is shared with it
+(`src/ops.rs`). Billing (phase 4) comes next. The decisions taken so far, as defaults an operator
+can change, are [at the end](#decisions).
 
 ## Two applications, one backend
 
@@ -242,8 +247,8 @@ with retries, like tenant webhooks.
 |---|---|
 | Stack | TypeScript, React, Vite, React Router; Tailwind CSS with the App's own small components (`web/src/ui`), no component library; TanStack Query for the API |
 | Build | Static files, served by the existing nginx ([`nginx/app.conf`](../nginx/app.conf)); no Node server in production |
-| Where it lives | `web/` in this repository, one package: `web/src/app` (the App), `web/src/ui` (shared components), `web/src/api` (the `/app/v1` client); the Console becomes a second entry of the same build. Built and checked in CI (`web` job) next to the Rust checks |
-| Look | Bottle green and paddy-field grey-green, jute yellow for focus and the one thing that matters on a page, brick for what breaks; Bricolage Grotesque for headings, Hind Siliguri for text (it has Bangla, for when the UI is translated). The sign-in pages show a message's statuses, `queued` to `read`. |
+| Where it lives | `web/` in this repository, one package: `web/src/app` (the App), `web/src/ui` (shared components), `web/src/api` (the `/app/v1` client); `web/src/console` (the Console, a second page of the same build: `console.html`, on its own host). Built and checked in CI (`web` job) next to the Rust checks |
+| Look | Bottle green and paddy-field grey-green, jute yellow for focus and the one thing that matters on a page, brick for what breaks; Bricolage Grotesque for headings, Hind Siliguri for text (it has Bangla, for when the UI is translated). The sign-in pages show a message's statuses, `queued` to `read`. The Console has the same parts in a night frame lit in jute, and "view as tenant" sits under a striped read-only band, so nobody takes one for the other. |
 | Accessibility | Every control reachable by keyboard with a visible focus ring; errors announced (`role="alert"`) and tied to their field; animations off with `prefers-reduced-motion`; works from 320 px wide |
 | Live data | Polling every few seconds where it matters (QR linking, a number's status, the overview); server-sent events later if polling proves too heavy |
 | Responsive | Works on a phone, since many customers will open it there |
@@ -254,7 +259,7 @@ with retries, like tenant webhooks.
 |---|---|---|
 | **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell. **Built** ([app-api.md](app-api.md), `web/`). | An SMTP provider |
 | **2. App core** | Overview, numbers with QR linking, messages log and detail, test send, API keys, webhooks and replay, usage, audit. **Built**, with the daily stats rollup (moved here from phase 5: the overview's chart needs it). | Phase 1 |
-| **3. Console** | Every CLI action as a page, overview, view as tenant | Phase 1 |
+| **3. Console** | Every CLI action as a page, overview, view as tenant. **Built** ([console-api.md](console-api.md), `web/console.html`), with `tenants.status` (suspended tenants answer `402`). Prices, trials and billing states wait for phase 4; the Console's message list needs a tenant (or a message id), so it reads `messages` through the tenant's index. | Phase 1 |
 | **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page | Phase 2; merchant accounts |
 | **5. Data** | Retention, the workspace export, workspace deletion | Phase 2 |
 | **Launch** | Landing page, terms of service and acceptable-use policy (opt-in only, no spam), privacy policy, status page | All of the above |
@@ -267,9 +272,11 @@ Taken, each a default an operator changes without a new release:
 
 | Decision | Default | Where it is changed |
 |---|---|---|
-| Prices | None in the code: plans have limits, prices come with phase 4 as plan data | `plan set` |
-| Trial | 14 days on `app.workspace_plan` (phase 4 enforces the end) | `app.workspace_plan`, the plan's limits |
-| Renewal | Manual each period through SSLCommerz or Stripe (phase 4) | Configuration of phase 4 |
+| Prices | None in the code: plans have limits; prices come with phase 4 as plan data the operator sets (price per currency and interval) | `plan set`, the Console's Plans |
+| Trial | 14 days on `app.workspace_plan`, the number of days a setting (phase 4 enforces the end; the Console extends a trial only where one exists) | `app.workspace_plan`, the plan's limits |
+| Renewal | Manual each period through SSLCommerz or Stripe (phase 4); a bank transfer is marked paid by an operator in the Console | Configuration of phase 4 |
+| Suspension | By an operator, with a reason; new messages answer `402`, reading keeps working | `tenant suspend` / `reinstate`, the Console |
+| Operators | Made at the CLI only, two-factor login required, the Console on its own host | `user operator grant` / `revoke`, `[console]` |
 | Sign in with Google | Not in v1 | — |
 | Pools in the App | Read-only: shown, set by the operator (`session assign`) | — |
 | Who may add numbers | Every plan, as many as its `max_sessions` (0: none) | `plan set --max-sessions` |

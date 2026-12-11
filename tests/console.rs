@@ -340,6 +340,32 @@ async fn the_overview_operators_and_audit_log_are_read_and_reads_are_recorded(db
     assert!(paths.contains(&"/console/v1/operators"), "{paths:?}");
     recorded(&h, "console.read", None).await;
 
+    // Records of a tenant name it.
+    let (_, page) = console
+        .get(
+            &h,
+            &format!("/console/v1/audit-logs?tenant={}&reads=true", h.tenant_id),
+        )
+        .await;
+    assert_eq!(page["records"], json!([]));
+    console
+        .post(
+            &h,
+            &format!("/console/v1/tenants/{}/suspend", h.tenant_id),
+            json!({}),
+        )
+        .await;
+    let (_, page) = console
+        .get(
+            &h,
+            &format!("/console/v1/audit-logs?tenant={}", h.tenant_id),
+        )
+        .await;
+    assert_eq!(page["records"][0]["action"], "tenant.suspend");
+    assert_eq!(page["records"][0]["tenant_id"], h.tenant_id.to_string());
+    assert_eq!(page["records"][0]["tenant_name"], "acme");
+    assert_eq!(page["records"][0]["actor"]["type"], "operator");
+
     let (status, body) = console
         .get(&h, "/console/v1/audit-logs?actor_type=robot")
         .await;

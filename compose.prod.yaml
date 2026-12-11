@@ -75,6 +75,9 @@ services:
       # nginx/app.conf, build it (cd web && npm ci && npm run build), then uncomment:
       # - ./nginx/app.conf:/etc/nginx/conf.d/msgproxy-app.conf:ro
       # - ./web/dist:/usr/share/nginx/msgproxy-app:ro
+      # The operator Console (docs/operations.md, "The Console"), built with the App: set its
+      # host in nginx/console.conf, then uncomment (with the web/dist line above):
+      # - ./nginx/console.conf:/etc/nginx/conf.d/msgproxy-console.conf:ro
     tmpfs:
       - /tmp                          # pid file and temporary files of nginx
     read_only: true

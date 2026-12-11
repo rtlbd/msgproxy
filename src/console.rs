@@ -1236,23 +1236,30 @@ async fn audit_logs(
         actor_id: q.actor_id.filter(|a| !a.is_empty()),
         hide_reads: !q.reads,
     };
-    let mut page = api::audit_page(&state, filter, q.limit).await?;
+    let limit = api::page_limit(q.limit)?;
+    let rows = store::list_audit(&state.db, &filter, limit).await?;
+    let next_before = (i64::try_from(rows.len()).ok() == Some(limit))
+        .then(|| rows.last().map(|r| r.id))
+        .flatten();
     // Records name tenants by id; the Console shows their names.
     let names: std::collections::HashMap<Uuid, String> = store::list_tenants(&state.db)
         .await?
         .into_iter()
         .map(|t| (t.id, t.name))
         .collect();
-    if let Some(records) = page["records"].as_array_mut() {
-        for r in records {
-            let name = r["tenant_id"]
-                .as_str()
-                .and_then(|id| id.parse::<Uuid>().ok())
-                .and_then(|id| names.get(&id).cloned());
-            r["tenant_name"] = json!(name);
-        }
-    }
-    Ok(Json(page))
+    let records: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let tenant_id = row.tenant_id;
+            let mut v = serde_json::to_value(api::AuditResponse::from(row)).unwrap_or_default();
+            v["tenant_id"] = json!(tenant_id);
+            v["tenant_name"] = json!(tenant_id.and_then(|id| names.get(&id).cloned()));
+            v
+        })
+        .collect();
+    Ok(Json(
+        json!({ "records": records, "next_before": next_before }),
+    ))
 }
 
 // ---- operators ----------------------------------------------------------------------------------

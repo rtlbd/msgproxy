@@ -328,7 +328,9 @@ spreadsheet would take for a formula starts with `'`. Every export is recorded
 and goes the same way: the same checks, the plan's rate limit, quotas and queue cap, the same
 answers (`202`, or `200` with `Idempotent-Replayed: true`), and the same delivery. The
 message counts as any other. It is recorded as `message.create` with the person as the actor;
-the message has no API key (`queued_by` is `dashboard`).
+the message has no API key (`queued_by` is `dashboard`). A suspended workspace's test sends answer
+`402 payment_required`, as its API calls do ([console-api.md](console-api.md#suspended-tenants));
+its pages still read.
 
 ### Inbound messages
 
@@ -366,3 +368,8 @@ the CLI (`message.create`, `session.create`, `session.start`, `session.pairing_c
 `session.delete`, `key.create`, `key.revoke`, `webhook.set`, `webhook.rotate_secret`,
 `webhook.delete`, `event.replay`, `events.replay`), and two of their own: `webhook.test` and
 `messages.export`.
+
+What operators do about a workspace in the Console ([console-api.md](console-api.md)) shows in
+its log too, with the actor type `operator`: changes (`tenant.suspend`, `tenant.reinstate`,
+`tenant.set_plan`, `session.assign`, replays), each look at its pages through "view as tenant"
+(`tenant.view_as`), and each message text an operator opened (`message.text_viewed`).

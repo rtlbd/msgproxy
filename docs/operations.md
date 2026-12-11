@@ -346,6 +346,10 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `from` | none | The sender, e.g. `msgproxy <no-reply@example.com>` |
 | `smtp_url` | none | `smtps://user:password@host:465` (TLS) or `smtp://user:password@host:587?tls=required` (STARTTLS). `MSGPROXY_SMTP_URL` overrides it. |
 | `log_only` | `false` | Write e-mails to the log instead of sending them (development; bodies at `debug` level) |
+| **`[console]`** | | the operator Console ([below](#the-console)) |
+| `enabled` | `false` | `/console/v1` exists only when true; needs `app.enabled` |
+| `url` | `app.url` | Where operators open the Console, `http(s)://host[:port]`, no path. A change from another origin is refused. |
+| `session_hours` | `12` | How long a Console login lasts (1–720) |
 
 Logging: `MSGPROXY_LOG` (an `EnvFilter`, default `info`, e.g. `msgproxy=debug,info`) and
 `MSGPROXY_LOG_FORMAT=json` (the image's default). Logs go to stderr. Secrets are never logged
@@ -606,6 +610,9 @@ message for. `npm run licenses` is the npm side of `deny.toml`: what the built A
 be permissive (the fonts are OFL-1.1); build tools may also be MPL-2.0 (lightningcss, which Vite
 needs) since none of them reach `dist/`.
 
+The build has a second page, the operator Console (`console.html`, at `/console/` in
+development): see [The Console](#the-console).
+
 **Deploy.** `npm run build` writes `web/dist`. Serve it with the API on one origin:
 [`nginx/app.conf`](../nginx/app.conf) serves the files on the App's host, sends `/app/v1/` to
 msgproxy, answers every other path with `index.html` (the e-mailed links are
@@ -620,6 +627,50 @@ With Compose:
    `docker compose -f compose.prod.yaml up -d`.
 
 A new build of the App is a new `web/dist`; nginx serves it at once, without a restart.
+
+## The Console
+
+The operator Console ([console-api.md](console-api.md)) does from a browser what the CLI does:
+tenants (plan, suspend, reinstate, delete), plans, nodes, numbers, every tenant's messages,
+failing webhooks with replay, the whole audit log, and "view as tenant" (the App, read-only).
+It is off until configured:
+
+```toml
+[console]
+enabled = true                          # needs [app] enabled
+url = "https://console.example.com"     # default: app.url
+```
+
+**Operators** are App accounts with the operator flag, given at the CLI only:
+
+```bash
+$MP user list                              # every account: verified, two-factor, operator
+$MP user operator grant ops@example.com    # warns when their two-factor login is off
+$MP user operator revoke ops@example.com   # their Console logins end at once
+$MP user disable ops@example.com           # no login at all, every login ends; `enable` undoes it
+```
+
+An operator must turn on two-factor login in the App (Account, Two-factor login) before the
+Console lets them in, so `secret_key` is needed. Everything that is not a logged-in operator
+gets `404` from the Console's routes: it does not show that it is there. Every call is in the
+audit log as the operator (actor `operator`, with the user's id): changes under the CLI's
+actions, reads as `console.read`, a look at a tenant's pages as `tenant.view_as` and an opened
+message text as `message.text_viewed` in that tenant's own log.
+
+**Suspending a tenant** (`$MP tenant suspend acme --reason "…"`, or the Console) refuses its
+new messages with `402 payment_required` until `$MP tenant reinstate acme`; reading, keys and
+webhooks keep working and queued messages are still sent. `$MP tenant delete acme --confirm
+acme` deletes a suspended tenant with its keys, messages, events, members and audit records:
+the numbers it created are deleted on their nodes, those assigned to it are unassigned.
+
+**Deploy.** The Console is built with the App (`web/dist/console.html`, see [The App](#the-app-web)).
+Serve it on its own host, behind Cloudflare Access or an IP allowlist on top of its own login:
+[`nginx/console.conf`](../nginx/console.conf) serves the Console's page for every path, sends
+`/console/v1/` to msgproxy, and nothing of the App's API. Its login cookie is sent to
+`/console` on that host only. Set its host in `server_name` and `[console] url` (the
+certificate in `./certs` must cover it), and uncomment its line in `compose.prod.yaml` next to
+the App's. In development the Vite server serves both: the Console is at
+`http://localhost:5173/console/` (with `console.url` left out, it shares `app.url`).
 
 ## Metrics
 
@@ -643,7 +694,7 @@ reports the same value: use `max` (or one instance).
 | Metric | Type | |
 |---|---|---|
 | `msgproxy_messages_accepted_total` | counter | Messages accepted (`202`) |
-| `msgproxy_api_refusals_total{reason}` | counter | `429`s: `rate_limited`, `quota_exceeded`, `queue_full` |
+| `msgproxy_api_refusals_total{reason}` | counter | `429`s: `rate_limited`, `quota_exceeded`, `queue_full`; `402`: `suspended` |
 | `msgproxy_send_attempts_total{node,outcome}` | counter | Sends to a node: `sent`, `not_sent`, `rejected`, `ambiguous`, `unknown` |
 | `msgproxy_send_duration_seconds{node}` | histogram | How long a node took to answer a send |
 | `msgproxy_messages_ended_total{status}` | counter | Messages that left the queue: `sent`, `failed`, `unknown` |

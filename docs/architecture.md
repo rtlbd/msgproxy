@@ -51,6 +51,13 @@ are in the database. Only the request-rate buckets are per instance.
 | `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
 | `session_provisions` | One row per session creation in flight, written before the node is asked; `abandoned_at` marks one nobody will finish. |
 
+`users.operator_since` marks an operator (set by `user operator grant`, the Console's only way
+in); `user_sessions.console` tells a Console login from an App login, so neither opens the
+other. `tenants.status` is `active` or `suspended` (with `status_changed_at` and
+`status_reason`): a suspended tenant's new messages are refused (`402`), checked in the
+transaction that accepts a message. `message_attempts` is read by `started_at` for the
+Console's sends per minute.
+
 `nodes` also defines the nodes added at runtime (`managed`, `provider`, `base_url`, the sealed
 key and secret, `timeout_secs`, `max_sessions`, and for a Cloud API account `account_id`,
 `api_version` and the sealed verify token) and holds `enabled` for every node. `messages.template`
@@ -665,12 +672,14 @@ addresses:
 | Actor | Recorded |
 |---|---|
 | `api_key` (a client) | Every request that changes something: `message.create`, `webhook.set`, `webhook.rotate_secret`, `webhook.delete`, `event.replay`, `events.replay`. With the key's id and prefix, the client address and the request id. |
-| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.circuit_reset`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
+| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `tenant.suspend`, `tenant.reinstate`, `tenant.delete`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.add`, `node.update`, `node.remove`, `node.enable`, `node.disable`, `node.circuit_reset`, `user.operator_grant`, `user.operator_revoke`, `user.disable`, `user.enable`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
+| `operator` (the Console) | The same actions as the CLI, through the same code (`src/ops.rs`), with the user's id and address; also `operator.login`, `console.read` (every read, with its path), `tenant.view_as` and `message.text_viewed` (in the tenant's log) ([console-api.md](console-api.md#audit)). |
 | `system` (msgproxy) | `node.circuit_opened`, `node.circuit_closed`, `session.recovery_*`, `session.recovered`. |
 
 An API or CLI record is written in the transaction that makes the change: there is no change
 without its record, and no record of a change that was rolled back. Refused requests and reads
-are not recorded (they are in the logs). Message text, API keys and secrets are never written;
+are not recorded (they are in the logs), except the Console's: an operator's reads are recorded
+before they are answered. Message text, API keys and secrets are never written;
 the recipient number is. Of a webhook URL only the origin is kept (a path or query may carry a
 token), and a node's address never appears in a record a tenant can read: failures are
 summarised (`could not connect to the node`).
@@ -680,7 +689,8 @@ entry that many places from the right of `X-Forwarded-For`. Anything further lef
 by the client and is not believed.
 
 Tenants read their own records (`GET /v1/audit-logs`); records that belong to no tenant
-(plans, nodes) are for operators (`msgproxy audit list`). Records older than
+(plans, nodes) are for operators (`msgproxy audit list`, the Console's audit page). Deleting a
+tenant deletes its records; the `tenant.delete` record itself belongs to no tenant. Records older than
 `audit.retention_days` are deleted.
 
 ## Graceful shutdown
