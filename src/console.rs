@@ -55,7 +55,16 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             accounts::limit_by_address,
-        ));
+        ))
+        // The printable invoice's stylesheet and script: no secret in them.
+        .route(
+            "/console/v1/invoice.css",
+            get(crate::app_billing::invoice_css),
+        )
+        .route(
+            "/console/v1/invoice.js",
+            get(crate::app_billing::invoice_js),
+        );
     let view = "/console/v1/view/{id}";
     let private = Router::new()
         .route("/console/v1/me", get(me))
@@ -100,6 +109,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/console/v1/webhooks", get(troubled_webhooks))
         .route("/console/v1/audit-logs", get(audit_logs))
         .route("/console/v1/operators", get(operators))
+        // Billing (phase 4).
+        .merge(crate::console_billing::routes())
         // View as tenant: the App's pages a viewer reads, read-only.
         .route(view, get(app_api::get_workspace))
         .route(&format!("{view}/members"), get(app_api::list_members))
@@ -125,7 +136,7 @@ fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
     q.map(|Query(q)| q).map_err(|e| bad_query(&e))
 }
 
-fn tenant_path(path: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, ApiError> {
+pub(crate) fn tenant_path(path: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, ApiError> {
     path.map(|Path(id)| id)
         .map_err(|_| ApiError::NotFound(NO_TENANT))
 }
@@ -136,14 +147,14 @@ fn name_path(path: Result<Path<String>, PathRejection>) -> Result<String, ApiErr
 }
 
 /// The operator and the request, for the audit records of a change.
-struct Operator {
+pub(crate) struct Operator {
     actor: Actor,
     ip: Option<String>,
     request_id: String,
 }
 
 impl Operator {
-    fn new(user: &User, ctx: &RequestContext) -> Self {
+    pub(crate) fn new(user: &User, ctx: &RequestContext) -> Self {
         Self {
             actor: user.actor(),
             ip: ctx.ip_text(),
@@ -151,7 +162,7 @@ impl Operator {
         }
     }
 
-    fn who(&self) -> Who<'_> {
+    pub(crate) fn who(&self) -> Who<'_> {
         Who {
             actor: &self.actor,
             ip: self.ip.as_deref(),
@@ -161,7 +172,10 @@ impl Operator {
 }
 
 /// The tenant's id if it exists.
-async fn existing_tenant(state: &AppState, id: Uuid) -> Result<store::TenantSummary, ApiError> {
+pub(crate) async fn existing_tenant(
+    state: &AppState,
+    id: Uuid,
+) -> Result<store::TenantSummary, ApiError> {
     let now = OffsetDateTime::now_utc();
     store::tenant_summaries(
         &state.db,
@@ -383,6 +397,9 @@ struct TenantView {
     status_changed_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+    /// The subscription's status (`trialing`, `active`, `past_due`, `suspended`,
+    /// `cancelled`); `null` when the tenant is not billed.
+    billing_status: Option<String>,
     messages_today: i64,
     messages_month: i64,
     numbers: i64,
@@ -402,6 +419,7 @@ impl From<store::TenantSummary> for TenantView {
             status_reason: t.status_reason,
             status_changed_at: t.status_changed_at,
             created_at: t.created_at,
+            billing_status: t.billing_status,
             messages_today: t.messages_today,
             messages_month: t.messages_month,
             numbers: t.numbers,
@@ -489,6 +507,7 @@ async fn get_tenant(
         Some(TENANT_AUDIT),
     )
     .await?;
+    let (trial, billing) = crate::console_billing::tenant_billing(&state, id).await?;
     Ok(Json(json!({
         "tenant": TenantView::from(tenant),
         "usage": usage,
@@ -498,8 +517,8 @@ async fn get_tenant(
         "messages": messages,
         "webhook": webhook,
         "audit": audit["records"],
-        // Trials come with billing (phase 4): nothing to extend yet.
-        "trial": null,
+        "trial": trial,
+        "billing": billing,
     })))
 }
 
@@ -642,10 +661,23 @@ struct PlanView {
     max_queued: Option<i64>,
     max_sessions: Option<i32>,
     tenants: i64,
+    public: bool,
+    prices: Vec<store::PriceRow>,
 }
 
-fn plan_view(p: store::PlanRow, tenants: i64) -> PlanView {
+fn plan_view(
+    p: store::PlanRow,
+    tenants: i64,
+    public: bool,
+    prices: &[store::PriceRow],
+) -> PlanView {
     PlanView {
+        public,
+        prices: prices
+            .iter()
+            .filter(|x| x.plan == p.name)
+            .cloned()
+            .collect(),
         name: p.name,
         requests_per_minute: p.requests_per_minute,
         burst: p.burst,
@@ -659,9 +691,12 @@ fn plan_view(p: store::PlanRow, tenants: i64) -> PlanView {
 
 async fn list_plans(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let mut plans = Vec::new();
+    let public = store::public_plan_names(&state.db).await?;
+    let prices = store::plan_prices(&state.db, None).await?;
     for p in store::list_plans(&state.db).await? {
         let tenants = store::plan_tenant_count(&state.db, &p.name).await?;
-        plans.push(plan_view(p, tenants));
+        let is_public = public.contains(&p.name);
+        plans.push(plan_view(p, tenants, is_public, &prices));
     }
     Ok(Json(json!({ "plans": plans })))
 }
@@ -688,6 +723,21 @@ pub struct PlanBody {
     pub max_queued: Option<Option<i64>>,
     #[serde(default, deserialize_with = "limit_field")]
     pub max_sessions: Option<Option<i64>>,
+    /// Offered on the pricing page; absent keeps it.
+    #[serde(default)]
+    pub public: Option<bool>,
+    /// Prices to set (`amount` in the currency's minor unit) or remove (`amount` null); the
+    /// others stay.
+    #[serde(default)]
+    pub prices: Vec<PriceBody>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceBody {
+    pub currency: String,
+    pub interval: String,
+    pub amount: Option<i64>,
 }
 
 impl PlanBody {
@@ -707,6 +757,16 @@ impl PlanBody {
             messages_per_month: arg("messages_per_month", self.messages_per_month)?,
             max_queued: arg("max_queued", self.max_queued)?,
             max_sessions: arg("max_sessions", self.max_sessions)?,
+            public: self.public,
+            prices: self
+                .prices
+                .iter()
+                .map(|p| ops::PriceChange {
+                    currency: p.currency.clone(),
+                    cycle: p.interval.clone(),
+                    amount: p.amount,
+                })
+                .collect(),
         })
     }
 }
@@ -724,12 +784,15 @@ async fn set_plan(
     let op = Operator::new(&user, &ctx);
     let (plan, created) = ops::set_plan(&state.db, op.who(), &name, &change).await?;
     let tenants = store::plan_tenant_count(&state.db, &name).await?;
+    let public = store::plan_public(&state.db, &name).await?.unwrap_or(false);
+    let prices = store::plan_prices(&state.db, Some(&name)).await?;
+    let plan = plan_view(plan, tenants, public, &prices);
     let status = if created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(plan_view(plan, tenants))).into_response())
+    Ok((status, Json(plan)).into_response())
 }
 
 async fn delete_plan(

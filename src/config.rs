@@ -49,6 +49,8 @@ pub struct Config {
     pub email: EmailConfig,
     #[serde(default)]
     pub stats: StatsConfig,
+    #[serde(default)]
+    pub billing: BillingConfig,
     /// The URL nodes reach msgproxy at, e.g. `https://msgproxy.internal` (no path). When set,
     /// msgproxy registers its webhook on every session a tenant uses.
     #[serde(default)]
@@ -497,6 +499,188 @@ impl Default for StatsConfig {
     }
 }
 
+/// Billing (phase 4, `docs/operations.md#billing`): trials, the subscription's states, and
+/// the payment providers. Prices are not here: they are plan data the operator sets.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BillingConfig {
+    /// Workspaces made in the App get a subscription (and a trial), and are billed.
+    pub enabled: bool,
+    /// Days of the trial a new workspace starts with, on `app.workspace_plan`. 0: none, the
+    /// first payment is due at once.
+    pub trial_days: i64,
+    /// Days a payment may be late before the workspace is suspended (sends refused).
+    pub grace_days: i64,
+    /// Days before a trial or a paid period ends that a reminder is e-mailed.
+    pub reminder_days: i64,
+    /// How often the subscriptions are checked, in seconds.
+    pub interval_secs: u64,
+    /// The currency of a new workspace (`BDT` or `USD`); the owner can change it.
+    pub currency: String,
+    /// VAT added to every invoice, in percent (15 for 15 %). 0: none.
+    pub vat_percent: f64,
+    /// The seller printed on invoices: name, address and BIN/VAT number.
+    pub seller_name: Option<String>,
+    pub seller_address: Option<String>,
+    pub seller_tax_id: Option<String>,
+    /// Shown in the App to those who pay by bank transfer (account name, number, bank, the
+    /// reference to use). An operator marks such an invoice paid in the Console.
+    pub bank_transfer: Option<String>,
+    /// Where the providers send their callbacks and people back from a checkout, e.g.
+    /// `https://app.example.com` (no path). Default: `app.url`.
+    pub callback_url: Option<String>,
+    pub sslcommerz: Option<SslcommerzConfig>,
+    pub stripe: Option<StripeConfig>,
+}
+
+impl Default for BillingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trial_days: 14,
+            grace_days: 7,
+            reminder_days: 3,
+            interval_secs: 60,
+            currency: "BDT".to_owned(),
+            vat_percent: 0.0,
+            seller_name: None,
+            seller_address: None,
+            seller_tax_id: None,
+            bank_transfer: None,
+            callback_url: None,
+            sslcommerz: None,
+            stripe: None,
+        }
+    }
+}
+
+impl BillingConfig {
+    /// The secrets from the environment, which override the file:
+    /// `MSGPROXY_SSLCOMMERZ_STORE_PASSWORD`, `MSGPROXY_STRIPE_SECRET_KEY`,
+    /// `MSGPROXY_STRIPE_WEBHOOK_SECRET`.
+    pub fn apply_env(&mut self, var: impl Fn(&str) -> Option<String>) {
+        let var = |name: &str| var(name).filter(|v| !v.is_empty());
+        if let Some(s) = &mut self.sslcommerz
+            && let Some(password) = var("MSGPROXY_SSLCOMMERZ_STORE_PASSWORD")
+        {
+            s.store_password = password;
+        }
+        if let Some(s) = &mut self.stripe {
+            if let Some(key) = var("MSGPROXY_STRIPE_SECRET_KEY") {
+                s.secret_key = key;
+            }
+            if let Some(secret) = var("MSGPROXY_STRIPE_WEBHOOK_SECRET") {
+                s.webhook_secret = secret;
+            }
+        }
+    }
+
+    /// VAT in basis points (15 % is 1500).
+    pub fn vat_rate_bp(&self) -> i32 {
+        // Checked to be 0..=100 %: at most 10 000, which fits.
+        (self.vat_percent * 100.0).round() as i32
+    }
+}
+
+impl fmt::Debug for BillingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BillingConfig")
+            .field("enabled", &self.enabled)
+            .field("trial_days", &self.trial_days)
+            .field("grace_days", &self.grace_days)
+            .field("reminder_days", &self.reminder_days)
+            .field("interval_secs", &self.interval_secs)
+            .field("currency", &self.currency)
+            .field("vat_percent", &self.vat_percent)
+            .field("callback_url", &self.callback_url)
+            .field("sslcommerz", &self.sslcommerz)
+            .field("stripe", &self.stripe)
+            .finish_non_exhaustive()
+    }
+}
+
+/// SSLCommerz (Bangladesh: cards, bKash, Nagad, Rocket, internet banking), in BDT.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SslcommerzConfig {
+    pub store_id: String,
+    /// `MSGPROXY_SSLCOMMERZ_STORE_PASSWORD` overrides it.
+    pub store_password: String,
+    /// The sandbox (`sandbox.sslcommerz.com`) instead of the live gateway
+    /// (`securepay.sslcommerz.com`).
+    pub sandbox: bool,
+    /// Another address for the gateway (tests).
+    pub base_url: Option<String>,
+}
+
+impl SslcommerzConfig {
+    pub fn base(&self) -> &str {
+        match &self.base_url {
+            Some(url) => url,
+            None if self.sandbox => "https://sandbox.sslcommerz.com",
+            None => "https://securepay.sslcommerz.com",
+        }
+    }
+}
+
+impl fmt::Debug for SslcommerzConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SslcommerzConfig")
+            .field("store_id", &self.store_id)
+            .field("store_password", &"<redacted>")
+            .field("sandbox", &self.sandbox)
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// Stripe (cards abroad), in USD, through Checkout.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StripeConfig {
+    /// `sk_test_…` (or `rk_test_…`) unless `live`. `MSGPROXY_STRIPE_SECRET_KEY` overrides it.
+    pub secret_key: String,
+    /// The webhook endpoint's signing secret, `whsec_…`. `MSGPROXY_STRIPE_WEBHOOK_SECRET`
+    /// overrides it.
+    pub webhook_secret: String,
+    /// Live keys instead of test ones: checked against the key, so a test key never runs live.
+    pub live: bool,
+    /// How old a signed webhook may be, in seconds.
+    pub tolerance_secs: i64,
+    /// Another address for the API (tests).
+    pub api_base: Option<String>,
+}
+
+impl Default for StripeConfig {
+    fn default() -> Self {
+        Self {
+            secret_key: String::new(),
+            webhook_secret: String::new(),
+            live: false,
+            tolerance_secs: 300,
+            api_base: None,
+        }
+    }
+}
+
+impl StripeConfig {
+    pub fn base(&self) -> &str {
+        self.api_base.as_deref().unwrap_or("https://api.stripe.com")
+    }
+}
+
+impl fmt::Debug for StripeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StripeConfig")
+            .field("secret_key", &"<redacted>")
+            .field("webhook_secret", &"<redacted>")
+            .field("live", &self.live)
+            .field("tolerance_secs", &self.tolerance_secs)
+            .field("api_base", &self.api_base)
+            .finish()
+    }
+}
+
 /// How msgproxy sends e-mail (account verification, password resets, invitations).
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -628,6 +812,7 @@ impl fmt::Debug for Config {
                 &self.secret_key.as_ref().map(|_| "<redacted>"),
             )
             .field("trusted_proxy_hops", &self.trusted_proxy_hops)
+            .field("billing", &self.billing)
             .field("nodes", &self.nodes)
             .finish()
     }
@@ -686,6 +871,7 @@ impl Config {
         {
             config.email.smtp_url = Some(url);
         }
+        config.billing.apply_env(|name| std::env::var(name).ok());
         config.validate()?;
         Ok(config)
     }
@@ -839,6 +1025,9 @@ impl Config {
         if let Err(reason) = self.check_app() {
             return bad(reason);
         }
+        if let Err(reason) = self.check_billing() {
+            return bad(reason);
+        }
         if let Err(reason) = self.check_console() {
             return bad(reason);
         }
@@ -949,6 +1138,91 @@ impl Config {
                 );
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// The `[billing]` section.
+    fn check_billing(&self) -> Result<(), String> {
+        let b = &self.billing;
+        if !b.enabled {
+            return Ok(());
+        }
+        if !self.app.enabled || self.app.url.is_none() {
+            return Err(
+                "billing.enabled needs app.enabled and app.url: workspaces pay in the App, \
+                        and the providers send people back there"
+                    .into(),
+            );
+        }
+        if let Some(url) = &b.callback_url
+            && !is_origin(url)
+        {
+            return Err(
+                "billing.callback_url must be http(s)://host[:port] without a path, query or \
+                 trailing /"
+                    .into(),
+            );
+        }
+        if !(0..=365).contains(&b.trial_days) {
+            return Err("billing.trial_days must be 0..=365".into());
+        }
+        if !(0..=90).contains(&b.grace_days) {
+            return Err("billing.grace_days must be 0..=90".into());
+        }
+        if !(0..=30).contains(&b.reminder_days) {
+            return Err("billing.reminder_days must be 0..=30".into());
+        }
+        if !(1..=3600).contains(&b.interval_secs) {
+            return Err("billing.interval_secs must be 1..=3600".into());
+        }
+        if !(0.0..=100.0).contains(&b.vat_percent) {
+            return Err("billing.vat_percent must be 0..=100".into());
+        }
+        if !matches!(b.currency.as_str(), "BDT" | "USD") {
+            return Err("billing.currency must be BDT or USD".into());
+        }
+        if let Some(s) = &b.sslcommerz {
+            if s.store_id.trim().is_empty() || s.store_password.trim().is_empty() {
+                return Err("billing.sslcommerz needs store_id and store_password (or \
+                            MSGPROXY_SSLCOMMERZ_STORE_PASSWORD)"
+                    .into());
+            }
+            if let Some(url) = &s.base_url
+                && !is_origin(url)
+            {
+                return Err("billing.sslcommerz.base_url must be http(s)://host[:port]".into());
+            }
+        }
+        if let Some(s) = &b.stripe {
+            let (want, other) = if s.live {
+                ("sk_live_", "a live")
+            } else {
+                ("sk_test_", "a test")
+            };
+            let restricted = format!("rk_{}", &want[3..]);
+            if !s.secret_key.starts_with(want) && !s.secret_key.starts_with(&restricted) {
+                return Err(format!(
+                    "billing.stripe.secret_key (or MSGPROXY_STRIPE_SECRET_KEY) must be {other} \
+                     key ({want}…) with live = {}",
+                    s.live
+                ));
+            }
+            if !s.webhook_secret.starts_with("whsec_") {
+                return Err(
+                    "billing.stripe.webhook_secret (or MSGPROXY_STRIPE_WEBHOOK_SECRET) \
+                            must be the endpoint's signing secret, whsec_…"
+                        .into(),
+                );
+            }
+            if !(1..=3600).contains(&s.tolerance_secs) {
+                return Err("billing.stripe.tolerance_secs must be 1..=3600".into());
+            }
+            if let Some(url) = &s.api_base
+                && !is_origin(url)
+            {
+                return Err("billing.stripe.api_base must be http(s)://host[:port]".into());
+            }
         }
         Ok(())
     }
@@ -1396,6 +1670,112 @@ mod tests {
         ))
         .unwrap();
         with_database.validate().unwrap();
+    }
+
+    /// `[app]` and `[email]` as billing needs them, then `extra`.
+    fn with_billing(extra: &str) -> Result<Config, String> {
+        let c = Config::parse(&format!(
+            "{MINIMAL}\n[app]\nenabled = true\nurl = \"https://app.example.com\"\n\
+             [email]\nfrom = \"x <x@example.com>\"\nlog_only = true\n{extra}"
+        ))
+        .map_err(|e| e.to_string())?;
+        c.validate().map_err(|e| e.to_string())?;
+        Ok(c)
+    }
+
+    #[test]
+    fn the_billing_part_of_the_example_is_valid_once_it_is_filled_in() {
+        let example = include_str!("../config.example.toml");
+        let start = example
+            .find("# [billing]")
+            .expect("the example has billing");
+        let end = start + example[start..].find("\n\n").unwrap();
+        let filled: Vec<String> = example[start..end]
+            .lines()
+            .filter_map(|l| l.strip_prefix("# "))
+            .filter(|l| l.starts_with('[') || l.contains(" = "))
+            .map(|l| l.replace('…', "0123456789abcdef"))
+            .collect();
+        let c = with_billing(&filled.join("\n")).unwrap();
+        assert!(c.billing.enabled);
+        let d = BillingConfig::default();
+        assert_eq!(
+            (
+                c.billing.trial_days,
+                c.billing.grace_days,
+                c.billing.reminder_days
+            ),
+            (d.trial_days, d.grace_days, d.reminder_days),
+            "the example documents the defaults"
+        );
+        assert_eq!(c.billing.interval_secs, d.interval_secs);
+        assert_eq!(c.billing.currency, d.currency);
+        let ssl = c.billing.sslcommerz.as_ref().unwrap();
+        assert_eq!(ssl.base(), "https://sandbox.sslcommerz.com");
+        let stripe = c.billing.stripe.as_ref().unwrap();
+        assert_eq!(stripe.base(), "https://api.stripe.com");
+        assert_eq!(
+            stripe.tolerance_secs,
+            StripeConfig::default().tolerance_secs
+        );
+        let shown = format!("{c:?}");
+        assert!(
+            !shown.contains("0123456789abcdef"),
+            "no secret is shown: {shown}"
+        );
+    }
+
+    #[test]
+    fn billing_is_checked() {
+        let stripe = |key: &str, secret: &str, live: bool| {
+            format!(
+                "[billing]\nenabled = true\n[billing.stripe]\nsecret_key = \"{key}\"\n\
+                 webhook_secret = \"{secret}\"\nlive = {live}\n"
+            )
+        };
+        with_billing("[billing]\nenabled = true\n").unwrap();
+        with_billing(&stripe("sk_test_1", "whsec_1", false)).unwrap();
+        with_billing(&stripe("rk_live_1", "whsec_1", true)).unwrap();
+        for bad in [
+            stripe("sk_live_1", "whsec_1", false),
+            stripe("sk_test_1", "whsec_1", true),
+            stripe("sk_test_1", "secret", false),
+            "[billing]\nenabled = true\ntrial_days = 400\n".to_owned(),
+            "[billing]\nenabled = true\ngrace_days = -1\n".to_owned(),
+            "[billing]\nenabled = true\ncurrency = \"EUR\"\n".to_owned(),
+            "[billing]\nenabled = true\nvat_percent = 101\n".to_owned(),
+            "[billing]\nenabled = true\ncallback_url = \"https://a.example.com/x\"\n".to_owned(),
+            "[billing]\nenabled = true\n[billing.sslcommerz]\nstore_id = \"s\"\n".to_owned(),
+        ] {
+            assert!(with_billing(&bad).is_err(), "{bad}");
+        }
+        // Billing needs the App.
+        let c = Config::parse(&format!("{MINIMAL}\n[billing]\nenabled = true\n")).unwrap();
+        assert!(c.validate().is_err());
+        // Secrets come from the environment too.
+        let mut c = with_billing(&stripe("sk_test_1", "whsec_1", false)).unwrap();
+        c.billing.sslcommerz = Some(SslcommerzConfig::default());
+        c.billing.apply_env(|name| match name {
+            "MSGPROXY_STRIPE_SECRET_KEY" => Some("sk_test_env".into()),
+            "MSGPROXY_STRIPE_WEBHOOK_SECRET" => Some(String::new()),
+            "MSGPROXY_SSLCOMMERZ_STORE_PASSWORD" => Some("pw-env".into()),
+            _ => None,
+        });
+        let s = c.billing.stripe.as_ref().unwrap();
+        assert_eq!(s.secret_key, "sk_test_env");
+        assert_eq!(s.webhook_secret, "whsec_1", "an empty variable is no value");
+        assert_eq!(
+            c.billing.sslcommerz.as_ref().unwrap().store_password,
+            "pw-env"
+        );
+        assert_eq!(
+            BillingConfig {
+                vat_percent: 15.0,
+                ..BillingConfig::default()
+            }
+            .vat_rate_bp(),
+            1500
+        );
     }
 
     #[test]

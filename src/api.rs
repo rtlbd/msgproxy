@@ -94,6 +94,12 @@ pub fn router(state: AppState) -> Router {
     } else {
         Router::new()
     };
+    // The payment providers' callbacks, only with billing on.
+    let billing_routes = if state.config.billing.enabled {
+        crate::payments::router()
+    } else {
+        Router::new()
+    };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -112,6 +118,7 @@ pub fn router(state: AppState) -> Router {
         .merge(tenant_routes)
         .merge(app_routes)
         .merge(console_routes)
+        .merge(billing_routes)
         .fallback(|| async { ApiError::NotFound("no such route") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(

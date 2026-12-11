@@ -115,11 +115,11 @@ pub fn routes() -> Router<AppState> {
 // ---- membership ---------------------------------------------------------------------------------
 
 /// The person's membership of the workspace in the path, with the role an action needs.
-struct Member {
-    workspace: WorkspaceRow,
-    role: Role,
+pub(crate) struct Member {
+    pub(crate) workspace: WorkspaceRow,
+    pub(crate) role: Role,
     /// The workspace as the caller of the logic shared with `/v1`, acting as the person.
-    caller: Caller,
+    pub(crate) caller: Caller,
 }
 
 impl Member {
@@ -130,7 +130,7 @@ impl Member {
 }
 
 /// The membership of `user` in `tenant_id`, if it has at least `min`.
-async fn member(
+pub(crate) async fn member(
     state: &AppState,
     user: &User,
     tenant_id: Uuid,
@@ -157,13 +157,13 @@ async fn member(
 }
 
 /// The workspace id of the path; a malformed one is a workspace that does not exist.
-fn workspace_id(path: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, ApiError> {
+pub(crate) fn workspace_id(path: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, ApiError> {
     path.map(|Path(id)| id)
         .map_err(|_| ApiError::NotFound(NO_WORKSPACE))
 }
 
 /// The workspace id and the id of what is in it; a malformed one does not exist.
-fn both_ids(
+pub(crate) fn both_ids(
     path: Result<Path<(Uuid, Uuid)>, PathRejection>,
     what: &'static str,
 ) -> Result<(Uuid, Uuid), ApiError> {
@@ -171,7 +171,7 @@ fn both_ids(
         .map_err(|_| ApiError::NotFound(what))
 }
 
-fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
+pub(crate) fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
     q.map(|Query(q)| q).map_err(|e| bad_query(&e))
 }
 

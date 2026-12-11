@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::state::AppState;
-use crate::{api, dispatcher, mail, poller, stats, webhooks};
+use crate::{api, billing, dispatcher, mail, poller, stats, webhooks};
 
 /// How a server run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,9 @@ pub async fn run(
     }
     if config.app.enabled {
         workers.spawn(mail::run_worker(state.clone(), cancel.clone()));
+    }
+    if config.billing.enabled {
+        workers.spawn(billing::run_worker(state.clone(), cancel.clone()));
     }
     // The dashboard's daily counts; kept whether or not the dashboard is on, so that its charts
     // have a history when it is turned on.

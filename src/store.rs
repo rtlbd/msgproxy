@@ -4113,12 +4113,18 @@ pub struct WorkspaceRow {
     pub plan: String,
     pub created_at: OffsetDateTime,
     pub role: String,
+    /// Its subscription's status, trial end and paid period's end; `None` when not billed.
+    pub billing_status: Option<String>,
+    pub trial_ends_at: Option<OffsetDateTime>,
+    pub paid_until: Option<OffsetDateTime>,
 }
 
 pub async fn user_workspaces(db: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<WorkspaceRow>> {
     sqlx::query_as(
-        "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, m.role \
+        "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, m.role, \
+                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until \
          FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
+              LEFT JOIN subscriptions b ON b.tenant_id = t.id \
          WHERE m.user_id = $1 ORDER BY t.name",
     )
     .bind(user_id)
@@ -4133,8 +4139,10 @@ pub async fn user_workspace(
     tenant_id: Uuid,
 ) -> sqlx::Result<Option<WorkspaceRow>> {
     sqlx::query_as(
-        "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, m.role \
+        "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, m.role, \
+                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until \
          FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
+              LEFT JOIN subscriptions b ON b.tenant_id = t.id \
          WHERE m.user_id = $1 AND m.tenant_id = $2",
     )
     .bind(user_id)
@@ -4521,6 +4529,8 @@ pub struct TenantSummary {
     pub status_reason: Option<String>,
     pub status_changed_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
+    /// Its subscription's status; `None` when it is not billed.
+    pub billing_status: Option<String>,
     /// Messages accepted in the UTC day and month given.
     pub messages_today: i64,
     pub messages_month: i64,
@@ -4541,6 +4551,7 @@ pub async fn tenant_summaries(
     sqlx::query_as(
         "SELECT t.id, t.name, t.display_name, t.plan, t.status, t.status_reason, \
                 t.status_changed_at, t.created_at, \
+                (SELECT b.status FROM subscriptions b WHERE b.tenant_id = t.id) AS billing_status, \
                 COALESCE((SELECT messages FROM tenant_usage u WHERE u.tenant_id = t.id \
                            AND u.period = 'day' AND u.period_start = $2), 0) AS messages_today, \
                 COALESCE((SELECT messages FROM tenant_usage u WHERE u.tenant_id = t.id \
@@ -4564,8 +4575,9 @@ pub async fn tenant_workspace(
     tenant_id: Uuid,
 ) -> sqlx::Result<Option<WorkspaceRow>> {
     sqlx::query_as(
-        "SELECT id, name, display_name, plan, created_at, 'viewer' AS role \
-         FROM tenants WHERE id = $1",
+        "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, 'viewer' AS role, \
+                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until \
+         FROM tenants t LEFT JOIN subscriptions b ON b.tenant_id = t.id WHERE t.id = $1",
     )
     .bind(tenant_id)
     .fetch_optional(db)
@@ -4806,5 +4818,871 @@ pub async fn applied_migrations(db: &PgPool) -> sqlx::Result<Vec<i64>> {
     }
     sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
         .fetch_all(db)
+        .await
+}
+
+// ---- billing: prices -----------------------------------------------------------------------------
+
+/// One price of a plan: `amount` in the currency's minor unit for one `cycle`.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct PriceRow {
+    pub plan: String,
+    pub currency: String,
+    #[serde(rename = "interval")]
+    pub cycle: String,
+    pub amount: i64,
+}
+
+/// Every price of every plan (of one plan, with `only`), by plan, currency and cycle.
+pub async fn plan_prices(
+    db: impl PgExecutor<'_>,
+    only: Option<&str>,
+) -> sqlx::Result<Vec<PriceRow>> {
+    sqlx::query_as(
+        "SELECT plan, currency, cycle, amount FROM plan_prices \
+         WHERE $1::text IS NULL OR plan = $1 ORDER BY plan, currency, cycle",
+    )
+    .bind(only)
+    .fetch_all(db)
+    .await
+}
+
+/// The price of `plan` in `currency` for one `cycle`, if it has one.
+pub async fn plan_price(
+    db: impl PgExecutor<'_>,
+    plan: &str,
+    currency: &str,
+    cycle: &str,
+) -> sqlx::Result<Option<i64>> {
+    sqlx::query_scalar(
+        "SELECT amount FROM plan_prices WHERE plan = $1 AND currency = $2 AND cycle = $3",
+    )
+    .bind(plan)
+    .bind(currency)
+    .bind(cycle)
+    .fetch_optional(db)
+    .await
+}
+
+/// Sets a price (`Some`) or removes it (`None`).
+pub async fn set_plan_price(
+    db: impl PgExecutor<'_>,
+    plan: &str,
+    currency: &str,
+    cycle: &str,
+    amount: Option<i64>,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    match amount {
+        Some(amount) => sqlx::query(
+            "INSERT INTO plan_prices (plan, currency, cycle, amount, updated_at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (plan, currency, cycle) DO UPDATE \
+             SET amount = EXCLUDED.amount, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(plan)
+        .bind(currency)
+        .bind(cycle)
+        .bind(amount)
+        .bind(now)
+        .execute(db)
+        .await
+        .map(|_| ()),
+        None => {
+            sqlx::query("DELETE FROM plan_prices WHERE plan = $1 AND currency = $2 AND cycle = $3")
+                .bind(plan)
+                .bind(currency)
+                .bind(cycle)
+                .execute(db)
+                .await
+                .map(|_| ())
+        }
+    }
+}
+
+/// Whether the plan is offered on the pricing page.
+pub async fn plan_public(db: impl PgExecutor<'_>, plan: &str) -> sqlx::Result<Option<bool>> {
+    sqlx::query_scalar("SELECT public FROM plans WHERE name = $1")
+        .bind(plan)
+        .fetch_optional(db)
+        .await
+}
+
+pub async fn set_plan_public(
+    db: impl PgExecutor<'_>,
+    plan: &str,
+    public: bool,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE plans SET public = $2 WHERE name = $1")
+        .bind(plan)
+        .bind(public)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The names of the public plans.
+pub async fn public_plan_names(db: impl PgExecutor<'_>) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar("SELECT name FROM plans WHERE public ORDER BY name")
+        .fetch_all(db)
+        .await
+}
+
+// ---- billing: subscriptions ----------------------------------------------------------------------
+
+/// A workspace's subscription; its plan is the tenant's (`plan`, read with it).
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct SubscriptionRow {
+    pub tenant_id: Uuid,
+    pub plan: String,
+    pub status: String,
+    pub currency: String,
+    pub cycle: String,
+    pub trial_ends_at: Option<OffsetDateTime>,
+    pub current_period_start: Option<OffsetDateTime>,
+    pub current_period_end: Option<OffsetDateTime>,
+    pub cancel_at_period_end: bool,
+    pub next_plan: Option<String>,
+    pub past_due_since: Option<OffsetDateTime>,
+    pub suspended_tenant: bool,
+    pub reminded_for: Option<OffsetDateTime>,
+    pub billing_name: Option<String>,
+    pub billing_address: Option<String>,
+    pub billing_tax_id: Option<String>,
+    pub billing_email: Option<String>,
+    pub status_changed_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
+}
+
+macro_rules! subscription_columns {
+    () => {
+        "s.tenant_id, t.plan, s.status, s.currency, s.cycle, s.trial_ends_at, \
+         s.current_period_start, s.current_period_end, s.cancel_at_period_end, s.next_plan, \
+         s.past_due_since, s.suspended_tenant, s.reminded_for, s.billing_name, \
+         s.billing_address, s.billing_tax_id, s.billing_email, s.status_changed_at, \
+         s.created_at"
+    };
+}
+
+/// Starts a workspace's subscription: on a trial until `trial_ends_at`, or, without a trial,
+/// with its first payment due at once.
+pub async fn insert_subscription(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    currency: &str,
+    trial_ends_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO subscriptions (tenant_id, status, currency, cycle, trial_ends_at, \
+                                    status_changed_at, created_at, updated_at) \
+         VALUES ($1, 'trialing', $2, 'month', $3, $4, $4, $4)",
+    )
+    .bind(tenant_id)
+    .bind(currency)
+    .bind(trial_ends_at)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn subscription(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<SubscriptionRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        subscription_columns!(),
+        " FROM subscriptions s JOIN tenants t ON t.id = s.tenant_id WHERE s.tenant_id = $1"
+    ))
+    .bind(tenant_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// The subscription, locked for the transaction (with its tenant's row: the plan and the
+/// standing change with it).
+pub async fn lock_subscription(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<SubscriptionRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        subscription_columns!(),
+        " FROM subscriptions s JOIN tenants t ON t.id = s.tenant_id WHERE s.tenant_id = $1 \
+          FOR UPDATE"
+    ))
+    .bind(tenant_id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// [`lock_subscription`], skipping it when another transaction holds it (the periodic check,
+/// run by every instance).
+pub async fn try_lock_subscription(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<SubscriptionRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        subscription_columns!(),
+        " FROM subscriptions s JOIN tenants t ON t.id = s.tenant_id WHERE s.tenant_id = $1 \
+          FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(tenant_id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Subscriptions that may have something to do at `now`: a trial or period ending within
+/// `remind_from - now` (and not reminded yet) or ended, or a payment late since before
+/// `late_before`.
+pub async fn due_subscriptions(
+    db: &PgPool,
+    now: OffsetDateTime,
+    remind_until: OffsetDateTime,
+    late_before: OffsetDateTime,
+    limit: i64,
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT tenant_id FROM subscriptions WHERE \
+            (status = 'trialing' AND (trial_ends_at <= $1 OR (trial_ends_at <= $2 \
+                AND reminded_for IS DISTINCT FROM trial_ends_at))) \
+         OR (status = 'active' AND (current_period_end <= $1 OR (current_period_end <= $2 \
+                AND reminded_for IS DISTINCT FROM current_period_end))) \
+         OR (status = 'past_due' AND past_due_since <= $3) \
+         ORDER BY tenant_id LIMIT $4",
+    )
+    .bind(now)
+    .bind(remind_until)
+    .bind(late_before)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// What a subscription changes to. Every column given is written; the tenant's plan is
+/// changed separately ([`set_tenant_plan`]).
+#[derive(Debug, Clone)]
+pub struct SubscriptionUpdate<'a> {
+    pub status: &'a str,
+    pub cycle: &'a str,
+    pub trial_ends_at: Option<OffsetDateTime>,
+    pub current_period_start: Option<OffsetDateTime>,
+    pub current_period_end: Option<OffsetDateTime>,
+    pub cancel_at_period_end: bool,
+    pub next_plan: Option<&'a str>,
+    pub past_due_since: Option<OffsetDateTime>,
+    pub suspended_tenant: bool,
+    pub reminded_for: Option<OffsetDateTime>,
+}
+
+impl SubscriptionRow {
+    /// The subscription as it is, to change a few fields of.
+    pub fn update(&self) -> SubscriptionUpdate<'_> {
+        SubscriptionUpdate {
+            status: &self.status,
+            cycle: &self.cycle,
+            trial_ends_at: self.trial_ends_at,
+            current_period_start: self.current_period_start,
+            current_period_end: self.current_period_end,
+            cancel_at_period_end: self.cancel_at_period_end,
+            next_plan: self.next_plan.as_deref(),
+            past_due_since: self.past_due_since,
+            suspended_tenant: self.suspended_tenant,
+            reminded_for: self.reminded_for,
+        }
+    }
+}
+
+pub async fn update_subscription(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    u: &SubscriptionUpdate<'_>,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE subscriptions SET \
+            status_changed_at = CASE WHEN status = $2 THEN status_changed_at ELSE $12 END, \
+            status = $2, cycle = $3, trial_ends_at = $4, current_period_start = $5, \
+            current_period_end = $6, cancel_at_period_end = $7, next_plan = $8, \
+            past_due_since = $9, suspended_tenant = $10, reminded_for = $11, updated_at = $12 \
+         WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .bind(u.status)
+    .bind(u.cycle)
+    .bind(u.trial_ends_at)
+    .bind(u.current_period_start)
+    .bind(u.current_period_end)
+    .bind(u.cancel_at_period_end)
+    .bind(u.next_plan)
+    .bind(u.past_due_since)
+    .bind(u.suspended_tenant)
+    .bind(u.reminded_for)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Billing details printed on invoices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BillingDetails {
+    pub name: Option<String>,
+    pub address: Option<String>,
+    pub tax_id: Option<String>,
+    pub email: Option<String>,
+}
+
+pub async fn set_billing_details(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    d: &BillingDetails,
+    currency: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE subscriptions SET billing_name = $2, billing_address = $3, billing_tax_id = $4, \
+                billing_email = $5, currency = $6, updated_at = $7 WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .bind(&d.name)
+    .bind(&d.address)
+    .bind(&d.tax_id)
+    .bind(&d.email)
+    .bind(currency)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Where a workspace's billing e-mail goes: its owner, and the billing address if another.
+pub async fn billing_recipients(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+          WHERE m.tenant_id = $1 AND m.role = 'owner' AND u.disabled_at IS NULL \
+         UNION \
+         SELECT billing_email FROM subscriptions \
+          WHERE tenant_id = $1 AND billing_email IS NOT NULL",
+    )
+    .bind(tenant_id)
+    .fetch_all(db)
+    .await
+}
+
+/// The tenant's standing, without locking (the subscription's lock covers changes).
+pub async fn tenant_status(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Result<String> {
+    sqlx::query_scalar("SELECT status FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .fetch_one(db)
+        .await
+}
+
+// ---- billing: invoices ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct InvoiceRow {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub number: i64,
+    pub kind: String,
+    pub plan: String,
+    pub currency: String,
+    pub cycle: String,
+    pub period_start: OffsetDateTime,
+    pub period_end: OffsetDateTime,
+    pub subtotal: i64,
+    pub vat_rate_bp: i32,
+    pub vat: i64,
+    pub total: i64,
+    pub status: String,
+    pub seller_name: Option<String>,
+    pub seller_address: Option<String>,
+    pub seller_tax_id: Option<String>,
+    pub buyer_name: Option<String>,
+    pub buyer_address: Option<String>,
+    pub buyer_tax_id: Option<String>,
+    pub buyer_email: Option<String>,
+    pub issued_at: OffsetDateTime,
+    pub due_at: OffsetDateTime,
+    pub paid_at: Option<OffsetDateTime>,
+    pub voided_at: Option<OffsetDateTime>,
+}
+
+macro_rules! invoice_columns {
+    () => {
+        "id, tenant_id, number, kind, plan, currency, cycle, period_start, period_end, \
+         subtotal, vat_rate_bp, vat, total, status, seller_name, seller_address, seller_tax_id, \
+         buyer_name, buyer_address, buyer_tax_id, buyer_email, issued_at, due_at, paid_at, \
+         voided_at"
+    };
+}
+
+/// An invoice to issue. Its number is the next one, taken in the same transaction.
+#[derive(Debug, Clone)]
+pub struct NewInvoice<'a> {
+    pub tenant_id: Uuid,
+    pub kind: &'a str,
+    pub plan: &'a str,
+    pub currency: &'a str,
+    pub cycle: &'a str,
+    pub period_start: OffsetDateTime,
+    pub period_end: OffsetDateTime,
+    pub subtotal: i64,
+    pub vat_rate_bp: i32,
+    pub vat: i64,
+    pub seller_name: Option<&'a str>,
+    pub seller_address: Option<&'a str>,
+    pub seller_tax_id: Option<&'a str>,
+    pub buyer_name: Option<&'a str>,
+    pub buyer_address: Option<&'a str>,
+    pub buyer_tax_id: Option<&'a str>,
+    pub buyer_email: Option<&'a str>,
+    pub due_at: OffsetDateTime,
+    pub now: OffsetDateTime,
+}
+
+/// Issues an invoice with the next number. The counter's row stays locked until the
+/// transaction ends, so numbers have no gaps and no two invoices share one.
+pub async fn insert_invoice(
+    conn: &mut PgConnection,
+    i: &NewInvoice<'_>,
+) -> sqlx::Result<InvoiceRow> {
+    let number: i64 = sqlx::query_scalar(
+        "UPDATE invoice_numbers SET last = last + 1 WHERE only_row RETURNING last",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    sqlx::query_as(concat!(
+        "INSERT INTO invoices (id, tenant_id, number, kind, plan, currency, cycle, period_start, \
+                               period_end, subtotal, vat_rate_bp, vat, total, status, \
+                               seller_name, seller_address, seller_tax_id, buyer_name, \
+                               buyer_address, buyer_tax_id, buyer_email, issued_at, due_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $10 + $12, 'open', $13, $14, \
+                 $15, $16, $17, $18, $19, $20, $21) RETURNING ",
+        invoice_columns!()
+    ))
+    .bind(Uuid::new_v4())
+    .bind(i.tenant_id)
+    .bind(number)
+    .bind(i.kind)
+    .bind(i.plan)
+    .bind(i.currency)
+    .bind(i.cycle)
+    .bind(i.period_start)
+    .bind(i.period_end)
+    .bind(i.subtotal)
+    .bind(i.vat_rate_bp)
+    .bind(i.vat)
+    .bind(i.seller_name)
+    .bind(i.seller_address)
+    .bind(i.seller_tax_id)
+    .bind(i.buyer_name)
+    .bind(i.buyer_address)
+    .bind(i.buyer_tax_id)
+    .bind(i.buyer_email)
+    .bind(i.now)
+    .bind(i.due_at)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+/// The tenant's invoice (`tenant`: `None` for an operator, any tenant's).
+pub async fn invoice(
+    db: impl PgExecutor<'_>,
+    tenant: Option<Uuid>,
+    id: Uuid,
+) -> sqlx::Result<Option<InvoiceRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        invoice_columns!(),
+        " FROM invoices WHERE id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)"
+    ))
+    .bind(id)
+    .bind(tenant)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn lock_invoice(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<InvoiceRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        invoice_columns!(),
+        " FROM invoices WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The tenant's open invoice of `kind`, locked.
+pub async fn lock_open_invoice(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    kind: &str,
+) -> sqlx::Result<Option<InvoiceRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        invoice_columns!(),
+        " FROM invoices WHERE tenant_id = $1 AND kind = $2 AND status = 'open' FOR UPDATE"
+    ))
+    .bind(tenant_id)
+    .bind(kind)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Invoices, newest first: a tenant's, or (`tenant` `None`) everybody's; `status` filters.
+pub async fn list_invoices(
+    db: impl PgExecutor<'_>,
+    tenant: Option<Uuid>,
+    status: Option<&str>,
+    limit: i64,
+) -> sqlx::Result<Vec<InvoiceRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        invoice_columns!(),
+        " FROM invoices WHERE ($1::uuid IS NULL OR tenant_id = $1) \
+            AND ($2::text IS NULL OR status = $2) \
+          ORDER BY issued_at DESC, number DESC LIMIT $3"
+    ))
+    .bind(tenant)
+    .bind(status)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Marks an invoice paid, with the period it pays for.
+pub async fn mark_invoice_paid(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    period_start: OffsetDateTime,
+    period_end: OffsetDateTime,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE invoices SET status = 'paid', paid_at = $4, period_start = $2, period_end = $3 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(period_start)
+    .bind(period_end)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Voids the tenant's open invoices (of `kind`, or every kind): what they asked for changed.
+pub async fn void_open_invoices(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    kind: Option<&str>,
+    now: OffsetDateTime,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE invoices SET status = 'void', voided_at = $3 \
+         WHERE tenant_id = $1 AND status = 'open' AND ($2::text IS NULL OR kind = $2)",
+    )
+    .bind(tenant_id)
+    .bind(kind)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+// ---- billing: payments ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct PaymentRow {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub invoice_id: Uuid,
+    pub provider: String,
+    pub status: String,
+    pub amount: i64,
+    pub currency: String,
+    pub provider_session: Option<String>,
+    pub provider_payment: Option<String>,
+    pub detail: Option<String>,
+    pub refunded: i64,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    pub paid_at: Option<OffsetDateTime>,
+}
+
+macro_rules! payment_columns {
+    () => {
+        "id, tenant_id, invoice_id, provider, status, amount, currency, provider_session, \
+         provider_payment, detail, refunded, created_at, updated_at, paid_at"
+    };
+}
+
+pub async fn insert_payment(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    invoice: &InvoiceRow,
+    provider: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO payments (id, tenant_id, invoice_id, provider, status, amount, currency, \
+                               created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $7)",
+    )
+    .bind(id)
+    .bind(invoice.tenant_id)
+    .bind(invoice.id)
+    .bind(provider)
+    .bind(invoice.total)
+    .bind(&invoice.currency)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The payment (`tenant`: `None` for an operator or a provider's callback, any tenant's).
+pub async fn payment(
+    db: impl PgExecutor<'_>,
+    tenant: Option<Uuid>,
+    id: Uuid,
+) -> sqlx::Result<Option<PaymentRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        payment_columns!(),
+        " FROM payments WHERE id = $1 AND ($2::uuid IS NULL OR tenant_id = $2)"
+    ))
+    .bind(id)
+    .bind(tenant)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn lock_payment(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<PaymentRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        payment_columns!(),
+        " FROM payments WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Records the provider's checkout of a payment.
+pub async fn set_payment_session(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    session: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE payments SET provider_session = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(session)
+        .bind(now)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Sets a payment's status. `only_from`: only when it is in one of these (a late "failed" does
+/// not undo a payment). Returns whether it changed.
+pub async fn set_payment_status(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    status: &str,
+    only_from: &[&str],
+    provider_payment: Option<&str>,
+    detail: Option<&str>,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    let from: Vec<String> = only_from.iter().map(|s| (*s).to_owned()).collect();
+    Ok(sqlx::query(
+        "UPDATE payments SET status = $2, provider_payment = COALESCE($4, provider_payment), \
+                detail = $5, updated_at = $6, \
+                paid_at = CASE WHEN $2 = 'paid' THEN $6 ELSE paid_at END \
+         WHERE id = $1 AND status = ANY($3)",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(&from)
+    .bind(provider_payment)
+    .bind(detail)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// A payment with what an operator needs beside it: the tenant's name and the invoice's number.
+#[derive(Debug, Clone, FromRow)]
+pub struct PaymentListRow {
+    #[sqlx(flatten)]
+    pub payment: PaymentRow,
+    pub tenant_name: String,
+    pub invoice_number: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PaymentFilter {
+    pub tenant_id: Option<Uuid>,
+    pub status: Option<String>,
+    pub provider: Option<String>,
+    /// Older than this payment (the `next_before` of the previous page).
+    pub before: Option<(OffsetDateTime, Uuid)>,
+}
+
+pub async fn list_payments(
+    db: impl PgExecutor<'_>,
+    f: &PaymentFilter,
+    limit: i64,
+) -> sqlx::Result<Vec<PaymentListRow>> {
+    sqlx::query_as(
+        "SELECT p.id, p.tenant_id, p.invoice_id, p.provider, p.status, p.amount, p.currency, \
+                p.provider_session, p.provider_payment, p.detail, p.refunded, p.created_at, \
+                p.updated_at, p.paid_at, t.name AS tenant_name, i.number AS invoice_number \
+         FROM payments p JOIN tenants t ON t.id = p.tenant_id \
+              JOIN invoices i ON i.id = p.invoice_id \
+         WHERE ($1::uuid IS NULL OR p.tenant_id = $1) AND ($2::text IS NULL OR p.status = $2) \
+           AND ($3::text IS NULL OR p.provider = $3) \
+           AND ($4::timestamptz IS NULL OR (p.created_at, p.id) < ($4, $5)) \
+         ORDER BY p.created_at DESC, p.id DESC LIMIT $6",
+    )
+    .bind(f.tenant_id)
+    .bind(&f.status)
+    .bind(&f.provider)
+    .bind(f.before.map(|b| b.0))
+    .bind(f.before.map(|b| b.1))
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Records a refund made at the provider, and adds it to the payment's refunded amount.
+/// `false` when it would refund more than was paid.
+pub async fn insert_refund(
+    conn: &mut PgConnection,
+    payment: &PaymentRow,
+    amount: i64,
+    reason: Option<&str>,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<Uuid>> {
+    let updated = sqlx::query(
+        "UPDATE payments SET refunded = refunded + $2, updated_at = $3 \
+         WHERE id = $1 AND refunded + $2 <= amount",
+    )
+    .bind(payment.id)
+    .bind(amount)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if updated != 1 {
+        return Ok(None);
+    }
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO refunds (id, payment_id, tenant_id, amount, currency, reason, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(id)
+    .bind(payment.id)
+    .bind(payment.tenant_id)
+    .bind(amount)
+    .bind(&payment.currency)
+    .bind(reason)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(Some(id))
+}
+
+/// Money in one UTC month and currency: payments by when they were paid, refunds by when they
+/// were recorded.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct RevenueRow {
+    pub month: String,
+    pub currency: String,
+    pub payments: i64,
+    pub gross: i64,
+    pub refunds: i64,
+}
+
+/// Revenue per UTC month since `from` (the first of a month), newest first.
+pub async fn revenue_by_month(
+    db: impl PgExecutor<'_>,
+    from: OffsetDateTime,
+) -> sqlx::Result<Vec<RevenueRow>> {
+    sqlx::query_as(
+        "WITH paid AS ( \
+             SELECT to_char(paid_at AT TIME ZONE 'UTC', 'YYYY-MM') AS month, currency, \
+                    count(*) AS payments, sum(amount)::bigint AS gross, 0::bigint AS refunds \
+             FROM payments WHERE status = 'paid' AND paid_at >= $1 GROUP BY 1, 2 \
+           UNION ALL \
+             SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM'), currency, 0, 0, \
+                    sum(amount)::bigint \
+             FROM refunds WHERE created_at >= $1 GROUP BY 1, 2) \
+         SELECT month, currency, sum(payments)::bigint AS payments, sum(gross)::bigint AS gross, \
+                sum(refunds)::bigint AS refunds \
+         FROM paid GROUP BY month, currency ORDER BY month DESC, currency",
+    )
+    .bind(from)
+    .fetch_all(db)
+    .await
+}
+
+/// Records a provider's callback. `false`: it was already recorded (a duplicate).
+pub async fn record_payment_event(
+    db: impl PgExecutor<'_>,
+    provider: &str,
+    event_id: &str,
+    payment_id: Option<Uuid>,
+    kind: &str,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "INSERT INTO payment_events (provider, event_id, payment_id, kind, received_at) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+    )
+    .bind(provider)
+    .bind(event_id)
+    .bind(payment_id)
+    .bind(kind)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+pub async fn payment_event_seen(
+    db: impl PgExecutor<'_>,
+    provider: &str,
+    event_id: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM payment_events WHERE provider = $1 AND event_id = $2)",
+    )
+    .bind(provider)
+    .bind(event_id)
+    .fetch_one(db)
+    .await
+}
+
+/// A tenant as people read its name: its display name, else its slug.
+pub async fn tenant_label(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Result<String> {
+    sqlx::query_scalar("SELECT COALESCE(display_name, name) FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .fetch_one(db)
         .await
 }

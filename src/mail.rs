@@ -226,6 +226,89 @@ pub fn invitation(app_url: &str, token: &str, workspace: &str, inviter: &str, ro
     }
 }
 
+// ---- billing ---------------------------------------------------------------------------------
+//
+// `billing` is the workspace's billing page in the App, where it pays.
+
+pub fn trial_ending(workspace: &str, ends: &str, billing: &str) -> Email {
+    Email {
+        subject: format!("The trial of {workspace} ends on {ends}"),
+        body: format!(
+            "The trial of the workspace {workspace} on msgproxy ends on {ends}.\n\n\
+             To keep sending messages after that, choose a plan and pay for the first \
+             period:\n\n{billing}\n\n\
+             Nothing is charged on its own: msgproxy stores no card.\n"
+        ),
+    }
+}
+
+pub fn renewal_due(workspace: &str, ends: &str, billing: &str) -> Email {
+    Email {
+        subject: format!("{workspace}: the period paid for ends on {ends}"),
+        body: format!(
+            "The period the workspace {workspace} paid for ends on {ends}.\n\n\
+             Pay for the next one here:\n\n{billing}\n\n\
+             Nothing is charged on its own: msgproxy stores no card.\n"
+        ),
+    }
+}
+
+pub fn payment_due(workspace: &str, suspends: &str, billing: &str) -> Email {
+    Email {
+        subject: format!("{workspace}: a payment is due"),
+        body: format!(
+            "The workspace {workspace} has no paid period left. It keeps working until \
+             {suspends}; after that it cannot send messages until it is paid for (reading, \
+             paying and exporting keep working).\n\n\
+             Pay here:\n\n{billing}\n"
+        ),
+    }
+}
+
+pub fn suspended_for_payment(workspace: &str, billing: &str) -> Email {
+    Email {
+        subject: format!("{workspace} is suspended: payment overdue"),
+        body: format!(
+            "The workspace {workspace} is suspended because its payment is overdue: its \
+             messages are refused. Everything else keeps working, and nothing is deleted.\n\n\
+             It is sending again as soon as it is paid for:\n\n{billing}\n"
+        ),
+    }
+}
+
+pub fn subscription_cancelled(workspace: &str, billing: &str) -> Email {
+    Email {
+        subject: format!("{workspace}: the subscription has ended"),
+        body: format!(
+            "The subscription of the workspace {workspace} ended, as it was cancelled: its \
+             messages are refused. Reading and exporting keep working.\n\n\
+             To start again, pay for a period:\n\n{billing}\n"
+        ),
+    }
+}
+
+pub fn payment_failed(workspace: &str, amount: &str, billing: &str) -> Email {
+    Email {
+        subject: format!("{workspace}: the payment of {amount} did not go through"),
+        body: format!(
+            "A payment of {amount} for the workspace {workspace} did not go through, and \
+             nothing was charged by msgproxy.\n\n\
+             Try again, with another card or method if need be:\n\n{billing}\n"
+        ),
+    }
+}
+
+pub fn receipt(workspace: &str, invoice: &str, amount: &str, until: &str, link: &str) -> Email {
+    Email {
+        subject: format!("Receipt for {workspace}: invoice {invoice}"),
+        body: format!(
+            "Thank you: {amount} was received for the workspace {workspace} (invoice \
+             {invoice}). It is paid for until {until}.\n\n\
+             The receipt, to print or save as PDF:\n\n{link}\n"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

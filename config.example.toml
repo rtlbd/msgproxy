@@ -137,6 +137,35 @@ per_poll = 5
 # url = "https://console.example.com"    # where operators open it (no path); default: app.url
 # session_hours = 12                     # how long a Console login lasts (1–720)
 
+# Billing (docs/operations.md "Billing"): a trial for every workspace made in the App, invoices,
+# and manual renewal per period through hosted checkouts: SSLCommerz (BDT) and Stripe (USD). No
+# card is stored and nothing renews by itself. Needs [app]. Prices are not set here: set them
+# with `msgproxy plan set NAME --price BDT:month:1500 --public true` or in the Console.
+# [billing]
+# enabled = true
+# trial_days = 14                        # on app.workspace_plan; 0: pay at once
+# grace_days = 7                         # late this long: suspended (sends refused with 402)
+# reminder_days = 3                      # e-mail this long before a trial or period ends
+# interval_secs = 60                     # how often subscriptions are checked
+# currency = "BDT"                       # of new workspaces (BDT or USD); the owner can change it
+# vat_percent = 0                        # added to every invoice, e.g. 15
+# seller_name = "Example Ltd"            # printed on invoices
+# seller_address = "House 1, Road 2, Dhaka"
+# seller_tax_id = "000000000-0000"       # your BIN
+# bank_transfer = "Example Ltd, A/C 0000000, Example Bank; reference: the invoice number"
+# callback_url = "https://app.example.com"   # where providers call back; default: app.url
+#
+# [billing.sslcommerz]
+# store_id = "examplestore"
+# store_password = "…"                   # or MSGPROXY_SSLCOMMERZ_STORE_PASSWORD
+# sandbox = true                         # false: the live gateway
+#
+# [billing.stripe]
+# secret_key = "sk_test_…"               # or MSGPROXY_STRIPE_SECRET_KEY; sk_live_ needs live
+# webhook_secret = "whsec_…"             # or MSGPROXY_STRIPE_WEBHOOK_SECRET
+# live = false
+# tolerance_secs = 300                   # how old a webhook's signature may be
+
 # One block per wa-gateway node. REQUIRED to send anything.
 [[nodes]]
 name = "node-1"                          # stable id; sessions are keyed by it

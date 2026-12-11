@@ -110,6 +110,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/app/v1/invitations/accept", post(accept_invitation))
         // Phase 2: a workspace's numbers, messages, keys, webhook, usage and audit log.
         .merge(crate::app_core::routes())
+        // Phase 4: billing, the owner's.
+        .merge(crate::app_billing::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             accounts::authenticate,
@@ -117,6 +119,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
     public
         .merge(guarded)
         .merge(private)
+        // The public pricing, and the printable invoice's stylesheet and script.
+        .merge(crate::app_billing::public_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             accounts::same_origin,
@@ -157,11 +161,26 @@ pub(crate) struct WorkspaceView {
     role: String,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
+    /// Its subscription (`null`: it is not billed): status, trial end, paid period's end.
+    billing: Option<serde_json::Value>,
 }
 
 impl From<WorkspaceRow> for WorkspaceView {
     fn from(w: WorkspaceRow) -> Self {
+        let rfc = |at: Option<OffsetDateTime>| {
+            at.and_then(|at| {
+                at.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+        };
         Self {
+            billing: w.billing_status.as_ref().map(|status| {
+                json!({
+                    "status": status,
+                    "trial_ends_at": rfc(w.trial_ends_at),
+                    "paid_until": rfc(w.paid_until),
+                })
+            }),
             display_name: w.display_name.unwrap_or_else(|| w.name.clone()),
             id: w.id,
             name: w.name,
@@ -1330,6 +1349,8 @@ async fn create_workspace(
         }
         Err(e) => return Err(e.into()),
     };
+    // A trial of the plan, with billing on.
+    crate::billing::start_subscription(&mut tx, &state, id, now).await?;
     let target = id.to_string();
     Audit {
         actor: &user.actor(),
@@ -1341,7 +1362,9 @@ async fn create_workspace(
         Some(id),
         "workspace.create",
         Some(("workspace", &target)),
-        json!({ "name": req.name, "plan": plan }),
+        json!({ "name": req.name, "plan": plan,
+                "trial_days": state.config.billing.enabled
+                    .then_some(state.config.billing.trial_days) }),
     )
     .await?;
     tx.commit().await?;

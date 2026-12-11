@@ -31,6 +31,8 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     /// HTTP client for deliveries to tenant webhook endpoints.
     pub webhook_http: reqwest::Client,
+    /// HTTP client for the payment providers (`src/payments.rs`).
+    pub billing_http: reqwest::Client,
     /// Cancelled when the process is asked to stop: workers finish what they hold and take
     /// nothing new.
     pub shutdown: CancellationToken,
@@ -47,6 +49,7 @@ impl AppState {
             db,
             policy: HealthPolicy::new(&config.health, &config.limits),
             webhook_http: webhooks::build_client(&config.webhooks)?,
+            billing_http: crate::payments::build_client()?,
             config: Arc::new(config),
             nodes: Arc::new(nodes),
             limiter: Arc::new(RateLimiter::new()),

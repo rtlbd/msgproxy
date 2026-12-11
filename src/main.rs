@@ -15,7 +15,7 @@ use msgproxy::config::Provider;
 use msgproxy::config::{self, Config};
 use msgproxy::error::ApiError;
 use msgproxy::nodes::NodeRegistry;
-use msgproxy::ops::{self, LimitArg, PlanChange, Who, parse_limit};
+use msgproxy::ops::{self, LimitArg, PlanChange, PriceChange, Who, parse_limit, parse_price};
 use msgproxy::state::AppState;
 use msgproxy::store::AuditFilter;
 use msgproxy::{api, auth, quota, server, store, webhooks};
@@ -172,6 +172,14 @@ enum PlanCommand {
         /// Sessions a tenant may have. 0 (the default for a new plan): it cannot create any.
         #[arg(long, value_parser = parse_limit)]
         max_sessions: Option<LimitArg>,
+        /// A price, repeatable: CURRENCY:INTERVAL:AMOUNT with BDT or USD, month or year, and
+        /// the amount in the currency's unit (`BDT:month:1500`, `USD:year:150.50`), or `none`
+        /// to remove it (`USD:year:none`). Prices not given stay.
+        #[arg(long = "price", value_parser = parse_price)]
+        prices: Vec<PriceChange>,
+        /// Offer the plan on the pricing page and in the App (`true`), or not (`false`).
+        #[arg(long)]
+        public: Option<bool>,
     },
     /// Delete a plan no tenant is on.
     Delete { name: String },
@@ -664,11 +672,13 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
     match cmd {
         PlanCommand::List => {
             println!(
-                "NAME\tREQUESTS/MIN\tBURST\tMESSAGES/DAY\tMESSAGES/MONTH\tMAX QUEUED\tMAX SESSIONS\tTENANTS"
+                "NAME\tREQUESTS/MIN\tBURST\tMESSAGES/DAY\tMESSAGES/MONTH\tMAX QUEUED\tMAX SESSIONS\tTENANTS\tPUBLIC\tPRICES"
             );
+            let public = store::public_plan_names(db).await?;
+            let prices = store::plan_prices(db, None).await?;
             for p in store::list_plans(db).await? {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     p.name,
                     limit_text(p.requests_per_minute),
                     limit_text(p.burst),
@@ -677,6 +687,12 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
                     limit_text(p.max_queued),
                     limit_text(p.max_sessions),
                     store::plan_tenant_count(db, &p.name).await?,
+                    if public.contains(&p.name) {
+                        "yes"
+                    } else {
+                        "no"
+                    },
+                    prices_text(&prices, &p.name),
                 );
             }
         }
@@ -688,6 +704,8 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
             messages_per_month,
             max_queued,
             max_sessions,
+            prices,
+            public,
         } => {
             let change = PlanChange {
                 requests_per_minute,
@@ -696,6 +714,8 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
                 messages_per_month,
                 max_queued,
                 max_sessions,
+                public,
+                prices,
             };
             let (new, _) = ops::set_plan(db, Who::cli(operator), &name, &change)
                 .await
@@ -709,6 +729,13 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
                 limit_text(new.max_queued),
                 limit_text(new.max_sessions),
             );
+            let public = store::plan_public(db, &name).await?.unwrap_or(false);
+            let prices = store::plan_prices(db, Some(&name)).await?;
+            println!(
+                "{name}\tpublic {}\tprices {}",
+                if public { "yes" } else { "no" },
+                prices_text(&prices, &name)
+            );
         }
         PlanCommand::Delete { name } => {
             ops::delete_plan(db, Who::cli(operator), &name)
@@ -718,6 +745,26 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
         }
     }
     Ok(())
+}
+
+/// A plan's prices for a listing: `BDT 1,500.00/month, USD 15.00/month`, or `none`.
+fn prices_text(prices: &[store::PriceRow], plan: &str) -> String {
+    let text: Vec<String> = prices
+        .iter()
+        .filter(|p| p.plan == plan)
+        .map(|p| {
+            format!(
+                "{}/{}",
+                msgproxy::billing::money(p.amount, &p.currency),
+                p.cycle
+            )
+        })
+        .collect();
+    if text.is_empty() {
+        "none".to_owned()
+    } else {
+        text.join(", ")
+    }
 }
 
 async fn tenant_id(db: &sqlx::PgPool, name: &str) -> anyhow::Result<uuid::Uuid> {

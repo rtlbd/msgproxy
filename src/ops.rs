@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::json;
 use sqlx::PgPool;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::audit::{Actor, Record};
@@ -94,6 +95,59 @@ pub struct PlanChange {
     pub messages_per_month: Option<LimitArg>,
     pub max_queued: Option<LimitArg>,
     pub max_sessions: Option<LimitArg>,
+    /// Offered on the pricing page (`Some`), or as it was.
+    pub public: Option<bool>,
+    /// Prices to set or (amount `None`) remove; the others stay.
+    pub prices: Vec<PriceChange>,
+}
+
+/// A plan's price for one currency and period length: set, or removed (`amount` `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriceChange {
+    pub currency: String,
+    /// `month` or `year`.
+    pub cycle: String,
+    /// In the currency's minor unit (poisha, cents).
+    pub amount: Option<i64>,
+}
+
+/// A price on the command line: `BDT:month:1500` (in the currency's unit, up to two decimals)
+/// or `USD:year:none` to remove it.
+pub fn parse_price(s: &str) -> Result<PriceChange, String> {
+    let mut parts = s.split(':');
+    let (Some(currency), Some(cycle), Some(amount), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("expected CURRENCY:INTERVAL:AMOUNT, e.g. BDT:month:1500".into());
+    };
+    let change = PriceChange {
+        currency: currency.to_ascii_uppercase(),
+        cycle: cycle.to_ascii_lowercase(),
+        amount: match amount.to_ascii_lowercase().as_str() {
+            "none" => None,
+            text => Some(
+                crate::billing::parse_decimal(text)
+                    .ok_or("the amount must be a number with up to two decimals, or `none`")?,
+            ),
+        },
+    };
+    check_price(&change)?;
+    Ok(change)
+}
+
+fn check_price(p: &PriceChange) -> Result<(), String> {
+    if !crate::billing::is_currency(&p.currency) {
+        return Err(format!("currency {:?} must be BDT or USD", p.currency));
+    }
+    if !crate::billing::is_cycle(&p.cycle) {
+        return Err(format!("interval {:?} must be month or year", p.cycle));
+    }
+    if p.amount
+        .is_some_and(|a| !(0..=1_000_000_000_000).contains(&a))
+    {
+        return Err("a price must be 0 to 10 000 000 000".into());
+    }
+    Ok(())
 }
 
 /// The plan after `change`: a limit that was not given keeps its current value.
@@ -187,7 +241,21 @@ pub async fn set_plan(
     // Locked, so that two changes of one plan do not merge into each other's old values.
     let current = store::plan_by_name_for_update(&mut tx, name).await?;
     let new = merge_plan(name, current.as_ref(), change).map_err(|e| invalid("invalid_plan", e))?;
+    for price in &change.prices {
+        check_price(price).map_err(|e| invalid("invalid_plan", e))?;
+    }
     store::upsert_plan(&mut *tx, &new, now).await?;
+    if let Some(public) = change.public {
+        store::set_plan_public(&mut *tx, name, public).await?;
+    }
+    for p in &change.prices {
+        store::set_plan_price(&mut *tx, name, &p.currency, &p.cycle, p.amount, now).await?;
+    }
+    let prices: Vec<serde_json::Value> = change
+        .prices
+        .iter()
+        .map(|p| json!({ "currency": p.currency, "interval": p.cycle, "amount": p.amount }))
+        .collect();
     who.record(
         None,
         "plan.set",
@@ -199,6 +267,8 @@ pub async fn set_plan(
             "messages_per_month": new.messages_per_month,
             "max_queued": new.max_queued,
             "max_sessions": new.max_sessions,
+            "public": change.public,
+            "prices": prices,
             "created": current.is_none(),
         }),
         now,
@@ -1169,6 +1239,213 @@ pub async fn set_user_disabled(
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+// ---- billing ------------------------------------------------------------------------------------
+
+fn not_billed() -> ApiError {
+    ApiError::conflict("not_billed", "the tenant has no subscription")
+}
+
+/// Marks an open invoice paid by a bank transfer (`reference`: the bank's, or the transfer's
+/// note): a `bank` payment is recorded and applied as a provider's would be, in one
+/// transaction.
+pub async fn record_bank_payment(
+    state: &AppState,
+    who: Who<'_>,
+    invoice_id: Uuid,
+    reference: &str,
+) -> Result<store::PaymentRow, ApiError> {
+    let reference = reference.trim();
+    if reference.is_empty() || reference.chars().count() > 200 {
+        return Err(invalid(
+            "invalid_reference",
+            "reference must be 1 to 200 characters: the transfer's reference",
+        ));
+    }
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    let invoice = store::invoice(&mut *tx, None, invoice_id)
+        .await?
+        .ok_or_else(|| ApiError::Missing("no such invoice".into()))?;
+    store::lock_subscription(&mut tx, invoice.tenant_id)
+        .await?
+        .ok_or_else(not_billed)?;
+    let invoice = store::lock_invoice(&mut tx, invoice_id)
+        .await?
+        .ok_or_else(|| ApiError::Missing("no such invoice".into()))?;
+    if invoice.status != "open" {
+        return Err(ApiError::conflict(
+            "invoice_not_open",
+            format!("the invoice is {}", invoice.status),
+        ));
+    }
+    let payment_id = Uuid::new_v4();
+    store::insert_payment(&mut *tx, payment_id, &invoice, crate::payments::BANK, now).await?;
+    match crate::billing::apply_payment(&mut tx, state, payment_id, Some(reference), who, now)
+        .await?
+    {
+        crate::billing::Applied::Paid { .. } => {}
+        other => return Err(anyhow!("a bank payment was not applied: {other:?}").into()),
+    }
+    tx.commit().await?;
+    store::payment(&state.db, None, payment_id)
+        .await?
+        .ok_or_else(|| anyhow!("the payment is gone").into())
+}
+
+/// Applies a payment that waits for review (an operator checked it).
+pub async fn accept_payment(
+    state: &AppState,
+    who: Who<'_>,
+    payment_id: Uuid,
+) -> Result<store::PaymentRow, ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    let payment = store::payment(&mut *tx, None, payment_id)
+        .await?
+        .ok_or_else(|| ApiError::Missing("no such payment".into()))?;
+    if payment.status != "review" {
+        return Err(ApiError::conflict(
+            "not_in_review",
+            format!(
+                "the payment is {}: only one in review is accepted",
+                payment.status
+            ),
+        ));
+    }
+    match crate::billing::apply_payment(&mut tx, state, payment_id, None, who, now).await? {
+        crate::billing::Applied::Paid { .. } => {}
+        crate::billing::Applied::Review(reason) => {
+            // Rolled back: nothing changes.
+            return Err(ApiError::conflict("invoice_not_open", reason));
+        }
+        other => return Err(anyhow!("the payment was not applied: {other:?}").into()),
+    }
+    tx.commit().await?;
+    store::payment(&state.db, None, payment_id)
+        .await?
+        .ok_or_else(|| anyhow!("the payment is gone").into())
+}
+
+/// Records a refund made at the provider (msgproxy sends no money itself). The subscription
+/// does not change: suspend the tenant if it should stop.
+pub async fn record_refund(
+    db: &PgPool,
+    who: Who<'_>,
+    payment_id: Uuid,
+    amount: i64,
+    reason: Option<&str>,
+) -> Result<store::PaymentRow, ApiError> {
+    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    if reason.is_some_and(|r| r.chars().count() > MAX_REASON_CHARS) {
+        return Err(invalid(
+            "invalid_reason",
+            format!("the reason is at most {MAX_REASON_CHARS} characters"),
+        ));
+    }
+    let now = OffsetDateTime::now_utc();
+    let mut tx = db.begin().await?;
+    let payment = store::lock_payment(&mut tx, payment_id)
+        .await?
+        .ok_or_else(|| ApiError::Missing("no such payment".into()))?;
+    if !matches!(payment.status.as_str(), "paid" | "review") {
+        return Err(ApiError::conflict(
+            "not_paid",
+            format!(
+                "the payment is {}: there is nothing to refund",
+                payment.status
+            ),
+        ));
+    }
+    let left = payment.amount - payment.refunded;
+    if amount <= 0 || amount > left {
+        return Err(invalid(
+            "invalid_amount",
+            format!(
+                "amount must be 1 to {left} ({} left to refund)",
+                crate::billing::money(left, &payment.currency)
+            ),
+        ));
+    }
+    let refund = store::insert_refund(&mut tx, &payment, amount, reason, now)
+        .await?
+        .ok_or_else(|| invalid("invalid_amount", "more than was paid"))?;
+    let target = payment_id.to_string();
+    who.record(
+        Some(payment.tenant_id),
+        "billing.refund",
+        Some(("payment", &target)),
+        json!({ "refund": refund, "amount": amount, "currency": payment.currency,
+                "reason": reason }),
+        now,
+    )
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    store::payment(db, None, payment_id)
+        .await?
+        .ok_or_else(|| anyhow!("the payment is gone").into())
+}
+
+/// Most days a trial is extended by at once.
+pub const MAX_TRIAL_EXTENSION_DAYS: i64 = 365;
+
+/// Extends a tenant's trial by `days` (from its end, or from now when it has ended). Only
+/// where there is a trial: a subscription that never paid. A suspension billing made for the
+/// trial's end is lifted.
+pub async fn extend_trial(
+    db: &PgPool,
+    who: Who<'_>,
+    tenant_id: Uuid,
+    days: i64,
+) -> Result<store::SubscriptionRow, ApiError> {
+    if !(1..=MAX_TRIAL_EXTENSION_DAYS).contains(&days) {
+        return Err(invalid(
+            "invalid_days",
+            format!("days must be 1 to {MAX_TRIAL_EXTENSION_DAYS}"),
+        ));
+    }
+    let now = OffsetDateTime::now_utc();
+    let mut tx = db.begin().await?;
+    let s = store::lock_subscription(&mut tx, tenant_id)
+        .await?
+        .ok_or_else(not_billed)?;
+    let had_trial = s.trial_ends_at.is_some() && s.current_period_end.is_none();
+    if !had_trial || !matches!(s.status.as_str(), "trialing" | "past_due" | "suspended") {
+        return Err(ApiError::conflict(
+            "no_trial",
+            "only a trial is extended: this subscription has paid, or was cancelled",
+        ));
+    }
+    let ends = s.trial_ends_at.unwrap_or(now).max(now) + time::Duration::days(days);
+    let mut u = s.update();
+    u.status = "trialing";
+    u.trial_ends_at = Some(ends);
+    u.past_due_since = None;
+    u.reminded_for = None;
+    if s.suspended_tenant {
+        if store::tenant_status(&mut *tx, tenant_id).await? == "suspended" {
+            store::set_tenant_status(&mut *tx, tenant_id, "active", None, now).await?;
+        }
+        u.suspended_tenant = false;
+    }
+    store::update_subscription(&mut *tx, tenant_id, &u, now).await?;
+    let target = tenant_id.to_string();
+    who.record(
+        Some(tenant_id),
+        "billing.trial_extended",
+        Some(("subscription", &target)),
+        json!({ "days": days, "from": s.trial_ends_at.and_then(|t| t.format(&Rfc3339).ok()),
+                "trial_ends_at": ends.format(&Rfc3339).ok(), "before": s.status }),
+        now,
+    )
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    store::subscription(db, tenant_id)
+        .await?
+        .ok_or_else(|| anyhow!("the subscription is gone").into())
 }
 
 #[cfg(test)]
