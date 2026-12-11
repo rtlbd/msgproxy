@@ -1491,6 +1491,7 @@ async fn operators_see_payments_and_revenue_and_mark_record_and_extend(db: PgPoo
         .get(h, &format!("/console/v1/billing/invoices?tenant={id}"))
         .await;
     let invoice_id = invoices["invoices"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(invoices["invoices"][0]["tenant"]["name"], "acme-ltd");
     let (status, page) = console
         .call(
             h,
@@ -1695,4 +1696,46 @@ fn prices_on_the_command_line_are_in_the_currencys_unit() {
     ] {
         assert!(ops::parse_price(bad).is_err(), "{bad}");
     }
+}
+
+#[sqlx::test]
+async fn a_bank_transfer_starts_with_an_invoice_the_owner_asks_for(db: PgPool) {
+    let b = billing_harness(db, "").await;
+    let h = &b.h;
+    let (browser, id) = owner(h).await;
+    let uri = format!("{}/invoice", base(id));
+    let (status, body) = browser.post(h, &uri, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let invoice = &body["invoice"];
+    assert_eq!(invoice["status"], "open");
+    assert_eq!(invoice["kind"], "renewal");
+    assert_eq!(invoice["total"], DEFAULT_BDT_TOTAL);
+    assert_eq!(invoice["number"], "INV-000001");
+    // Asked again: the same invoice, audited once.
+    let (_, again) = browser.post(h, &uri, json!({})).await;
+    assert_eq!(again["invoice"]["id"], invoice["id"]);
+    let issued = actions(h, id)
+        .await
+        .into_iter()
+        .filter(|a| a == "billing.invoice")
+        .count();
+    assert_eq!(issued, 1);
+    // The owner's only.
+    let stranger = member(h, "stranger@example.com").await;
+    let (status, _) = stranger.post(h, &uri, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // An operator marks it paid.
+    let console = operator(h).await;
+    let (status, body) = console
+        .post(
+            h,
+            &format!(
+                "/console/v1/billing/invoices/{}/bank-payment",
+                invoice["id"].as_str().unwrap()
+            ),
+            json!({ "reference": "INV-000001" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(subscription(h, id).await.0, "active");
 }

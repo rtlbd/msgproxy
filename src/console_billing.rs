@@ -258,10 +258,12 @@ async fn list_invoices(
         return Err(invalid_query("limit must be 1 to 500"));
     }
     let rows = store::list_invoices(&state.db, q.tenant, q.status.as_deref(), limit).await?;
+    let ids: Vec<Uuid> = rows.iter().map(|i| i.tenant_id).collect();
+    let names = store::tenant_names(&state.db, &ids).await?;
     let mut invoices = Vec::new();
     for i in &rows {
         let mut v = serde_json::to_value(InvoiceView::from(i)).unwrap_or_default();
-        v["tenant"] = json!({ "id": i.tenant_id });
+        v["tenant"] = json!({ "id": i.tenant_id, "name": names.get(&i.tenant_id) });
         invoices.push(v);
     }
     Ok(Json(json!({ "invoices": invoices })))

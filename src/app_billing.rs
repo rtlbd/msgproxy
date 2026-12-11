@@ -45,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         .route(&format!("{w}/plan"), post(change_plan))
         .route(&format!("{w}/cancel"), post(cancel))
         .route(&format!("{w}/checkout"), post(checkout))
+        .route(&format!("{w}/invoice"), post(issue_invoice))
         .route(&format!("{w}/invoices"), get(list_invoices))
         .route(&format!("{w}/invoices/{{invoice_id}}"), get(get_invoice))
         .route(
@@ -600,6 +601,44 @@ async fn cancel(
     Ok(Json(json!({
         "subscription": subscription_json(&s, Policy::of(&state.config.billing)),
     })))
+}
+
+/// `POST …/billing/invoice`: the next period's invoice, issued now (or the open one), for paying
+/// by bank transfer with its number as the reference. An operator marks it paid.
+async fn issue_invoice(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    user: User,
+    id: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let m = owner(&state, &user, id).await?;
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    m.caller.recheck(&mut tx).await?;
+    let s = store::lock_subscription(&mut tx, m.caller.tenant_id)
+        .await?
+        .ok_or_else(not_billed)?;
+    let existed = store::lock_open_invoice(&mut tx, s.tenant_id, "renewal")
+        .await?
+        .is_some();
+    let invoice = billing::renewal_invoice(&mut tx, &state, &s, now).await?;
+    if !existed {
+        let ip = ctx.ip_text();
+        let target = invoice.id.to_string();
+        m.audit(
+            &ctx,
+            ip.as_deref(),
+            "billing.invoice",
+            Some(("invoice", &target)),
+            json!({ "invoice": billing::invoice_number(invoice.number), "amount": invoice.total,
+                    "currency": invoice.currency }),
+            now,
+        )
+        .write(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "invoice": InvoiceView::from(&invoice) })))
 }
 
 // ---- paying -------------------------------------------------------------------------------------

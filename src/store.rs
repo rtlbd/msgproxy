@@ -5680,6 +5680,19 @@ pub async fn payment_event_seen(
 }
 
 /// A tenant as people read its name: its display name, else its slug.
+/// The short names of tenants, by id (for lists that show which tenant each row is).
+pub async fn tenant_names(
+    db: impl PgExecutor<'_>,
+    ids: &[Uuid],
+) -> sqlx::Result<std::collections::HashMap<Uuid, String>> {
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM tenants WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn tenant_label(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Result<String> {
     sqlx::query_scalar("SELECT COALESCE(display_name, name) FROM tenants WHERE id = $1")
         .bind(tenant_id)
