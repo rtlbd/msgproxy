@@ -111,6 +111,7 @@ pub fn subscription_json(s: &SubscriptionRow, policy: Policy) -> Value {
         "status": s.status,
         "plan": s.plan,
         "next_plan": s.next_plan,
+        "next_plan_at": rfc(s.next_plan_at),
         "currency": s.currency,
         "interval": s.cycle,
         "trial_ends_at": rfc(s.trial_ends_at),
@@ -445,6 +446,17 @@ async fn change_plan(
     let s = store::lock_subscription(&mut tx, m.caller.tenant_id)
         .await?
         .ok_or_else(not_billed)?;
+    if let (Some(next), Some(at)) = (&s.next_plan, s.next_plan_at) {
+        // A period is paid for at that plan's price: a change now would undo what was paid.
+        return Err(ApiError::conflict(
+            "plan_change_pending",
+            format!(
+                "a period is paid for on the {next:?} plan from {}: change the plan once it has \
+                 started",
+                at.date()
+            ),
+        ));
+    }
     let same = req.plan == s.plan;
     if !same && store::plan_public(&mut *tx, &req.plan).await? != Some(true) {
         return Err(ApiError::invalid(

@@ -75,6 +75,8 @@ const MESSAGES: Record<string, string> = {
   wrong_currency: "That way of paying takes another currency. Change the billing currency first.",
   invoice_not_open: "That invoice is already paid or void.",
   nothing_to_pay: "There is nothing to pay right now.",
+  plan_change_pending:
+    "The next period is already paid for on another plan. Change the plan once that period has started.",
   provider_unavailable: "The payment page could not be opened. Try again in a minute.",
 
   // The Console (docs/console-api.md).
@@ -126,6 +128,7 @@ const PREFER_SERVER = new Set([
   "configured_node",
   "invalid_amount",
   "no_price",
+  "plan_change_pending",
 ]);
 
 export function errorMessage(error: unknown): string {

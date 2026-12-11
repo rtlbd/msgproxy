@@ -398,6 +398,8 @@ export interface Subscription {
   status: BillingStatus;
   plan: string;
   next_plan: string | null;
+  /** When `next_plan`, paid for in advance, takes over; `null`: at the period's end. */
+  next_plan_at: string | null;
   currency: Currency;
   interval: Interval;
   trial_ends_at: string | null;

@@ -1739,3 +1739,153 @@ async fn a_bank_transfer_starts_with_an_invoice_the_owner_asks_for(db: PgPool) {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(subscription(h, id).await.0, "active");
 }
+
+// ---- review fixes -------------------------------------------------------------------------------
+
+/// Pays the workspace's next period by a bank transfer an operator marks paid.
+async fn pay_by_bank(h: &Harness, browser: &Browser, id: Uuid, reference: &str) {
+    let invoice = open_invoice(h, browser, id).await;
+    let actor = cli();
+    let paid = ops::record_bank_payment(&h.state, Who::cli(&actor), invoice, reference)
+        .await
+        .unwrap();
+    assert_eq!(paid.status, "paid");
+}
+
+#[sqlx::test]
+async fn a_cheaper_plan_paid_in_advance_starts_with_the_period_it_paid_for(db: PgPool) {
+    let Billing { h, .. } = billing_harness(db, "").await;
+    let (browser, id) = owner(&h).await;
+    // Paid during the trial: the period follows the trial.
+    pay_by_bank(&h, &browser, id, "TRX-1").await;
+    let (status, _, first_end, _) = subscription(&h, id).await;
+    assert_eq!(status, "active");
+    let first_end = first_end.unwrap();
+    assert_eq!(tenant(&h, id).await.1, "default");
+
+    // A cheaper plan for the next period, which is paid at once, in advance.
+    let (status, body) = browser
+        .post(&h, &format!("{}/plan", base(id)), json!({ "plan": "lite" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["change"], "at_period_end");
+    pay_by_bank(&h, &browser, id, "TRX-2").await;
+    let paid: (String, i64) = sqlx::query_as(
+        "SELECT plan, subtotal FROM invoices WHERE tenant_id = $1 AND status = 'paid' \
+         ORDER BY number DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(paid, ("lite".to_owned(), 50_000));
+    assert_eq!(tenant(&h, id).await.1, "default", "the paid period runs on");
+
+    // Another plan change would undo what was paid for.
+    let (status, body) = browser
+        .post(
+            &h,
+            &format!("{}/plan", base(id)),
+            json!({ "plan": "default" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "plan_change_pending");
+
+    billing::tick(&h.state, first_end - time::Duration::SECOND)
+        .await
+        .unwrap();
+    assert_eq!(tenant(&h, id).await.1, "default");
+    // The period paid at the cheaper plan's price is on the cheaper plan.
+    billing::tick(&h.state, first_end + time::Duration::SECOND)
+        .await
+        .unwrap();
+    assert_eq!(tenant(&h, id).await.1, "lite");
+    let (status, _, _, next) = subscription(&h, id).await;
+    assert_eq!((status.as_str(), next), ("active", None));
+    assert!(
+        actions(&h, id)
+            .await
+            .contains(&"billing.plan_switch".to_owned())
+    );
+    // And nothing more happens until that period ends.
+    assert_eq!(
+        billing::tick(&h.state, first_end + time::Duration::DAY)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[sqlx::test]
+async fn an_upgrade_invoice_does_not_buy_a_period_paid_for_after_it(db: PgPool) {
+    let Billing { h, .. } = billing_harness(db, "").await;
+    let (browser, id) = owner(&h).await;
+    pay_by_bank(&h, &browser, id, "TRX-1").await;
+    // The paid period runs from yesterday.
+    let now = OffsetDateTime::now_utc();
+    sqlx::query(
+        "UPDATE subscriptions SET current_period_start = $2, current_period_end = $3 \
+         WHERE tenant_id = $1",
+    )
+    .bind(id)
+    .bind(now - time::Duration::days(1))
+    .bind(now + time::Duration::days(29))
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    let (status, body) = browser
+        .post(&h, &format!("{}/plan", base(id)), json!({ "plan": "pro" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["change"], "upgrade");
+    let upgrade: Uuid = body["invoice"]["id"].as_str().unwrap().parse().unwrap();
+
+    // The next period is paid for (at the plan it is on) before the upgrade is.
+    pay_by_bank(&h, &browser, id, "TRX-2").await;
+    let actor = cli();
+    let late = ops::record_bank_payment(&h.state, Who::cli(&actor), upgrade, "TRX-3").await;
+    assert!(
+        late.is_err(),
+        "the upgrade's price was for the rest of the first period only"
+    );
+    assert_eq!(tenant(&h, id).await.1, "default");
+
+    // Upgrading again prices the rest of both periods.
+    let (status, body) = browser
+        .post(&h, &format!("{}/plan", base(id)), json!({ "plan": "pro" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let subtotal = body["invoice"]["subtotal"].as_i64().unwrap();
+    // (300,000 − 100,000) × (29 days + a month) / a month.
+    assert!(subtotal > 200_000 + 150_000, "{subtotal}");
+}
+
+#[sqlx::test]
+async fn the_periodic_check_is_not_held_up_by_subscriptions_with_nothing_to_do(db: PgPool) {
+    let Billing { h, .. } = billing_harness(db, "").await;
+    let (_, id) = owner(&h).await;
+    set_plan(&h, "free", &[("BDT", 0)], true).await;
+    let at = OffsetDateTime::now_utc() + time::Duration::days(15);
+    // More than a batch of free trials ending soon (no reminder for them), sorted first.
+    for n in 0..150_u32 {
+        let tenant_id: Uuid = format!("00000000-0000-4000-8000-{n:012}").parse().unwrap();
+        sqlx::query("INSERT INTO tenants (id, name, plan) VALUES ($1, $2, 'free')")
+            .bind(tenant_id)
+            .bind(format!("free-{n}"))
+            .execute(&h.state.db)
+            .await
+            .unwrap();
+        msgproxy::store::insert_subscription(
+            &h.state.db,
+            tenant_id,
+            "BDT",
+            at + time::Duration::DAY,
+            at,
+        )
+        .await
+        .unwrap();
+    }
+    billing::tick(&h.state, at).await.unwrap();
+    assert_eq!(subscription(&h, id).await.0, "past_due");
+}

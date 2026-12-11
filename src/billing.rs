@@ -105,7 +105,9 @@ pub fn vat_of(subtotal: i64, bp: i32) -> i64 {
 }
 
 /// What is left of a period to pay for when moving to a dearer plan at `now`: the difference
-/// of the prices for the part of the period that remains, rounded up to a minor unit.
+/// of the prices for the part of the period that remains, rounded up to a minor unit. A period
+/// paid for in advance (it starts after `now`) has the rest of the running one before it, at
+/// the same rate: more than one period's difference is left.
 pub fn prorate(
     difference: i64,
     now: OffsetDateTime,
@@ -116,7 +118,7 @@ pub fn prorate(
         return 0;
     }
     let total = (end - start).whole_seconds();
-    let left = (end - now.max(start)).whole_seconds();
+    let left = (end - now).whole_seconds();
     let n = i128::from(difference) * i128::from(left);
     let d = i128::from(total.max(1));
     i64::try_from((n + d - 1) / d).unwrap_or(difference)
@@ -181,6 +183,8 @@ pub enum Step {
     RenewFree { from: OffsetDateTime },
     /// The trial or the period ended and the subscription was cancelled for then.
     Cancel,
+    /// A period paid for in advance at another plan's price started: the tenant moves to it.
+    SwitchPlan { plan_at: OffsetDateTime },
     /// The payment is later than the grace period: `suspended`, and so is the tenant.
     Suspend,
 }
@@ -218,6 +222,11 @@ pub fn next_step(
             ends(end, Step::RemindTrialEnding { ends_at: end })
         }
         "active" => {
+            if let (Some(_), Some(at)) = (&s.next_plan, s.next_plan_at)
+                && at <= now
+            {
+                return Some(Step::SwitchPlan { plan_at: at });
+            }
             let end = s.current_period_end?;
             ends(end, Step::RemindRenewal { ends_at: end })
         }
@@ -456,25 +465,31 @@ async fn send(
 pub async fn tick(state: &AppState, now: OffsetDateTime) -> anyhow::Result<usize> {
     let policy = Policy::of(&state.config.billing);
     let mut changed = 0;
-    let mut seen = std::collections::HashSet::new();
+    let mut after = None;
     loop {
+        // Paged by id: a subscription left as it is (nothing to do, or another instance holds
+        // it) is not read again, and never keeps the ones after it waiting.
         let due = store::due_subscriptions(
             &state.db,
             now,
             now + policy.reminder,
             now - policy.grace,
+            after,
             BATCH,
         )
         .await?;
-        let fresh: Vec<Uuid> = due.into_iter().filter(|id| seen.insert(*id)).collect();
-        if fresh.is_empty() {
+        let Some(last) = due.last().copied() else {
             return Ok(changed);
-        }
-        for tenant_id in fresh {
-            if step_one(state, tenant_id, now, policy).await? {
+        };
+        for tenant_id in &due {
+            if step_one(state, *tenant_id, now, policy).await? {
                 changed += 1;
             }
         }
+        if i64::try_from(due.len()).unwrap_or(0) < BATCH {
+            return Ok(changed);
+        }
+        after = Some(last);
     }
 }
 
@@ -543,11 +558,30 @@ async fn apply_step(
                 mail::renewal_due(&label, &date_text(ends_at), &link),
             )
         }
+        Step::SwitchPlan { plan_at } => {
+            u.next_plan = None;
+            u.next_plan_at = None;
+            if let Some(plan) = s.next_plan.as_deref() {
+                store::set_tenant_plan(&mut *conn, s.tenant_id, plan).await?;
+            }
+            store::update_subscription(&mut *conn, s.tenant_id, &u, now).await?;
+            write_audit(
+                conn,
+                s.tenant_id,
+                "billing.plan_switch",
+                json!({ "from": s.plan, "to": s.next_plan,
+                        "at": plan_at.format(&Rfc3339).unwrap_or_default() }),
+                now,
+            )
+            .await?;
+            return Ok(());
+        }
         Step::PastDue { since } => {
             u.status = "past_due";
             u.past_due_since = Some(since);
             new_plan = s.next_plan.as_deref();
             u.next_plan = None;
+            u.next_plan_at = None;
             store::void_open_invoices(&mut *conn, s.tenant_id, Some("upgrade"), now).await?;
             let suspends = since + policy.grace;
             (
@@ -562,6 +596,7 @@ async fn apply_step(
             u.reminded_for = None;
             new_plan = s.next_plan.as_deref();
             u.next_plan = None;
+            u.next_plan_at = None;
             store::void_open_invoices(&mut *conn, s.tenant_id, None, now).await?;
             write_audit(
                 conn,
@@ -581,6 +616,7 @@ async fn apply_step(
             u.status = "cancelled";
             u.cancel_at_period_end = false;
             u.next_plan = None;
+            u.next_plan_at = None;
             u.suspended_tenant =
                 suspend_tenant(conn, s.tenant_id, "billing: the subscription ended", now).await?
                     || s.suspended_tenant;
@@ -761,8 +797,14 @@ pub async fn apply_payment(
     let (start, end) = if invoice.kind == "upgrade" {
         plan_now = Some(invoice.plan.as_str());
         u.next_plan = None;
+        u.next_plan_at = None;
+        // A renewal still open was priced at the plan it leaves.
+        store::void_open_invoices(&mut *conn, s.tenant_id, Some("renewal"), now).await?;
         (invoice.period_start, invoice.period_end)
     } else {
+        // An upgrade still open was priced for the period that ran when it was asked for, not
+        // for the one this pays for: asked for again, it is priced for both.
+        store::void_open_invoices(&mut *conn, s.tenant_id, Some("upgrade"), now).await?;
         let (start, end) = paid_period(&s, &invoice.cycle, now);
         u.status = "active";
         u.cycle = &invoice.cycle;
@@ -774,8 +816,18 @@ pub async fn apply_payment(
         if start <= now {
             plan_now = Some(invoice.plan.as_str());
             u.next_plan = None;
+            u.next_plan_at = None;
+        } else if invoice.plan != s.plan {
+            // Paid in advance at another plan's price: the tenant moves to it when the period
+            // it paid for starts (or stays with an earlier one already paid for it).
+            u.next_plan = Some(invoice.plan.as_str());
+            u.next_plan_at = match (s.next_plan.as_deref(), s.next_plan_at) {
+                (Some(plan), Some(at)) if plan == invoice.plan => Some(at),
+                _ => Some(start),
+            };
         } else {
-            u.next_plan = (invoice.plan != s.plan).then_some(invoice.plan.as_str());
+            u.next_plan = None;
+            u.next_plan_at = None;
         }
         if s.suspended_tenant {
             if store::tenant_status(&mut *conn, s.tenant_id).await? == "suspended" {
@@ -915,6 +967,7 @@ mod tests {
             current_period_end: None,
             cancel_at_period_end: false,
             next_plan: None,
+            next_plan_at: None,
             past_due_since: None,
             suspended_tenant: false,
             reminded_for: None,
@@ -988,6 +1041,11 @@ mod tests {
         // Rounded up to a minor unit.
         assert_eq!(prorate(1, datetime!(2026-12-30 0:00 UTC), start, end), 1);
         assert_eq!(prorate(1000, end, start, end), 0);
+        // Paid in advance: the rest of the running period comes on top, at the same rate.
+        assert_eq!(
+            prorate(1000, datetime!(2026-11-16 0:00 UTC), start, end),
+            1500
+        );
         assert_eq!(prorate(-5, start, start, end), 0);
     }
 
@@ -1062,6 +1120,25 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn a_plan_paid_for_in_advance_takes_over_when_its_period_starts() {
+        let mut s = sub("active");
+        let start = datetime!(2027-01-15 0:00 UTC);
+        s.current_period_start = Some(start);
+        s.current_period_end = Some(datetime!(2027-02-15 0:00 UTC));
+        s.next_plan = Some("lite".into());
+        s.next_plan_at = Some(start);
+        let before = datetime!(2027-01-14 0:00 UTC);
+        assert_eq!(next_step(&s, Some(100), before, POLICY), None);
+        assert_eq!(
+            next_step(&s, Some(100), start, POLICY),
+            Some(Step::SwitchPlan { plan_at: start })
+        );
+        // A change waiting for the period's end does not take over before it.
+        s.next_plan_at = None;
+        assert_eq!(next_step(&s, Some(100), start, POLICY), None);
     }
 
     #[test]

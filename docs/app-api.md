@@ -391,7 +391,7 @@ The billing page in one answer:
 {
   "enabled": true,
   "subscription": {
-    "status": "trialing", "plan": "default", "next_plan": null,
+    "status": "trialing", "plan": "default", "next_plan": null, "next_plan_at": null,
     "currency": "BDT", "interval": "month",
     "trial_ends_at": "2026-12-25T10:00:00Z",
     "current_period_start": null, "current_period_end": null,
@@ -421,10 +421,17 @@ would be invoiced now (`null` when the plan has no price in the workspace's curr
 interval). `providers` are those configured; each takes one currency. `invoices` and `payments`
 are the latest 20.
 
+A renewal paid before the running period ends buys the period after it. When that period is
+paid at another plan's price (a downgrade chosen for the period's end), `next_plan` is that
+plan and `next_plan_at` when the paid period starts: the workspace moves to it then
+(`billing.plan_switch`). `next_plan_at` is `null` for a change that waits for the end of the
+period paid for. Paying a renewal voids an open upgrade invoice (it was priced for the running
+period only), and paying an upgrade voids an open renewal invoice (priced at the old plan).
+
 | | |
 |---|---|
 | `PUT …/billing/details` | `{"name", "address", "tax_id", "email", "currency"}`, each optional; `""` clears. Printed on invoices issued from now on. `name` one line, at most 200 characters; `address` 500; `tax_id` (BIN/VAT) 50 (`422 invalid_details`); `email`, an accounts address that also gets receipts (`422 invalid_email`); `currency` `BDT` or `USD` (`422 invalid_currency`): changing it voids the open invoices. Audited as `billing.details`. |
-| `POST …/billing/plan` | `{"plan": "pro", "interval": "month"}` (`interval` optional, `month` or `year`: `422 invalid_interval`). A plan that is not public: `422 unknown_plan`; without a price in the workspace's currency and that interval: `409 no_price`. Answers `{"change", "invoice"}`: `now` during a trial or while unpaid (the plan changes at once); `upgrade` while paid for a dearer plan (an invoice for the difference over the rest of the period, prorated, with VAT; the plan changes when it is paid); `at_period_end` for anything else while paid (`next_plan`); `none`. Audited as `billing.plan_change`. |
+| `POST …/billing/plan` | `{"plan": "pro", "interval": "month"}` (`interval` optional, `month` or `year`: `422 invalid_interval`). A plan that is not public: `422 unknown_plan`; without a price in the workspace's currency and that interval: `409 no_price`. Answers `{"change", "invoice"}`: `now` during a trial or while unpaid (the plan changes at once); `upgrade` while paid for a dearer plan (an invoice for the difference over the rest of the period, prorated, with VAT; the plan changes when it is paid); `at_period_end` for anything else while paid (`next_plan`); `none`. An upgrade after the next period was already paid for is priced for the rest of the running period and the whole next one. While a period paid for in advance on another plan has yet to start (`next_plan` with `next_plan_at`): `409 plan_change_pending`, as a change would undo what was paid. Audited as `billing.plan_change`. |
 | `POST …/billing/cancel` | `{"cancel": true}` ends the subscription with its trial or period (no reminders); `{"cancel": false}` keeps it. Only a trial or a paid period: `409 nothing_to_cancel`. Audited as `billing.cancel` or `billing.resume`. |
 | `POST …/billing/checkout` | `{"provider": "sslcommerz", "invoice_id": "…"}`: opens the provider's hosted checkout for an open invoice, or (without `invoice_id`) the next period's, issued now or the open one. `201 {"payment_id", "url", "invoice"}`: send the browser to `url`. `422 unknown_provider`; `409 provider_not_configured`; `404` (another workspace's invoice); `409 invoice_not_open`; `422 wrong_currency` (the provider takes the other currency: change it in the details); `409 nothing_to_pay`; `503 provider_unavailable` (the provider did not open the checkout; the payment is marked failed). Audited as `billing.checkout`. |
 | `POST …/billing/invoice` | The next period's invoice, issued now (or the open one): `{"invoice"}`, for paying by bank transfer with its number as the reference. An operator marks it paid. Audited as `billing.invoice` when issued. |
@@ -469,7 +476,8 @@ Billing records, in the transaction of each change: by the owner `billing.detail
 `billing.plan_change`, `billing.cancel`, `billing.resume`, `billing.checkout`,
 `billing.invoice`; by msgproxy itself (actor type `system`, component `billing`)
 `billing.trial_reminder`, `billing.renewal_reminder`, `billing.past_due`, `billing.suspended`,
-`billing.cancelled`, `billing.renewed` (a free plan's period), `billing.payment` (with the
+`billing.cancelled`, `billing.renewed` (a free plan's period), `billing.plan_switch` (a period
+paid for in advance on another plan started), `billing.payment` (with the
 provider, amount and new period), `billing.payment_failed`, `billing.payment_cancelled` and
 `billing.payment_review`; by operators `billing.trial_extended`, `billing.refund` and
 `billing.payment` for a bank transfer or an accepted payment.

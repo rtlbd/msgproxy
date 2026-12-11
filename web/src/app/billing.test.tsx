@@ -40,6 +40,7 @@ function sub(overrides: Partial<Subscription> = {}): Subscription {
     status: "trialing",
     plan: "default",
     next_plan: null,
+    next_plan_at: null,
     currency: "BDT",
     interval: "month",
     trial_ends_at: new Date(now + 10 * DAY).toISOString(),

@@ -271,9 +271,9 @@ function PeriodPanel({ page, sub }: { page: Page; sub: Subscription }) {
       <p className={cx("mt-1", s.tone === "error" ? "font-semibold text-brick" : s.tone === "warning" ? "font-semibold text-ink" : "text-ink")}>
         {s.text}
       </p>
-      {sub.next_plan && sub.current_period_end && (
+      {sub.next_plan && (sub.next_plan_at ?? sub.current_period_end) && (
         <p className="mt-1 text-moss">
-          Moves to the {sub.next_plan} plan on {formatDate(sub.current_period_end)}.
+          Moves to the {sub.next_plan} plan on {formatDate(sub.next_plan_at ?? sub.current_period_end ?? "")}.
         </p>
       )}
       {sub.cancel_at_period_end && (

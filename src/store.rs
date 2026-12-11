@@ -4943,6 +4943,8 @@ pub struct SubscriptionRow {
     pub current_period_end: Option<OffsetDateTime>,
     pub cancel_at_period_end: bool,
     pub next_plan: Option<String>,
+    /// When `next_plan`, paid for in advance, takes over (`None`: at the period's end).
+    pub next_plan_at: Option<OffsetDateTime>,
     pub past_due_since: Option<OffsetDateTime>,
     pub suspended_tenant: bool,
     pub reminded_for: Option<OffsetDateTime>,
@@ -4958,7 +4960,7 @@ macro_rules! subscription_columns {
     () => {
         "s.tenant_id, t.plan, s.status, s.currency, s.cycle, s.trial_ends_at, \
          s.current_period_start, s.current_period_end, s.cancel_at_period_end, s.next_plan, \
-         s.past_due_since, s.suspended_tenant, s.reminded_for, s.billing_name, \
+         s.next_plan_at, s.past_due_since, s.suspended_tenant, s.reminded_for, s.billing_name, \
          s.billing_address, s.billing_tax_id, s.billing_email, s.status_changed_at, \
          s.created_at"
     };
@@ -5036,28 +5038,34 @@ pub async fn try_lock_subscription(
 }
 
 /// Subscriptions that may have something to do at `now`: a trial or period ending within
-/// `remind_from - now` (and not reminded yet) or ended, or a payment late since before
-/// `late_before`.
+/// `remind_from - now` (and not reminded yet) or ended, a plan paid for in advance taking over,
+/// or a payment late since before `late_before`. In `tenant_id` order, after `after`: the
+/// periodic check pages through them, so that subscriptions it leaves as they are (a free plan
+/// near its period's end, say) never hide the others.
 pub async fn due_subscriptions(
     db: &PgPool,
     now: OffsetDateTime,
     remind_until: OffsetDateTime,
     late_before: OffsetDateTime,
+    after: Option<Uuid>,
     limit: i64,
 ) -> sqlx::Result<Vec<Uuid>> {
     sqlx::query_scalar(
         "SELECT tenant_id FROM subscriptions WHERE \
+            ($5::uuid IS NULL OR tenant_id > $5) AND ( \
             (status = 'trialing' AND (trial_ends_at <= $1 OR (trial_ends_at <= $2 \
                 AND reminded_for IS DISTINCT FROM trial_ends_at))) \
-         OR (status = 'active' AND (current_period_end <= $1 OR (current_period_end <= $2 \
+         OR (status = 'active' AND (current_period_end <= $1 OR next_plan_at <= $1 \
+                OR (current_period_end <= $2 \
                 AND reminded_for IS DISTINCT FROM current_period_end))) \
-         OR (status = 'past_due' AND past_due_since <= $3) \
+         OR (status = 'past_due' AND past_due_since <= $3)) \
          ORDER BY tenant_id LIMIT $4",
     )
     .bind(now)
     .bind(remind_until)
     .bind(late_before)
     .bind(limit)
+    .bind(after)
     .fetch_all(db)
     .await
 }
@@ -5073,6 +5081,7 @@ pub struct SubscriptionUpdate<'a> {
     pub current_period_end: Option<OffsetDateTime>,
     pub cancel_at_period_end: bool,
     pub next_plan: Option<&'a str>,
+    pub next_plan_at: Option<OffsetDateTime>,
     pub past_due_since: Option<OffsetDateTime>,
     pub suspended_tenant: bool,
     pub reminded_for: Option<OffsetDateTime>,
@@ -5089,6 +5098,7 @@ impl SubscriptionRow {
             current_period_end: self.current_period_end,
             cancel_at_period_end: self.cancel_at_period_end,
             next_plan: self.next_plan.as_deref(),
+            next_plan_at: self.next_plan_at,
             past_due_since: self.past_due_since,
             suspended_tenant: self.suspended_tenant,
             reminded_for: self.reminded_for,
@@ -5107,7 +5117,8 @@ pub async fn update_subscription(
             status_changed_at = CASE WHEN status = $2 THEN status_changed_at ELSE $12 END, \
             status = $2, cycle = $3, trial_ends_at = $4, current_period_start = $5, \
             current_period_end = $6, cancel_at_period_end = $7, next_plan = $8, \
-            past_due_since = $9, suspended_tenant = $10, reminded_for = $11, updated_at = $12 \
+            past_due_since = $9, suspended_tenant = $10, reminded_for = $11, updated_at = $12, \
+            next_plan_at = $13 \
          WHERE tenant_id = $1",
     )
     .bind(tenant_id)
@@ -5122,6 +5133,7 @@ pub async fn update_subscription(
     .bind(u.suspended_tenant)
     .bind(u.reminded_for)
     .bind(now)
+    .bind(u.next_plan_at)
     .execute(db)
     .await?;
     Ok(())
