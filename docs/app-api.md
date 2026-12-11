@@ -188,8 +188,12 @@ These routes need a login and are limited per address like the login itself.
 | `developer` | Everything a viewer can; API keys, the webhook endpoint and its events, test messages, the audit log |
 | `viewer` | Read the workspace, its members, overview, numbers, message log (without texts), inbound messages (without texts) and usage; leave it |
 
-Only admins and the owner see message texts (outbound and inbound, and the parameters of
-templates); the others see a text's length and its first 20 characters.
+Only admins and the owner see message texts (outbound and inbound, the text of a message an
+inbound one quotes, and the parameters of templates); the others see a text's length and its
+first 20 characters. This is what the dashboard shows, not a boundary against developers: a
+developer can create an API key and read an inbound message's event with `GET /v1/events/{id}`,
+or point the webhook endpoint at a server of their own, and so read inbound texts. Give the
+developer role only to people who may read them.
 
 A workspace the caller is not a member of answers `404`, whether it exists or not.
 

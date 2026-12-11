@@ -961,7 +961,8 @@ async fn inbound_messages_are_listed_with_texts_for_admins_only(db: PgPool) {
         "message": {
             "id": "false_8801712345678@c.us_AAA", "from": TO, "chat_id": format!("{TO}@c.us"),
             "sender_name": "Karim", "type": "text", "text": "Where is my parcel?",
-            "sent_at": "2026-11-28T10:00:00Z", "media": null
+            "sent_at": "2026-11-28T10:00:00Z", "media": null,
+            "quoted": { "id": "true_8801712345678@c.us_BBB", "text": "Your code is 482913" }
         }
     });
     let receive = || async {
@@ -1004,6 +1005,12 @@ async fn inbound_messages_are_listed_with_texts_for_admins_only(db: PgPool) {
     let event_id = str_of(&inbound["messages"][0], "event_id").to_owned();
     let (_, event) = dev.get(&h, &format!("{base}/events/{event_id}")).await;
     assert_eq!(event["payload"]["data"]["message"]["text"], Value::Null);
+    // Nor the text of the message it answers.
+    assert_eq!(
+        event["payload"]["data"]["message"]["quoted"]["text"],
+        Value::Null
+    );
+    assert!(!event.to_string().contains("482913"), "{event}");
     assert_eq!(event["payload"]["data"]["message"]["from"], TO);
     let (_, event) = ana.get(&h, &format!("{base}/events/{event_id}")).await;
     assert_eq!(

@@ -1392,15 +1392,23 @@ async fn get_event(
     Ok(Json(view))
 }
 
-/// An event's payload with the texts it carries removed.
+/// An event's payload with the texts it carries removed: the message's own, and that of the
+/// message it quotes.
 pub fn without_texts(mut payload: Value) -> Value {
+    fn blank(object: Option<&mut serde_json::Map<String, Value>>) {
+        if let Some(object) = object
+            && object.contains_key("text")
+        {
+            object.insert("text".to_owned(), Value::Null);
+        }
+    }
     if let Some(message) = payload
         .get_mut("data")
         .and_then(|d| d.get_mut("message"))
         .and_then(Value::as_object_mut)
-        && message.contains_key("text")
     {
-        message.insert("text".to_owned(), Value::Null);
+        blank(message.get_mut("quoted").and_then(Value::as_object_mut));
+        blank(Some(message));
     }
     payload
 }
@@ -1711,6 +1719,13 @@ mod tests {
         let out = without_texts(p);
         assert_eq!(out["data"]["message"]["text"], Value::Null);
         assert_eq!(out["data"]["message"]["from"], "880");
+        let quoting = json!({"data": {"message": {
+            "text": "yes", "quoted": {"id": "q1", "text": "your code is 4821"}
+        }}});
+        let out = without_texts(quoting);
+        assert_eq!(out["data"]["message"]["text"], Value::Null);
+        assert_eq!(out["data"]["message"]["quoted"]["text"], Value::Null);
+        assert_eq!(out["data"]["message"]["quoted"]["id"], "q1");
         let other = json!({"data": {"message": {"status": "sent"}}});
         assert_eq!(without_texts(other.clone()), other);
     }
