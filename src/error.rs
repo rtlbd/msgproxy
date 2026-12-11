@@ -22,6 +22,12 @@ pub enum ApiError {
     TooManyAttempts { retry_after: u64 },
     #[error("{0}")]
     NotFound(&'static str),
+    /// [`ApiError::NotFound`] with a message that names what is missing (the Console, the CLI).
+    #[error("{0}")]
+    Missing(String),
+    /// The tenant is suspended: it may read, not send.
+    #[error("{0}")]
+    PaymentRequired(String),
     #[error("{message}")]
     Invalid { code: &'static str, message: String },
     #[error("this Idempotency-Key was already used for a different request")]
@@ -90,7 +96,8 @@ impl ApiError {
             ApiError::TooManyAttempts { .. } => {
                 (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts")
             }
-            ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            ApiError::NotFound(_) | ApiError::Missing(_) => (StatusCode::NOT_FOUND, "not_found"),
+            ApiError::PaymentRequired(_) => (StatusCode::PAYMENT_REQUIRED, "payment_required"),
             ApiError::Invalid { code, .. } => (StatusCode::UNPROCESSABLE_ENTITY, code),
             ApiError::IdempotencyKeyReused => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "idempotency_key_reused")
@@ -104,6 +111,16 @@ impl ApiError {
             ApiError::QuotaExceeded { .. } => (StatusCode::TOO_MANY_REQUESTS, "quota_exceeded"),
             ApiError::QueueFull { .. } => (StatusCode::TOO_MANY_REQUESTS, "queue_full"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        }
+    }
+}
+
+impl ApiError {
+    /// The error for a person at the CLI: the message, or the cause of an internal error.
+    pub fn into_cli(self) -> anyhow::Error {
+        match self {
+            ApiError::Internal(e) => e,
+            other => anyhow::anyhow!("{other}"),
         }
     }
 }

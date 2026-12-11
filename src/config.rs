@@ -44,6 +44,8 @@ pub struct Config {
     #[serde(default)]
     pub app: AppConfig,
     #[serde(default)]
+    pub console: ConsoleConfig,
+    #[serde(default)]
     pub email: EmailConfig,
     #[serde(default)]
     pub stats: StatsConfig,
@@ -445,6 +447,36 @@ impl Default for AppConfig {
     }
 }
 
+/// The operator Console (`/console/v1`, `docs/console-api.md`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConsoleConfig {
+    /// `/console/v1` exists only when true (and the App is enabled: operators are its users).
+    pub enabled: bool,
+    /// Where operators open the Console, e.g. `https://console.example.com` (no path). A browser
+    /// request to `/console/v1` that changes something must come from here. Default: `app.url`.
+    pub url: Option<String>,
+    /// Hours a Console login lasts.
+    pub session_hours: u32,
+}
+
+impl Default for ConsoleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            session_hours: 12,
+        }
+    }
+}
+
+impl ConsoleConfig {
+    /// The origin browser requests to the Console come from.
+    pub fn origin<'a>(&'a self, app: &'a AppConfig) -> Option<&'a str> {
+        self.url.as_deref().or(app.url.as_deref())
+    }
+}
+
 /// The daily message counts of the dashboard's charts (`message_stats_daily`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -807,6 +839,9 @@ impl Config {
         if let Err(reason) = self.check_app() {
             return bad(reason);
         }
+        if let Err(reason) = self.check_console() {
+            return bad(reason);
+        }
         if self.trusted_proxy_hops > 16 {
             return bad("trusted_proxy_hops must be 0..=16".into());
         }
@@ -914,6 +949,31 @@ impl Config {
                 );
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// The `[console]` section.
+    fn check_console(&self) -> Result<(), String> {
+        let c = &self.console;
+        if !c.enabled {
+            return Ok(());
+        }
+        if !self.app.enabled {
+            return Err(
+                "console.enabled needs app.enabled: operators log in with their App account".into(),
+            );
+        }
+        if let Some(url) = &c.url
+            && !is_origin(url)
+        {
+            return Err(
+                "console.url must be http(s)://host[:port] without a path, query or trailing /"
+                    .into(),
+            );
+        }
+        if !(1..=720).contains(&c.session_hours) {
+            return Err("console.session_hours must be 1..=720".into());
         }
         Ok(())
     }
@@ -1050,6 +1110,45 @@ mod tests {
         assert_eq!(c.limits.message_ttl_secs, 3_600);
         assert_eq!(c.nodes[0].timeout_secs, 30);
         assert!(c.node("node-1").is_some());
+    }
+
+    #[test]
+    fn the_console_needs_the_app_and_a_valid_origin() {
+        let with = |extra: &str| {
+            let c = Config::parse(&format!("{MINIMAL}\n{extra}")).unwrap();
+            c.validate().map(|()| c).map_err(|e| e.to_string())
+        };
+        let app = "[app]\nenabled = true\nurl = \"https://app.example.com\"\n\
+                   [email]\nfrom = \"m <m@example.com>\"\nlog_only = true\n";
+        let off = with(app).unwrap();
+        assert!(!off.console.enabled);
+        assert_eq!(off.console.session_hours, 12);
+        let err = with("[console]\nenabled = true\n").unwrap_err();
+        assert!(err.contains("app.enabled"), "{err}");
+        let same = with(&format!("{app}[console]\nenabled = true\n")).unwrap();
+        assert_eq!(
+            same.console.origin(&same.app),
+            Some("https://app.example.com"),
+            "without its own url the Console is on the App's origin"
+        );
+        let own = with(&format!(
+            "{app}[console]\nenabled = true\nurl = \"https://console.example.com\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            own.console.origin(&own.app),
+            Some("https://console.example.com")
+        );
+        let err = with(&format!(
+            "{app}[console]\nenabled = true\nurl = \"https://console.example.com/x\"\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("console.url"), "{err}");
+        let err = with(&format!(
+            "{app}[console]\nenabled = true\nsession_hours = 0\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("console.session_hours"), "{err}");
     }
 
     #[test]

@@ -88,6 +88,12 @@ pub fn router(state: AppState) -> Router {
     } else {
         Router::new()
     };
+    // The operator Console, only when it is enabled (it needs the App: operators are its users).
+    let console_routes = if state.config.console.enabled && state.config.app.enabled {
+        crate::console::router(&state)
+    } else {
+        Router::new()
+    };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -105,6 +111,7 @@ pub fn router(state: AppState) -> Router {
         )
         .merge(tenant_routes)
         .merge(app_routes)
+        .merge(console_routes)
         .fallback(|| async { ApiError::NotFound("no such route") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(
@@ -554,6 +561,16 @@ pub async fn accept(
                 limit,
                 retry_after: u64::try_from(left.whole_seconds()).unwrap_or(0) + 1,
             });
+        }
+        Accepted::Suspended => {
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "suspended")]);
+            return Err(ApiError::PaymentRequired(
+                "this workspace is suspended: it cannot send messages until it is reinstated \
+                 (reading still works)"
+                    .into(),
+            ));
         }
         Accepted::QueueFull { limit } => {
             tracing::info!(tenant_id = %caller.tenant_id, limit, "message refused: queue full");

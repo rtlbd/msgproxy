@@ -34,6 +34,9 @@ use crate::store;
 pub const COOKIE_NAME: &str = "mp_session";
 /// The path the cookie is sent to: the accounts API only.
 pub const COOKIE_PATH: &str = "/app";
+/// The path of the Console's login cookie: the Console's API only. The same name on another
+/// path: a browser sends each login to its own API and never the other.
+pub const CONSOLE_COOKIE_PATH: &str = "/console";
 pub const CSRF_HEADER: HeaderName = HeaderName::from_static("x-csrf-token");
 
 pub const SESSION_TOKEN_PREFIX: &str = "mps_";
@@ -210,9 +213,14 @@ impl Role {
 
 /// The `Set-Cookie` of a new login.
 pub fn session_cookie(token: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
+    session_cookie_at(COOKIE_PATH, token, max_age_secs, secure)
+}
+
+/// The `Set-Cookie` of a new login for the API under `path`.
+pub fn session_cookie_at(path: &str, token: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
     let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{COOKIE_NAME}={token}; Path={COOKIE_PATH}; Max-Age={max_age_secs}; HttpOnly; \
+        "{COOKIE_NAME}={token}; Path={path}; Max-Age={max_age_secs}; HttpOnly; \
          SameSite=Lax{secure}"
     ))
     .expect("a cookie of token characters is a valid header value")
@@ -220,9 +228,14 @@ pub fn session_cookie(token: &str, max_age_secs: i64, secure: bool) -> HeaderVal
 
 /// The `Set-Cookie` that removes the login cookie.
 pub fn clear_cookie(secure: bool) -> HeaderValue {
+    clear_cookie_at(COOKIE_PATH, secure)
+}
+
+/// The `Set-Cookie` that removes the login cookie of the API under `path`.
+pub fn clear_cookie_at(path: &str, secure: bool) -> HeaderValue {
     let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{COOKIE_NAME}=; Path={COOKIE_PATH}; Max-Age=0; HttpOnly; SameSite=Lax{secure}"
+        "{COOKIE_NAME}=; Path={path}; Max-Age=0; HttpOnly; SameSite=Lax{secure}"
     ))
     .expect("a constant cookie is a valid header value")
 }
@@ -263,13 +276,23 @@ pub struct User {
     pub two_factor_enabled: bool,
     pub session_id: Uuid,
     pub csrf_token: String,
+    /// A Console login: an operator, who sees a workspace only read-only ("view as tenant")
+    /// and acts as an operator in the audit log.
+    pub console: bool,
 }
 
 impl User {
     pub fn actor(&self) -> Actor {
-        Actor::User {
-            id: self.id,
-            email: self.email.clone(),
+        if self.console {
+            Actor::Console {
+                id: self.id,
+                email: self.email.clone(),
+            }
+        } else {
+            Actor::User {
+                id: self.id,
+                email: self.email.clone(),
+            }
         }
     }
 
@@ -298,13 +321,25 @@ impl<S: Send + Sync> FromRequestParts<S> for User {
     }
 }
 
-/// Middleware of every `/app` route: a request that changes something and comes from a browser
-/// on another origin than `app.url` is refused. (A browser always sends `Origin` with such a
-/// request; a client that is not a browser sends none and is not subject to CSRF.)
+/// The origin a browser request to `path` must come from: the Console's for `/console`,
+/// else the App's.
+pub fn expected_origin<'a>(state: &'a AppState, path: &str) -> Option<&'a str> {
+    if path.starts_with("/console/") {
+        state.config.console.origin(&state.config.app)
+    } else {
+        state.config.app.url.as_deref()
+    }
+}
+
+/// Middleware of every `/app` and `/console` route: a request that changes something and
+/// comes from a browser on another origin than `app.url` (`console.url` for the Console) is
+/// refused. (A browser always sends `Origin` with such a request; a client that is not a
+/// browser sends none and is not subject to CSRF.)
 pub async fn same_origin(State(state): State<AppState>, request: Request, next: Next) -> Response {
     if !is_safe(request.method())
         && let Some(origin) = request.headers().get(ORIGIN)
-        && state.config.app.url.as_deref().map(str::as_bytes) != Some(origin.as_bytes())
+        && expected_origin(&state, request.uri().path()).map(str::as_bytes)
+            != Some(origin.as_bytes())
     {
         return ApiError::Forbidden {
             code: "cross_origin",
@@ -317,20 +352,72 @@ pub async fn same_origin(State(state): State<AppState>, request: Request, next: 
 
 /// Middleware of the `/app` routes that need a login: finds the login of the cookie, checks
 /// `X-CSRF-Token` on requests that change something, and notes when the login was last used.
-pub async fn authenticate(
-    State(state): State<AppState>,
-    mut request: Request,
-    next: Next,
-) -> Response {
+pub async fn authenticate(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let Some(token) = session_token(request.headers()) else {
         return ApiError::NotLoggedIn.into_response();
     };
     let now = OffsetDateTime::now_utc();
-    let row = match store::authenticate_user_session(&state.db, &hash_token(token), now).await {
+    let row =
+        match store::authenticate_user_session(&state.db, &hash_token(token), now, false).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return ApiError::NotLoggedIn.into_response(),
+            Err(e) => return ApiError::from(e).into_response(),
+        };
+    admit(&state, request, next, row, false, now).await
+}
+
+/// What the Console answers anyone who is not a logged-in operator: nothing is there.
+pub fn console_hidden() -> Response {
+    ApiError::NotFound("no such route").into_response()
+}
+
+/// Middleware of the `/console` routes that need a login: a Console login of a user who is
+/// still an operator, with two-factor login still on. Anybody else is told there is nothing
+/// here (`404`), so the Console does not reveal itself; an operator whose two-factor login was
+/// turned off is told to turn it on.
+pub async fn authenticate_console(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = session_token(request.headers()) else {
+        return console_hidden();
+    };
+    let now = OffsetDateTime::now_utc();
+    let row = match store::authenticate_user_session(&state.db, &hash_token(token), now, true).await
+    {
         Ok(Some(row)) => row,
-        Ok(None) => return ApiError::NotLoggedIn.into_response(),
+        Ok(None) => return console_hidden(),
         Err(e) => return ApiError::from(e).into_response(),
     };
+    if row.operator_since.is_none() {
+        return console_hidden();
+    }
+    if row.totp_enabled_at.is_none() {
+        return two_factor_required().into_response();
+    }
+    admit(&state, request, next, row, true, now).await
+}
+
+/// The refusal of an operator without two-factor login.
+pub fn two_factor_required() -> ApiError {
+    ApiError::Forbidden {
+        code: "two_factor_required",
+        message: "operators must have two-factor login on to use the Console: turn it on in \
+                  the App (Account, Two-factor login), then log in to the Console again"
+            .into(),
+    }
+}
+
+/// The rest of [`authenticate`] and [`authenticate_console`] for a login that was found.
+async fn admit(
+    state: &AppState,
+    mut request: Request,
+    next: Next,
+    row: store::SessionAuthRow,
+    console: bool,
+    now: OffsetDateTime,
+) -> Response {
     if !is_safe(request.method()) {
         let given = request
             .headers()
@@ -340,8 +427,10 @@ pub async fn authenticate(
         if !bool::from(given.ct_eq(row.csrf_token.as_bytes())) {
             return ApiError::Forbidden {
                 code: "csrf",
-                message: "missing or wrong X-CSRF-Token: send the csrf_token of GET /app/v1/me"
-                    .into(),
+                message: format!(
+                    "missing or wrong X-CSRF-Token: send the csrf_token of GET /{}/v1/me",
+                    if console { "console" } else { "app" }
+                ),
             }
             .into_response();
         }
@@ -359,6 +448,7 @@ pub async fn authenticate(
         two_factor_enabled: row.totp_enabled_at.is_some(),
         session_id: row.session_id,
         csrf_token: row.csrf_token,
+        console,
     });
     next.run(request).await
 }

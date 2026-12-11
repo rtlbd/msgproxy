@@ -679,6 +679,7 @@ async fn plan_of(h: &Harness, sql: &'static str, binds: PlanBinds) -> String {
     let query = sqlx::query_scalar::<_, String>(explain);
     let rows = match binds {
         PlanBinds::Waiting(tenant) => query.bind(tenant).bind(10_001_i64),
+        PlanBinds::Since(since) => query.bind(since),
         PlanBinds::ClaimMessages => query
             .bind(now)
             .bind(now + time::Duration::minutes(1))
@@ -714,6 +715,8 @@ enum PlanBinds {
     ListMessages(Uuid, Option<&'static str>),
     ClaimMessages,
     ClaimEvents,
+    /// A time only.
+    Since(OffsetDateTime),
 }
 
 #[sqlx::test]
@@ -794,6 +797,14 @@ async fn the_queue_cap_and_the_claims_read_only_their_partial_indexes(db: PgPool
             .unwrap()
             .is_empty()
     );
+}
+
+#[sqlx::test]
+async fn the_consoles_sends_per_minute_read_only_the_last_minutes(db: PgPool) {
+    let h = harness(db).await;
+    let since = OffsetDateTime::now_utc() - time::Duration::minutes(60);
+    let plan = plan_of(&h, store::SENDS_PER_MINUTE_SQL, PlanBinds::Since(since)).await;
+    assert!(plan.contains("message_attempts_started"), "{plan}");
 }
 
 #[sqlx::test]

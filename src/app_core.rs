@@ -54,6 +54,19 @@ pub const CHART_DAYS: i64 = 30;
 /// Messages read from the database at a time while a CSV export streams.
 const EXPORT_PAGE: i64 = 500;
 
+/// The pages a viewer reads, under `w` (a path ending in the workspace id, `{id}`). Only
+/// reads: the Console mounts these for an operator's "view as tenant".
+pub fn viewer_routes(w: &str) -> Router<AppState> {
+    Router::new()
+        .route(&format!("{w}/overview"), get(overview))
+        .route(&format!("{w}/usage"), get(usage))
+        .route(&format!("{w}/sessions"), get(list_sessions))
+        .route(&format!("{w}/sessions/{{session_id}}"), get(get_session))
+        .route(&format!("{w}/messages"), get(list_messages))
+        .route(&format!("{w}/messages/{{message_id}}"), get(get_message))
+        .route(&format!("{w}/inbound"), get(list_inbound))
+}
+
 pub fn routes() -> Router<AppState> {
     let w = "/app/v1/workspaces/{id}";
     Router::new()
@@ -123,7 +136,7 @@ async fn member(
     tenant_id: Uuid,
     min: Role,
 ) -> Result<Member, ApiError> {
-    let workspace = store::user_workspace(&state.db, user.id, tenant_id)
+    let workspace = crate::app_api::workspace_of(state, user, tenant_id)
         .await?
         .ok_or(ApiError::NotFound(NO_WORKSPACE))?;
     let role = require(&workspace.role, min)?;
@@ -134,7 +147,9 @@ async fn member(
             plan,
             actor: user.actor(),
             api_key_id: None,
-            member: Some((user.id, min)),
+            // An operator viewing the workspace has no membership to check again (and only
+            // reads: the Console mounts only the pages a viewer may read).
+            member: (!user.console).then_some((user.id, min)),
         },
         workspace,
         role,
@@ -900,7 +915,19 @@ async fn get_message(
 ) -> Result<Json<Value>, ApiError> {
     let (tenant_id, message_id) = both_ids(path, "no such message")?;
     let m = member(&state, &user, tenant_id, Role::Viewer).await?;
-    let tenant_id = m.caller.tenant_id;
+    Ok(Json(
+        message_page(&state, m.caller.tenant_id, message_id, m.reads_texts()).await?,
+    ))
+}
+
+/// A message's page: the message, what was asked, every attempt, its timeline and its events.
+/// The text, and a template's parameters, only `with_text`.
+pub async fn message_page(
+    state: &AppState,
+    tenant_id: Uuid,
+    message_id: Uuid,
+    with_text: bool,
+) -> Result<Value, ApiError> {
     let view = store::message_view(&state.db, tenant_id, message_id)
         .await?
         .ok_or(ApiError::NotFound("no such message"))?;
@@ -926,9 +953,9 @@ async fn get_message(
     let mut events = Vec::new();
     // Oldest first, as the timeline.
     for row in event_rows.into_iter().rev() {
-        events.push(event_view(&state, row).await?);
+        events.push(event_view(state, row).await?);
     }
-    let reads = m.reads_texts();
+    let reads = with_text;
     let template = request.template.map(|t| {
         let t = t.0;
         json!({
@@ -953,7 +980,7 @@ async fn get_message(
         })
         .collect();
     let body = request.body;
-    Ok(Json(json!({
+    Ok(json!({
         "message": MessageResponse::from(view),
         "text": if reads && template.is_none() { Some(body.clone()) } else { None },
         "text_visible": reads,
@@ -970,7 +997,7 @@ async fn get_message(
         "attempts": attempts,
         "timeline": steps,
         "events": events,
-    })))
+    }))
 }
 
 /// `POST …/messages`: a test message, by the same path as `POST /v1/messages` (checks, plan
@@ -1483,6 +1510,7 @@ async fn audit_logs(
         before: q.before,
         actor_type: q.actor_type,
         actor_id: q.actor_id.filter(|a| !a.is_empty()),
+        ..AuditFilter::default()
     };
     Ok(Json(api::audit_page(&state, filter, q.limit).await?))
 }

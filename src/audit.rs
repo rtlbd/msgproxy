@@ -19,6 +19,9 @@ pub enum Actor {
     System { component: &'static str },
     /// A person logged in to the dashboard, by user id and e-mail address.
     User { id: Uuid, email: String },
+    /// An operator logged in to the Console, by user id and e-mail address. Recorded as
+    /// `operator`, like the CLI, with the user's id.
+    Console { id: Uuid, email: String },
 }
 
 /// One thing that was done. Borrowed pieces are assembled into a [`store::AuditEntry`].
@@ -43,6 +46,7 @@ impl Actor {
             Actor::Operator { user } => ("operator", None, Some(user)),
             Actor::System { component } => ("system", None, Some(component)),
             Actor::User { id, email } => ("user", Some(id.to_string()), Some(email)),
+            Actor::Console { id, email } => ("operator", Some(id.to_string()), Some(email)),
         }
     }
 }

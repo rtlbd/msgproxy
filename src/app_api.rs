@@ -126,7 +126,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
 // ---- views --------------------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
-struct UserView {
+pub(crate) struct UserView {
     id: Uuid,
     email: String,
     name: String,
@@ -147,7 +147,7 @@ impl From<&User> for UserView {
 }
 
 #[derive(Debug, Serialize)]
-struct WorkspaceView {
+pub(crate) struct WorkspaceView {
     id: Uuid,
     /// The slug: also the tenant's name in the CLI and the audit log.
     name: String,
@@ -280,11 +280,25 @@ async fn workspace_for(
     let Ok(Path(id)) = id else {
         return Err(ApiError::NotFound(NO_WORKSPACE));
     };
-    let row = store::user_workspace(&state.db, user.id, id)
+    let row = workspace_of(state, user, id)
         .await?
         .ok_or(ApiError::NotFound(NO_WORKSPACE))?;
     require(&row.role, min)?;
     Ok(row)
+}
+
+/// The workspace as `user` sees it: through their membership, or, for an operator in the
+/// Console ("view as tenant"), as a viewer whatever the workspace.
+pub(crate) async fn workspace_of(
+    state: &AppState,
+    user: &User,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<WorkspaceRow>> {
+    if user.console {
+        store::tenant_workspace(&state.db, tenant_id).await
+    } else {
+        store::user_workspace(&state.db, user.id, tenant_id).await
+    }
 }
 
 /// The caller's role, with their membership locked for the transaction: a change by somebody
@@ -504,7 +518,7 @@ async fn resend_verification(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LoginRequest {
+pub(crate) struct LoginRequest {
     email: String,
     password: String,
 }
@@ -516,6 +530,36 @@ async fn login(
     body: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(req) = body.map_err(bad_body)?;
+    password_login(&state, &ctx, &headers, req, Door::App).await
+}
+
+/// Which login is being made: to the App, or to the Console (an operator's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Door {
+    App,
+    Console,
+}
+
+/// Whether `row` may have a login of this kind once every factor is checked. Somebody who is
+/// not an operator is told at the Console's door what a wrong password is told: the Console
+/// does not reveal who may use it. An operator without two-factor login is told to turn it on.
+fn may_enter(row: &UserRow, door: Door) -> Result<(), ApiError> {
+    match door {
+        Door::App => Ok(()),
+        Door::Console if row.operator_since.is_none() => Err(ApiError::InvalidCredentials),
+        Door::Console if row.totp_enabled_at.is_none() => Err(accounts::two_factor_required()),
+        Door::Console => Ok(()),
+    }
+}
+
+/// The first step of a login: the password. Logs in, or asks for the second factor.
+pub(crate) async fn password_login(
+    state: &AppState,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    req: LoginRequest,
+    door: Door,
+) -> Result<Response, ApiError> {
     let now = OffsetDateTime::now_utc();
     let found = match accounts::normalize_email(&req.email) {
         Some(email) => store::user_by_email(&state.db, &email).await?,
@@ -546,6 +590,7 @@ async fn login(
             message: "this account is disabled".into(),
         });
     }
+    may_enter(&row, door)?;
     if row.totp_enabled_at.is_some() {
         // The password was right; the login waits for the second factor. Failed logins are
         // counted on until that is right too.
@@ -559,7 +604,7 @@ async fn login(
         .into_response());
     }
     store::reset_failed_logins(&state.db, row.id).await?;
-    start_login(&state, &ctx, &headers, &row, "password", now).await
+    start_login(state, ctx, headers, &row, "password", now, door).await
 }
 
 /// Creates the login of a person whose every factor was checked: the cookie, the CSRF token.
@@ -570,17 +615,29 @@ async fn start_login(
     row: &UserRow,
     method: &str,
     now: OffsetDateTime,
+    door: Door,
 ) -> Result<Response, ApiError> {
     let (token, hash) = accounts::new_token(SESSION_TOKEN_PREFIX);
     let (csrf_token, _) = accounts::new_token("");
-    let days = state.config.app.session_days;
-    let lifetime = time::Duration::days(i64::from(days));
+    let (lifetime, path, action) = match door {
+        Door::App => (
+            time::Duration::days(i64::from(state.config.app.session_days)),
+            accounts::COOKIE_PATH,
+            "user.login",
+        ),
+        Door::Console => (
+            time::Duration::hours(i64::from(state.config.console.session_hours)),
+            accounts::CONSOLE_COOKIE_PATH,
+            "operator.login",
+        ),
+    };
     let ip = ctx.ip_text();
     let agent = accounts::user_agent(headers);
     let mut tx = state.db.begin().await?;
     let session_id = store::insert_user_session(
         &mut *tx,
         &store::NewUserSession {
+            console: door == Door::Console,
             user_id: row.id,
             token_hash: &hash,
             csrf_token: &csrf_token,
@@ -591,9 +648,15 @@ async fn start_login(
         now,
     )
     .await?;
-    let actor = Actor::User {
-        id: row.id,
-        email: row.email.clone(),
+    let actor = match door {
+        Door::App => Actor::User {
+            id: row.id,
+            email: row.email.clone(),
+        },
+        Door::Console => Actor::Console {
+            id: row.id,
+            email: row.email.clone(),
+        },
     };
     let target = session_id.to_string();
     Audit {
@@ -604,7 +667,7 @@ async fn start_login(
     .write(
         &mut tx,
         None,
-        "user.login",
+        action,
         Some(("login", &target)),
         json!({ "with": method }),
     )
@@ -621,7 +684,8 @@ async fn start_login(
     let mut response = Json(json!({ "user": user, "csrf_token": csrf_token })).into_response();
     response.headers_mut().insert(
         SET_COOKIE,
-        accounts::session_cookie(
+        accounts::session_cookie_at(
+            path,
             &token,
             lifetime.whole_seconds(),
             state.config.app.cookie_secure,
@@ -684,7 +748,7 @@ async fn second_factor(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TwoFactorLoginRequest {
+pub(crate) struct TwoFactorLoginRequest {
     challenge: String,
     code: String,
 }
@@ -698,6 +762,17 @@ async fn login_two_factor(
     body: Result<Json<TwoFactorLoginRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(req) = body.map_err(bad_body)?;
+    two_factor_login(&state, &ctx, &headers, req, Door::App).await
+}
+
+/// The second step of a login: the challenge of the first, and a code.
+pub(crate) async fn two_factor_login(
+    state: &AppState,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    req: TwoFactorLoginRequest,
+    door: Door,
+) -> Result<Response, ApiError> {
     let expired = || {
         ApiError::invalid(
             "invalid_challenge",
@@ -730,7 +805,8 @@ async fn login_two_factor(
             retry_after: left.max(1),
         });
     }
-    let Some(method) = second_factor(&mut tx, &state, &row, &req.code, now).await? else {
+    may_enter(&row, door)?;
+    let Some(method) = second_factor(&mut tx, state, &row, &req.code, now).await? else {
         store::fail_login_challenge(&mut *tx, &hash).await?;
         let failures =
             store::record_failed_login(&mut *tx, row.id, LOCK_AFTER, now + LOCK_FOR).await?;
@@ -741,7 +817,7 @@ async fn login_two_factor(
     store::delete_login_challenge(&mut *tx, &hash).await?;
     store::reset_failed_logins(&mut *tx, row.id).await?;
     tx.commit().await?;
-    start_login(&state, &ctx, &headers, &row, method, now).await
+    start_login(state, ctx, headers, &row, method, now, door).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -949,10 +1025,15 @@ async fn two_factor_recovery_codes(
 }
 
 fn logged_out(state: &AppState) -> Response {
+    logged_out_of(state, accounts::COOKIE_PATH)
+}
+
+/// `204` with the login cookie of the API under `path` removed.
+pub(crate) fn logged_out_of(state: &AppState, path: &str) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(
         SET_COOKIE,
-        accounts::clear_cookie(state.config.app.cookie_secure),
+        accounts::clear_cookie_at(path, state.config.app.cookie_secure),
     );
     response
 }
@@ -1282,7 +1363,7 @@ async fn list_workspaces(
     Ok(Json(json!({ "workspaces": workspaces })))
 }
 
-async fn get_workspace(
+pub(crate) async fn get_workspace(
     State(state): State<AppState>,
     user: User,
     id: Result<Path<Uuid>, PathRejection>,
@@ -1338,7 +1419,7 @@ async fn update_workspace(
 
 // ---- members ------------------------------------------------------------------------------------
 
-async fn list_members(
+pub(crate) async fn list_members(
     State(state): State<AppState>,
     user: User,
     id: Result<Path<Uuid>, PathRejection>,

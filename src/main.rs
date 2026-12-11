@@ -11,15 +11,14 @@ use time::OffsetDateTime;
 use tracing_subscriber::EnvFilter;
 
 use msgproxy::audit::{Actor, Record};
-use msgproxy::breaker::Circuit;
 use msgproxy::config::Provider;
 use msgproxy::config::{self, Config};
-use msgproxy::meta::MetaClient;
-use msgproxy::nodes::{self, NodeRegistry};
-use msgproxy::openwa::NodeClient;
+use msgproxy::error::ApiError;
+use msgproxy::nodes::NodeRegistry;
+use msgproxy::ops::{self, LimitArg, PlanChange, Who, parse_limit};
 use msgproxy::state::AppState;
-use msgproxy::store::{AuditFilter, PlanRow};
-use msgproxy::{api, auth, dispatcher, quota, server, store, webhooks};
+use msgproxy::store::AuditFilter;
+use msgproxy::{api, auth, quota, server, store, webhooks};
 
 #[derive(Parser)]
 #[command(
@@ -81,6 +80,9 @@ enum Command {
     /// The dashboard's daily message counts.
     #[command(subcommand)]
     Stats(StatsCommand),
+    /// The dashboard's users: list them, disable or enable one, make one an operator.
+    #[command(subcommand)]
+    User(UserCommand),
     /// Exit 0 when a running server answers its liveness check (for container healthchecks).
     /// Does not read the configuration.
     Healthcheck {
@@ -99,20 +101,49 @@ enum TenantCommand {
     SetPlan { tenant: String, plan: String },
     /// Show a tenant's plan, usage and queue.
     Usage { tenant: String },
+    /// Suspend a tenant: its messages are refused (402 payment_required); reading still works.
+    Suspend {
+        tenant: String,
+        /// Why, for the audit log and the Console.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Lift a suspension.
+    Reinstate { tenant: String },
+    /// Delete a suspended tenant and everything it has (keys, messages, events, members, its
+    /// audit records). The numbers it created are deleted on their nodes; those assigned to it
+    /// are unassigned. Cannot be undone.
+    Delete {
+        tenant: String,
+        /// The tenant's name again, to confirm.
+        #[arg(long)]
+        confirm: String,
+    },
 }
 
-/// A limit given on the command line: a number, or `none` for no limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LimitArg(Option<i64>);
+#[derive(Subcommand)]
+enum UserCommand {
+    /// List users, with whether they are operators and have two-factor login on.
+    List {
+        /// Only operators.
+        #[arg(long)]
+        operators: bool,
+    },
+    /// Stop a user from logging in; every login of theirs ends.
+    Disable { email: String },
+    /// Let a disabled user log in again.
+    Enable { email: String },
+    /// Make a user an operator (the Console), or stop them being one.
+    #[command(subcommand)]
+    Operator(OperatorCommand),
+}
 
-fn parse_limit(s: &str) -> Result<LimitArg, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "none" | "unlimited" => Ok(LimitArg(None)),
-        text => match text.parse::<i64>() {
-            Ok(n) if n >= 0 => Ok(LimitArg(Some(n))),
-            _ => Err("expected a number that is not negative, or `none`".into()),
-        },
-    }
+#[derive(Subcommand)]
+enum OperatorCommand {
+    /// Let the user log in to the Console. They need two-factor login on to use it.
+    Grant { email: String },
+    /// Stop the user from using the Console; their Console logins end.
+    Revoke { email: String },
 }
 
 #[derive(Subcommand)]
@@ -363,6 +394,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Node(cmd) => node(&db, &config, &operator, cmd).await,
         Command::Webhook(cmd) => webhook(&db, &config, &operator, cmd).await,
         Command::Audit(cmd) => audit_log(&db, cmd).await,
+        Command::User(cmd) => user(&db, &operator, cmd).await,
         Command::Stats(StatsCommand::Recount { days }) => {
             let from = msgproxy::stats::recount_from(OffsetDateTime::now_utc(), days);
             match store::recount_message_stats(&db, from, OffsetDateTime::now_utc()).await? {
@@ -545,29 +577,58 @@ async fn tenant(db: &sqlx::PgPool, operator: &Actor, cmd: TenantCommand) -> anyh
             println!("{id}\t{name}");
         }
         TenantCommand::List => {
-            println!("ID\tNAME\tPLAN\tCREATED");
+            println!("ID\tNAME\tPLAN\tSTATUS\tCREATED");
             for t in store::list_tenants(db).await? {
-                println!("{}\t{}\t{}\t{}", t.id, t.name, t.plan, t.created_at);
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    t.id, t.name, t.plan, t.status, t.created_at
+                );
             }
         }
         TenantCommand::SetPlan { tenant, plan } => {
             let id = tenant_id(db, &tenant).await?;
-            if store::plan_by_name(db, &plan).await?.is_none() {
-                bail!("no plan named {plan:?} (see `msgproxy plan list`)");
-            }
-            let mut tx = db.begin().await?;
-            store::set_tenant_plan(&mut *tx, id, &plan).await?;
-            done(
-                operator,
-                Some(id),
-                "tenant.set_plan",
-                Some(("tenant", &id.to_string())),
-                json!({ "plan": plan }),
-            )
-            .write(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            ops::set_tenant_plan(db, Who::cli(operator), id, &plan)
+                .await
+                .map_err(|e| match e {
+                    ApiError::Invalid { message, .. } => {
+                        anyhow!("{message} (see `msgproxy plan list`)")
+                    }
+                    other => other.into_cli(),
+                })?;
             println!("{tenant} is on plan {plan}");
+        }
+        TenantCommand::Suspend { tenant, reason } => {
+            let id = tenant_id(db, &tenant).await?;
+            let changed =
+                ops::set_tenant_suspended(db, Who::cli(operator), id, true, reason.as_deref())
+                    .await
+                    .map_err(ApiError::into_cli)?;
+            if changed {
+                println!("{tenant} suspended: its messages are refused until it is reinstated");
+            } else {
+                println!("{tenant} was already suspended");
+            }
+        }
+        TenantCommand::Reinstate { tenant } => {
+            let id = tenant_id(db, &tenant).await?;
+            let changed = ops::set_tenant_suspended(db, Who::cli(operator), id, false, None)
+                .await
+                .map_err(ApiError::into_cli)?;
+            if changed {
+                println!("{tenant} reinstated");
+            } else {
+                println!("{tenant} was not suspended");
+            }
+        }
+        TenantCommand::Delete { tenant, confirm } => {
+            let id = tenant_id(db, &tenant).await?;
+            let deleted = ops::delete_tenant(db, Who::cli(operator), id, &confirm)
+                .await
+                .map_err(ApiError::into_cli)?;
+            println!(
+                "deleted tenant {}: {} number(s) to delete on their nodes, {} unassigned",
+                deleted.name, deleted.numbers_deleted, deleted.numbers_unassigned
+            );
         }
         TenantCommand::Usage { tenant } => {
             let id = tenant_id(db, &tenant).await?;
@@ -628,43 +689,17 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
             max_queued,
             max_sessions,
         } => {
-            if !config::is_slug(&name) {
-                bail!("plan name must match [a-z0-9][a-z0-9-]{{0,62}}");
-            }
-            let current = store::plan_by_name(db, &name).await?;
-            let new = merge_plan(
-                &name,
-                current.as_ref(),
-                &PlanChange {
-                    requests_per_minute,
-                    burst,
-                    messages_per_day,
-                    messages_per_month,
-                    max_queued,
-                    max_sessions,
-                },
-            )
-            .map_err(anyhow::Error::msg)?;
-            let mut tx = db.begin().await?;
-            store::upsert_plan(&mut *tx, &new, OffsetDateTime::now_utc()).await?;
-            done(
-                operator,
-                None,
-                "plan.set",
-                Some(("plan", &name)),
-                json!({
-                    "requests_per_minute": new.requests_per_minute,
-                    "burst": new.burst,
-                    "messages_per_day": new.messages_per_day,
-                    "messages_per_month": new.messages_per_month,
-                    "max_queued": new.max_queued,
-                    "max_sessions": new.max_sessions,
-                    "created": current.is_none(),
-                }),
-            )
-            .write(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            let change = PlanChange {
+                requests_per_minute,
+                burst,
+                messages_per_day,
+                messages_per_month,
+                max_queued,
+                max_sessions,
+            };
+            let (new, _) = ops::set_plan(db, Who::cli(operator), &name, &change)
+                .await
+                .map_err(ApiError::into_cli)?;
             println!(
                 "{name}\trequests/min {} (burst {})\tmessages/day {}\tmessages/month {}\tmax queued {}\tmax sessions {}",
                 limit_text(new.requests_per_minute),
@@ -676,113 +711,13 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
             );
         }
         PlanCommand::Delete { name } => {
-            if name == "default" {
-                bail!("the default plan cannot be deleted: new tenants start on it");
-            }
-            let tenants = store::plan_tenant_count(db, &name).await?;
-            if tenants > 0 {
-                bail!("{tenants} tenant(s) are on plan {name:?}: move them first");
-            }
-            let mut tx = db.begin().await?;
-            if store::delete_plan(&mut *tx, &name).await? == 0 {
-                bail!("no plan named {name:?}");
-            }
-            done(
-                operator,
-                None,
-                "plan.delete",
-                Some(("plan", &name)),
-                json!({}),
-            )
-            .write(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            ops::delete_plan(db, Who::cli(operator), &name)
+                .await
+                .map_err(ApiError::into_cli)?;
             println!("deleted plan {name}");
         }
     }
     Ok(())
-}
-
-struct PlanChange {
-    requests_per_minute: Option<LimitArg>,
-    burst: Option<LimitArg>,
-    messages_per_day: Option<LimitArg>,
-    messages_per_month: Option<LimitArg>,
-    max_queued: Option<LimitArg>,
-    max_sessions: Option<LimitArg>,
-}
-
-/// The plan after `change`: a limit that was not given keeps its current value.
-fn merge_plan(
-    name: &str,
-    current: Option<&PlanRow>,
-    change: &PlanChange,
-) -> Result<PlanRow, String> {
-    let keep = |given: Option<LimitArg>, current: Option<i64>| given.map_or(current, |g| g.0);
-    let small = |what: &str, value: Option<i64>| -> Result<Option<i32>, String> {
-        match value {
-            None => Ok(None),
-            Some(n) => match i32::try_from(n) {
-                Ok(n) if n > 0 => Ok(Some(n)),
-                _ => Err(format!("{what} must be 1..={} or `none`", i32::MAX)),
-            },
-        }
-    };
-    let requests_per_minute = small(
-        "--requests-per-minute",
-        keep(
-            change.requests_per_minute,
-            current.and_then(|c| c.requests_per_minute.map(i64::from)),
-        ),
-    )?;
-    let burst = match requests_per_minute {
-        // No rate limit: a burst means nothing.
-        None => {
-            if matches!(change.burst, Some(LimitArg(Some(_)))) {
-                return Err("--burst needs --requests-per-minute".into());
-            }
-            None
-        }
-        Some(rpm) => {
-            let given = small(
-                "--burst",
-                keep(change.burst, current.and_then(|c| c.burst.map(i64::from))),
-            )?;
-            if matches!(change.burst, Some(LimitArg(None))) {
-                return Err("--burst cannot be `none` while there is a rate limit".into());
-            }
-            Some(given.unwrap_or((rpm / 10).max(1)))
-        }
-    };
-    let max_queued = keep(change.max_queued, current.and_then(|c| c.max_queued));
-    if max_queued == Some(0) {
-        return Err("--max-queued must be at least 1, or `none`".into());
-    }
-    // A new plan lets tenants create no sessions until it says how many.
-    let max_sessions = match keep(
-        change.max_sessions,
-        current.map_or(Some(0), |c| c.max_sessions.map(i64::from)),
-    ) {
-        None => None,
-        Some(n) => {
-            Some(i32::try_from(n).map_err(|_| format!("--max-sessions must be 0..={}", i32::MAX))?)
-        }
-    };
-    Ok(PlanRow {
-        name: name.to_owned(),
-        requests_per_minute,
-        burst,
-        messages_per_day: keep(
-            change.messages_per_day,
-            current.and_then(|c| c.messages_per_day),
-        ),
-        messages_per_month: keep(
-            change.messages_per_month,
-            current.and_then(|c| c.messages_per_month),
-        ),
-        max_queued,
-        max_sessions,
-    })
 }
 
 async fn tenant_id(db: &sqlx::PgPool, name: &str) -> anyhow::Result<uuid::Uuid> {
@@ -851,38 +786,26 @@ async fn session(
             println!(
                 "ID\tNODE\tSESSION\tTENANT\tPOOL\tPHONE\tSTATUS\tELIGIBLE\tSCORE\tREASONS\tWEBHOOK\tPROVIDER\tQUALITY"
             );
-            for row in store::all_sessions(&state.db, now).await? {
-                let a = dispatcher::assess_session(&state, &row, now);
-                let mut reasons = a.reasons.clone();
-                if row.recovery_started_at.is_some() {
-                    reasons.push("recovering".to_owned());
-                }
-                // msgproxy's webhook on the node: in order, failing (why), or not registered.
-                let webhook = match (&row.hook_error, row.hook_checked_at) {
-                    (Some(error), _) => format!("error: {error}"),
-                    (None, Some(_)) => "registered".to_owned(),
-                    (None, None) => "-".to_owned(),
-                };
-                let provider = state
-                    .nodes
-                    .get(&row.node)
-                    .map_or("-", |node| node.provider.as_str());
+            for s in ops::list_sessions(&state, now)
+                .await
+                .map_err(ApiError::into_cli)?
+            {
                 println!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    row.id,
-                    row.node,
-                    row.remote_id,
-                    row.tenant_id
+                    s.id,
+                    s.node,
+                    s.remote_id,
+                    s.tenant_id
                         .map_or_else(|| "-".to_owned(), |t| t.to_string()),
-                    row.pool,
-                    row.phone.as_deref().unwrap_or("-"),
-                    row.status,
-                    a.eligible,
-                    a.score,
-                    reasons.join(","),
-                    webhook,
-                    provider,
-                    row.quality.as_deref().unwrap_or("-"),
+                    s.pool,
+                    s.phone.as_deref().unwrap_or("-"),
+                    s.status,
+                    s.eligible,
+                    s.score,
+                    s.reasons.join(","),
+                    s.webhook,
+                    s.provider,
+                    s.quality.as_deref().unwrap_or("-"),
                 );
             }
         }
@@ -894,45 +817,24 @@ async fn session(
         } => {
             let registry = NodeRegistry::new(&config).map_err(anyhow::Error::msg)?;
             registry.reload(&db).await?;
-            if !node_known(&db, &registry, &node).await? {
-                bail!("node {node:?} is not in the configuration and was not added (`node add`)");
-            }
-            if !config::is_slug(&pool) {
-                bail!("pool must match [a-z0-9][a-z0-9-]{{0,62}}");
-            }
             let tenant_id = tenant_id(&db, &tenant).await?;
-            let mut tx = db.begin().await?;
-            let id =
-                store::assign_session(&mut *tx, &node, &session, tenant_id, &pool, now).await?;
-            done(
-                operator,
-                Some(tenant_id),
-                "session.assign",
-                Some(("session", &id.to_string())),
-                json!({ "node": node, "remote_id": session, "pool": pool }),
+            let id = ops::assign_session(
+                &db,
+                &registry,
+                Who::cli(operator),
+                &node,
+                &session,
+                tenant_id,
+                &pool,
             )
-            .write(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            .await
+            .map_err(ApiError::into_cli)?;
             println!("{id}\tassigned to {tenant} (pool {pool})");
         }
         SessionCommand::Unassign { node, session } => {
-            let mut tx = db.begin().await?;
-            let Some((id, tenant_id)) =
-                store::unassign_session(&mut tx, &node, &session, now).await?
-            else {
-                bail!("no session {session:?} on node {node:?}");
-            };
-            done(
-                operator,
-                tenant_id,
-                "session.unassign",
-                Some(("session", &id.to_string())),
-                json!({ "node": node, "remote_id": session }),
-            )
-            .write(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            ops::unassign_session(&db, Who::cli(operator), &node, &session)
+                .await
+                .map_err(ApiError::into_cli)?;
             println!("unassigned");
         }
     }
@@ -948,63 +850,39 @@ async fn node(
     let now = OffsetDateTime::now_utc();
     let registry = NodeRegistry::new(config).map_err(anyhow::Error::msg)?;
     registry.reload(db).await?;
+    let who = Who::cli(operator);
     match cmd {
         NodeCommand::List => {
-            let rows = store::all_nodes(db).await?;
-            let counts = store::node_session_counts(db).await?;
             println!(
                 "NODE\tSOURCE\tIN USE\tSESSIONS\tCIRCUIT\tFAILURES\tOPEN UNTIL\tLAST SUCCESS\tLAST ERROR\tPROVIDER"
             );
-            let nodes = registry.snapshot();
-            let mut names: Vec<&String> = nodes.keys().collect();
-            // A node in the database that cannot be used (no key, a bad definition) is listed
-            // too: that is where an operator looks for it.
-            for row in rows.iter().filter(|r| r.managed) {
-                if !nodes.contains_key(&row.name) {
-                    names.push(&row.name);
-                }
-            }
-            names.sort();
             let optional =
                 |t: Option<OffsetDateTime>| t.map_or_else(|| "-".to_owned(), |t| t.to_string());
-            for name in names {
-                let known = nodes.get(name);
-                let row = rows.iter().find(|r| &r.name == name);
-                let sessions = counts
-                    .iter()
-                    .find(|(node, ..)| node == name)
-                    .map_or(0, |(_, all, _)| *all);
-                let max = known.map_or_else(
-                    || row.and_then(|r| r.max_sessions).map(i64::from),
-                    |n| n.max_sessions,
-                );
-                let source = match known {
-                    Some(node) if node.managed => "database",
-                    Some(_) => "config",
-                    None => "database (unusable: see the log of `serve`)",
+            for n in ops::list_nodes(db, &registry, now)
+                .await
+                .map_err(ApiError::into_cli)?
+            {
+                let source = match n.source {
+                    "unusable" => "database (unusable: see the log of `serve`)",
+                    other => other,
                 };
-                let in_use = match known {
-                    Some(node) if node.enabled => "yes",
-                    Some(_) => "disabled",
-                    None => "no",
-                };
-                let provider = known.map_or_else(
-                    || row.map_or("-", |r| r.provider.as_str()),
-                    |node| node.provider.as_str(),
-                );
                 println!(
-                    "{name}\t{source}\t{in_use}\t{sessions}/{}\t{}\t{}\t{}\t{}\t{}\t{provider}",
-                    max.map_or_else(|| "-".to_owned(), |m| m.to_string()),
-                    row.map_or("closed", |r| Circuit::of(r, now).as_str()),
-                    row.map_or(0, |r| r.consecutive_failures),
-                    optional(row.and_then(|r| r.circuit_open_until)),
-                    optional(row.and_then(|r| r.last_success_at)),
-                    row.and_then(|r| r.last_error.as_deref())
-                        .unwrap_or(if row.is_some() {
-                            "-"
-                        } else {
-                            "(not polled yet)"
-                        }),
+                    "{}\t{source}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    n.name,
+                    n.in_use,
+                    n.sessions,
+                    n.max_sessions
+                        .map_or_else(|| "-".to_owned(), |m| m.to_string()),
+                    n.circuit,
+                    n.consecutive_failures,
+                    optional(n.circuit_open_until),
+                    optional(n.last_success_at),
+                    n.last_error.as_deref().unwrap_or(if n.polled {
+                        "-"
+                    } else {
+                        "(not polled yet)"
+                    }),
+                    n.provider,
                 );
             }
         }
@@ -1022,201 +900,36 @@ async fn node(
             replace,
             no_check,
         } => {
-            if registry.is_fixed(&name) {
-                bail!("node {name:?} is defined in the configuration file: change it there");
-            }
-            let Some(key) = registry.key() else {
-                bail!(
-                    "MSGPROXY_SECRET_KEY is not set. A node added here has its API key stored in \
-                     the database, sealed with that key. Generate one with `openssl rand -hex 32`, \
-                     give it to every msgproxy instance, and keep it out of the database's backups"
-                );
-            };
-            let base_url = match (base_url, provider) {
-                (Some(url), _) => checked_base_url(&url)?,
-                (None, Provider::MetaCloud) => config::META_BASE_URL.to_owned(),
-                (None, Provider::OpenWa) => bail!("--base-url is needed for a wa-gateway node"),
-            };
-            let rows = store::node_definitions(db).await?;
-            let existing = rows.iter().find(|n| n.name == name);
-            match existing {
-                Some(existing) if !replace && existing.managed => {
-                    bail!("node {name:?} already exists: pass --replace to change it");
-                }
-                // A row without a definition is the health record of a configuration file's
-                // node: this instance's file does not have it, another's may.
-                Some(_) if !replace => bail!(
-                    "a node named {name:?} is already known to the database, from a \
-                     configuration file (possibly another instance's). Use another name, or \
-                     pass --replace to define it in the database from now on"
-                ),
-                _ => {}
-            }
-            // Sessions are stored by their node's name, and a session of one provider is
-            // nothing the other could use.
-            if let Some(existing) = existing.filter(|e| e.managed)
-                && existing.provider != provider.as_str()
-            {
-                bail!(
-                    "node {name:?} is a {} node and cannot become a {provider} node: add the \
-                     new one under another name",
-                    existing.provider
-                );
-            }
-            // Changing a node keeps its webhook secret (and its verify token) unless a new one
-            // is given: the node's webhooks are signed with the one they were set up with, and
-            // a new one would make msgproxy refuse them until every one is set up again.
-            let kept = |field: &str, sealed: fn(&store::NodeDefinition) -> Option<&[u8]>| {
-                let existing = existing.filter(|e| e.managed)?;
-                let sealed = sealed(existing)?;
-                let opened = existing.base_url.as_deref().and_then(|old_url| {
-                    key.open(&nodes::seal_context(&name, field, old_url), sealed)
-                        .ok()
-                });
-                Some(opened.ok_or_else(|| {
-                    anyhow!(
-                        "the {} of node {name:?} does not open with MSGPROXY_SECRET_KEY, so it \
-                         cannot be kept: pass --{}",
-                        field.replace('_', " "),
-                        field.replace('_', "-")
-                    )
-                }))
-            };
-            let kept_secret = match &webhook_secret {
-                Some(_) => None,
-                None => {
-                    kept("webhook_secret", |e| e.webhook_secret_sealed.as_deref()).transpose()?
-                }
-            };
-            let kept_token = match &verify_token {
-                Some(_) => None,
-                None => kept("verify_token", |e| e.verify_token_sealed.as_deref()).transpose()?,
-            };
-            let secret_kept = kept_secret.is_some();
-            let generated = webhook_secret.is_none() && !secret_kept;
-            if generated && provider == Provider::MetaCloud {
-                bail!(
-                    "--webhook-secret is needed: for a meta-cloud node it is the App Secret of \
-                     the Meta app that delivers the account's webhooks (App settings, Basic)"
-                );
-            }
-            // The verify token is msgproxy's to choose: Meta only repeats it.
-            let token_generated =
-                provider == Provider::MetaCloud && verify_token.is_none() && kept_token.is_none();
-            let verify_token = match provider {
-                Provider::MetaCloud => Some(verify_token.or(kept_token).unwrap_or_else(|| {
-                    webhooks::generate_secret()
-                        .trim_start_matches(webhooks::SECRET_PREFIX)
-                        .to_owned()
-                })),
-                Provider::OpenWa => verify_token,
-            };
-            let definition = config::NodeConfig {
-                name: name.clone(),
-                provider,
-                base_url,
-                api_key,
-                webhook_secret: webhook_secret.or(kept_secret).unwrap_or_else(|| {
-                    webhooks::generate_secret()
-                        .trim_start_matches(webhooks::SECRET_PREFIX)
-                        .to_owned()
-                }),
-                account_id,
-                verify_token,
-                api_version,
-                timeout_secs,
-                max_sessions,
-            };
-            config::check_node(&definition, config.dispatcher.lease_secs)
-                .map_err(anyhow::Error::msg)?;
-            if !no_check {
-                let listed = match provider {
-                    Provider::OpenWa => NodeClient::new(&definition)
-                        .map_err(anyhow::Error::msg)?
-                        .list_sessions()
-                        .await
-                        .map(|sessions| (sessions.len(), "session(s)"))
-                        .with_context(|| {
-                            format!(
-                                "node {name:?} did not answer as a wa-gateway node (--no-check \
-                                 adds it anyway)"
-                            )
-                        })?,
-                    Provider::MetaCloud => {
-                        MetaClient::new(&definition, &config.meta_cloud.api_version)
-                            .map_err(anyhow::Error::msg)?
-                            .list_sessions()
-                            .await
-                            .map(|numbers| (numbers.len(), "phone number(s)"))
-                            .with_context(|| {
-                                format!(
-                                    "the business account of node {name:?} could not be read \
-                                     with this token (--no-check adds it anyway)"
-                                )
-                            })?
-                    }
-                };
-                eprintln!("node {name} answers: {} {}", listed.0, listed.1);
-            }
-            let seal = |field: &str, value: &str| {
-                key.seal(
-                    &nodes::seal_context(&name, field, &definition.base_url),
-                    value,
-                )
-                .map_err(|e| anyhow!("{e}"))
-            };
-            let (api_key_sealed, webhook_secret_sealed) = (
-                seal("api_key", &definition.api_key)?,
-                seal("webhook_secret", &definition.webhook_secret)?,
-            );
-            let verify_token_sealed = definition
-                .verify_token
-                .as_deref()
-                .map(|token| seal("verify_token", token))
-                .transpose()?;
-            let mut tx = db.begin().await?;
-            let created = store::put_managed_node(
-                &mut *tx,
-                &store::ManagedNode {
-                    name: &name,
-                    provider: provider.as_str(),
-                    base_url: &definition.base_url,
-                    api_key_sealed: &api_key_sealed,
-                    webhook_secret_sealed: &webhook_secret_sealed,
-                    account_id: definition.account_id.as_deref(),
-                    api_version: definition.api_version.as_deref(),
-                    verify_token_sealed: verify_token_sealed.as_deref(),
-                    timeout_secs: i32::try_from(timeout_secs).context("--timeout-secs")?,
-                    max_sessions: max_sessions
-                        .map(i32::try_from)
-                        .transpose()
-                        .context("--max-sessions")?,
+            let added = ops::add_node(
+                db,
+                config,
+                &registry,
+                who,
+                ops::NodeAdd {
+                    name: name.clone(),
+                    provider,
+                    base_url,
+                    api_key,
+                    webhook_secret,
+                    account_id,
+                    verify_token,
+                    api_version,
+                    timeout_secs,
+                    max_sessions,
+                    replace,
+                    check: !no_check,
                 },
-                now,
             )
-            .await?;
-            done(
-                operator,
-                None,
-                if created { "node.add" } else { "node.update" },
-                Some(("node", &name)),
-                // Where it is and how big; never its key or secret.
-                json!({
-                    "provider": provider.as_str(),
-                    "base_url": definition.base_url,
-                    "account_id": definition.account_id,
-                    "timeout_secs": timeout_secs,
-                    "max_sessions": max_sessions,
-                }),
-            )
-            .write(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            .await
+            .map_err(ApiError::into_cli)?;
+            if let Some((count, what)) = added.answered {
+                eprintln!("node {name} answers: {count} {what}");
+            }
             println!(
                 "node {name} {}; running instances use it within one poll interval",
-                if created { "added" } else { "updated" }
+                if added.created { "added" } else { "updated" }
             );
-            if secret_kept {
+            if added.secret_kept {
                 eprintln!("its webhook secret is unchanged (--webhook-secret sets a new one)");
             }
             if provider == Provider::MetaCloud {
@@ -1226,11 +939,11 @@ async fn node(
                      `messages` field"
                 );
             }
-            if token_generated && let Some(token) = &definition.verify_token {
+            if let Some(token) = &added.verify_token {
                 // Printed once: it is stored sealed, and Meta needs to be told it.
                 println!("verify token: {token}");
             }
-            if generated {
+            if added.secret_generated {
                 eprintln!(
                     "its webhook secret was generated. With public_url set, msgproxy registers \
                      the webhooks with it; to register them by hand, add the node with \
@@ -1239,68 +952,27 @@ async fn node(
             }
         }
         NodeCommand::Remove { name, force } => {
-            if registry.is_fixed(&name) {
-                bail!("node {name:?} is defined in the configuration file: remove it there");
-            }
-            let assigned = store::node_session_counts(db)
-                .await?
-                .iter()
-                .find(|(node, ..)| node == &name)
-                .map_or(0, |(_, _, assigned)| *assigned);
-            if assigned > 0 && !force {
-                bail!(
-                    "{assigned} session(s) on node {name:?} are assigned to tenants: unassign \
-                     them, or pass --force (they become unusable)"
-                );
-            }
-            let mut tx = db.begin().await?;
-            if !store::remove_managed_node(&mut *tx, &name).await? {
-                bail!("no node {name:?} was added with `node add`");
-            }
-            done(
-                operator,
-                None,
-                "node.remove",
-                Some(("node", &name)),
-                json!({ "assigned_sessions": assigned }),
-            )
-            .write(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            ops::remove_node(db, &registry, who, &name, force)
+                .await
+                .map_err(ApiError::into_cli)?;
             println!("node {name} removed");
         }
-        // A node this shell cannot use (no key for it here) can still be drained from it.
-        NodeCommand::Disable { name } | NodeCommand::Enable { name }
-            if !node_known(db, &registry, &name).await? =>
-        {
-            bail!("node {name:?} is not in the configuration and was not added (`node add`)");
-        }
         NodeCommand::Disable { name } => {
-            set_enabled(db, operator, &name, false, now).await?;
+            ops::set_node_enabled(db, &registry, who, &name, false)
+                .await
+                .map_err(ApiError::into_cli)?;
             println!("node {name} disabled: nothing is sent through it, nothing is placed on it");
         }
         NodeCommand::Enable { name } => {
-            set_enabled(db, operator, &name, true, now).await?;
+            ops::set_node_enabled(db, &registry, who, &name, true)
+                .await
+                .map_err(ApiError::into_cli)?;
             println!("node {name} enabled");
         }
         NodeCommand::Reset { name } => {
-            if !node_known(db, &registry, &name).await? {
-                bail!("node {name:?} is not in the configuration and was not added (`node add`)");
-            }
-            let mut tx = db.begin().await?;
-            if !store::reset_node(&mut *tx, &name, now).await? {
-                bail!("node {name:?} has no recorded state yet: nothing to reset");
-            }
-            done(
-                operator,
-                None,
-                "node.circuit_reset",
-                Some(("node", &name)),
-                json!({}),
-            )
-            .write(&mut *tx)
-            .await?;
-            tx.commit().await?;
+            ops::reset_node(db, &registry, who, &name)
+                .await
+                .map_err(ApiError::into_cli)?;
             println!("circuit of {name} closed");
         }
     }
@@ -1311,56 +983,90 @@ fn parse_provider(text: &str) -> Result<Provider, String> {
     Provider::parse(text).ok_or_else(|| "must be `openwa` or `meta-cloud`".to_owned())
 }
 
-/// Whether `name` is a node: one this process can use, or one the database knows (defined
-/// there, or polled by an instance whose configuration file has it).
-async fn node_known(
-    db: &sqlx::PgPool,
-    registry: &NodeRegistry,
-    name: &str,
-) -> anyhow::Result<bool> {
-    Ok(registry.get(name).is_some() || store::node_row(db, name).await?.is_some())
-}
-
-/// The address of a node to store: an http(s) URL with a host and nothing that does not
-/// belong in the database or the audit log (credentials, a query).
-fn checked_base_url(text: &str) -> anyhow::Result<String> {
-    let trimmed = text.trim().trim_end_matches('/');
-    let url = reqwest::Url::parse(trimmed).map_err(|e| anyhow!("--base-url: {e}"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        bail!("--base-url must be an http(s) URL with a host");
+async fn user(db: &sqlx::PgPool, operator: &Actor, cmd: UserCommand) -> anyhow::Result<()> {
+    let who = Who::cli(operator);
+    match cmd {
+        UserCommand::List { operators } => {
+            println!(
+                "ID\tEMAIL\tNAME\tVERIFIED\tTWO-FACTOR\tOPERATOR\tDISABLED\tWORKSPACES\tLAST SEEN"
+            );
+            let optional =
+                |t: Option<OffsetDateTime>| t.map_or_else(|| "-".to_owned(), |t| t.to_string());
+            for u in store::list_users(db, operators).await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    u.id,
+                    u.email,
+                    if u.name.is_empty() { "-" } else { &u.name },
+                    u.email_verified_at.is_some(),
+                    if u.totp_enabled_at.is_some() {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    optional(u.operator_since),
+                    optional(u.disabled_at),
+                    u.workspaces,
+                    optional(u.last_seen_at),
+                );
+            }
+        }
+        UserCommand::Disable { email } | UserCommand::Enable { email }
+            if email.trim().is_empty() =>
+        {
+            bail!("give the user's e-mail address");
+        }
+        UserCommand::Disable { email } => {
+            if ops::set_user_disabled(db, who, &email, true)
+                .await
+                .map_err(ApiError::into_cli)?
+            {
+                println!("{email} disabled; every login of theirs ended");
+            } else {
+                println!("{email} was already disabled");
+            }
+        }
+        UserCommand::Enable { email } => {
+            if ops::set_user_disabled(db, who, &email, false)
+                .await
+                .map_err(ApiError::into_cli)?
+            {
+                println!("{email} enabled");
+            } else {
+                println!("{email} was not disabled");
+            }
+        }
+        UserCommand::Operator(OperatorCommand::Grant { email }) => {
+            let (user, changed) = ops::set_operator(db, who, &email, true)
+                .await
+                .map_err(ApiError::into_cli)?;
+            if changed {
+                println!("{} is an operator", user.email);
+            } else {
+                println!("{} already is an operator", user.email);
+            }
+            if user.totp_enabled_at.is_none() {
+                eprintln!(
+                    "{} has two-factor login off: the Console refuses them until they turn it \
+                     on in the App (Account, Two-factor login)",
+                    user.email
+                );
+            }
+        }
+        UserCommand::Operator(OperatorCommand::Revoke { email }) => {
+            let (user, changed) = ops::set_operator(db, who, &email, false)
+                .await
+                .map_err(ApiError::into_cli)?;
+            if changed {
+                println!(
+                    "{} is no longer an operator; their Console logins ended",
+                    user.email
+                );
+            } else {
+                println!("{} was not an operator", user.email);
+            }
+        }
     }
-    if !url.username().is_empty() || url.password().is_some() {
-        bail!("--base-url must not contain credentials: the node's key is given as --api-key");
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        bail!("--base-url must not have a query or a fragment");
-    }
-    Ok(trimmed.to_owned())
-}
-
-async fn set_enabled(
-    db: &sqlx::PgPool,
-    operator: &Actor,
-    name: &str,
-    enabled: bool,
-    now: OffsetDateTime,
-) -> anyhow::Result<()> {
-    let mut tx = db.begin().await?;
-    store::set_node_enabled(&mut *tx, name, enabled, now).await?;
-    done(
-        operator,
-        None,
-        if enabled {
-            "node.enable"
-        } else {
-            "node.disable"
-        },
-        Some(("node", name)),
-        json!({}),
-    )
-    .write(&mut *tx)
-    .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1593,186 +1299,6 @@ async fn audit_log(db: &sqlx::PgPool, cmd: AuditCommand) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn change() -> PlanChange {
-        PlanChange {
-            requests_per_minute: None,
-            burst: None,
-            messages_per_day: None,
-            messages_per_month: None,
-            max_queued: None,
-            max_sessions: None,
-        }
-    }
-
-    fn some(n: i64) -> Option<LimitArg> {
-        Some(LimitArg(Some(n)))
-    }
-
-    const NONE: Option<LimitArg> = Some(LimitArg(None));
-
-    #[test]
-    fn limits_parse_numbers_and_none() {
-        assert_eq!(parse_limit("0"), Ok(LimitArg(Some(0))));
-        assert_eq!(parse_limit("1500"), Ok(LimitArg(Some(1500))));
-        assert_eq!(parse_limit("none"), Ok(LimitArg(None)));
-        assert_eq!(parse_limit("Unlimited"), Ok(LimitArg(None)));
-        assert!(parse_limit("-1").is_err());
-        assert!(parse_limit("many").is_err());
-        assert!(parse_limit("").is_err());
-    }
-
-    #[test]
-    fn a_new_plan_has_only_the_limits_given() {
-        let p = merge_plan(
-            "pro",
-            None,
-            &PlanChange {
-                requests_per_minute: some(600),
-                messages_per_month: some(100_000),
-                ..change()
-            },
-        )
-        .unwrap();
-        assert_eq!(p.name, "pro");
-        assert_eq!(p.requests_per_minute, Some(600));
-        assert_eq!(p.burst, Some(60), "a tenth of the rate when not given");
-        assert_eq!(p.messages_per_month, Some(100_000));
-        assert_eq!(p.messages_per_day, None);
-        assert_eq!(p.max_queued, None);
-        assert_eq!(
-            p.max_sessions,
-            Some(0),
-            "a new plan lets tenants create no sessions until it says how many"
-        );
-        let generous = merge_plan(
-            "big",
-            None,
-            &PlanChange {
-                max_sessions: some(25),
-                ..change()
-            },
-        )
-        .unwrap();
-        assert_eq!(generous.max_sessions, Some(25));
-        let unlimited = merge_plan(
-            "any",
-            None,
-            &PlanChange {
-                max_sessions: NONE,
-                ..change()
-            },
-        )
-        .unwrap();
-        assert_eq!(unlimited.max_sessions, None);
-
-        let unlimited = merge_plan("free", None, &change()).unwrap();
-        assert_eq!(
-            (unlimited.requests_per_minute, unlimited.burst),
-            (None, None)
-        );
-    }
-
-    #[test]
-    fn changing_a_plan_keeps_what_is_not_given() {
-        let current = PlanRow {
-            name: "pro".into(),
-            requests_per_minute: Some(600),
-            burst: Some(40),
-            messages_per_day: Some(5_000),
-            messages_per_month: Some(100_000),
-            max_queued: Some(2_000),
-            max_sessions: Some(3),
-        };
-        let p = merge_plan(
-            "pro",
-            Some(&current),
-            &PlanChange {
-                messages_per_day: NONE,
-                messages_per_month: some(200_000),
-                ..change()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            p,
-            PlanRow {
-                messages_per_day: None,
-                messages_per_month: Some(200_000),
-                ..current.clone()
-            }
-        );
-
-        // Removing the rate limit removes the burst with it.
-        let p = merge_plan(
-            "pro",
-            Some(&current),
-            &PlanChange {
-                requests_per_minute: NONE,
-                ..change()
-            },
-        )
-        .unwrap();
-        assert_eq!((p.requests_per_minute, p.burst), (None, None));
-
-        // A small rate still gets a burst of at least one.
-        let p = merge_plan(
-            "slow",
-            None,
-            &PlanChange {
-                requests_per_minute: some(5),
-                ..change()
-            },
-        )
-        .unwrap();
-        assert_eq!(p.burst, Some(1));
-    }
-
-    #[test]
-    fn impossible_plans_are_refused() {
-        let bad = [
-            PlanChange {
-                requests_per_minute: some(0),
-                ..change()
-            },
-            PlanChange {
-                requests_per_minute: some(i64::from(i32::MAX) + 1),
-                ..change()
-            },
-            PlanChange {
-                burst: some(10), // no rate limit to burst over
-                ..change()
-            },
-            PlanChange {
-                requests_per_minute: some(60),
-                burst: NONE,
-                ..change()
-            },
-            PlanChange {
-                requests_per_minute: some(60),
-                burst: some(0),
-                ..change()
-            },
-            PlanChange {
-                max_queued: some(0),
-                ..change()
-            },
-        ];
-        for (i, c) in bad.iter().enumerate() {
-            assert!(merge_plan("p", None, c).is_err(), "case {i}");
-        }
-        // A zero quota is allowed: it suspends sending without touching anything else.
-        let p = merge_plan(
-            "suspended",
-            None,
-            &PlanChange {
-                messages_per_month: some(0),
-                ..change()
-            },
-        )
-        .unwrap();
-        assert_eq!(p.messages_per_month, Some(0));
-    }
 
     #[test]
     fn the_command_line_is_consistent() {

@@ -31,13 +31,70 @@ pub struct TenantRow {
     pub id: Uuid,
     pub name: String,
     pub plan: String,
+    pub status: String,
     pub created_at: OffsetDateTime,
 }
 
 pub async fn list_tenants(db: &PgPool) -> sqlx::Result<Vec<TenantRow>> {
-    sqlx::query_as("SELECT id, name, plan, created_at FROM tenants ORDER BY name")
+    sqlx::query_as("SELECT id, name, plan, status, created_at FROM tenants ORDER BY name")
         .fetch_all(db)
         .await
+}
+
+/// A tenant's standing, locked for the transaction: `(name, status)`. `None`: no such tenant.
+pub async fn lock_tenant_status(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<(String, String)>> {
+    sqlx::query_as("SELECT name, status FROM tenants WHERE id = $1 FOR UPDATE")
+        .bind(tenant_id)
+        .fetch_optional(conn)
+        .await
+}
+
+/// Sets a tenant's standing (`active`, `suspended`) with the operator's reason.
+pub async fn set_tenant_status(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    status: &str,
+    reason: Option<&str>,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE tenants SET status = $2, status_reason = $3, status_changed_at = $4          WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .bind(status)
+    .bind(reason)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// A tenant's sessions: `(id, node, remote id, created by the tenant)`, for deleting it.
+pub async fn tenant_session_refs(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+) -> sqlx::Result<Vec<(Uuid, String, String, bool)>> {
+    sqlx::query_as(
+        "SELECT id, node, remote_id, self_service FROM sessions WHERE tenant_id = $1          ORDER BY id FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// Deletes a tenant and, by its foreign keys, everything that belongs to it: keys, messages,
+/// events, members, its audit records. Its sessions stay, without a tenant.
+pub async fn delete_tenant(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant_id)
+        .execute(db)
+        .await?
+        .rows_affected()
+        == 1)
 }
 
 /// Moves a tenant to a plan. `false` when the tenant does not exist; an unknown plan is a
@@ -96,6 +153,21 @@ pub async fn plan_by_name(db: impl PgExecutor<'_>, name: &str) -> sqlx::Result<O
     ))
     .bind(name)
     .fetch_optional(db)
+    .await
+}
+
+/// The plan, locked until the transaction ends.
+pub async fn plan_by_name_for_update(
+    conn: &mut PgConnection,
+    name: &str,
+) -> sqlx::Result<Option<PlanRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        plan_columns!(),
+        " FROM plans WHERE name = $1 FOR UPDATE"
+    ))
+    .bind(name)
+    .fetch_optional(conn)
     .await
 }
 
@@ -818,6 +890,8 @@ pub enum Accepted {
     QueueFull {
         limit: i64,
     },
+    /// The tenant is suspended: it sends nothing.
+    Suspended,
 }
 
 /// Counts a tenant's waiting messages, at most `$2` per status: `$1` is the tenant. Public so
@@ -835,6 +909,17 @@ pub const WAITING_BOUNDED_SQL: &str = "SELECT (SELECT count(*) FROM (SELECT 1 FR
 pub async fn accept_message(db: &PgPool, a: &Acceptance<'_>) -> sqlx::Result<Accepted> {
     let m = a.message;
     let mut tx = db.begin().await?;
+
+    // A suspended tenant sends nothing. Read without a lock: a message racing the suspension
+    // by a moment is accepted, as it would have been a moment earlier.
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM tenants WHERE id = $1")
+        .bind(m.tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if status.as_deref() == Some("suspended") {
+        tx.rollback().await?;
+        return Ok(Accepted::Suspended);
+    }
 
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO messages (id, tenant_id, api_key_id, idempotency_key, request_hash, \
@@ -3378,13 +3463,15 @@ pub struct UserRow {
     pub totp_enabled_at: Option<OffsetDateTime>,
     pub totp_pending_sealed: Option<Vec<u8>>,
     pub totp_last_step: Option<i64>,
+    /// Set: the user is an operator and may log in to the Console (with two-factor login on).
+    pub operator_since: Option<OffsetDateTime>,
 }
 
 macro_rules! user_columns {
     () => {
         "id, email, email_verified_at, password_hash, name, failed_logins, locked_until, \
          disabled_at, created_at, totp_secret_sealed, totp_enabled_at, totp_pending_sealed, \
-         totp_last_step"
+         totp_last_step, operator_since"
     };
 }
 
@@ -3512,6 +3599,8 @@ pub async fn set_user_name(db: impl PgExecutor<'_>, user_id: Uuid, name: &str) -
 }
 
 pub struct NewUserSession<'a> {
+    /// A login to the Console rather than the App.
+    pub console: bool,
     pub user_id: Uuid,
     pub token_hash: &'a [u8],
     pub csrf_token: &'a str,
@@ -3529,8 +3618,8 @@ pub async fn insert_user_session(
     sqlx::query(
         "INSERT INTO user_sessions \
              (id, user_id, token_hash, csrf_token, created_at, last_seen_at, expires_at, ip, \
-              user_agent) \
-         VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8)",
+              user_agent, console) \
+         VALUES ($1, $2, $3, $4, $5, $5, $6, $7, $8, $9)",
     )
     .bind(id)
     .bind(s.user_id)
@@ -3540,6 +3629,7 @@ pub async fn insert_user_session(
     .bind(s.expires_at)
     .bind(s.ip)
     .bind(s.user_agent)
+    .bind(s.console)
     .execute(db)
     .await?;
     Ok(id)
@@ -3556,23 +3646,93 @@ pub struct SessionAuthRow {
     pub name: String,
     pub email_verified_at: Option<OffsetDateTime>,
     pub totp_enabled_at: Option<OffsetDateTime>,
+    pub operator_since: Option<OffsetDateTime>,
 }
 
-/// The login of a cookie: not expired, and its person not disabled.
+/// The login of a cookie: not expired, its person not disabled, and of the kind asked for (a
+/// Console login, or an App login).
 pub async fn authenticate_user_session(
     db: &PgPool,
     token_hash: &[u8],
     now: OffsetDateTime,
+    console: bool,
 ) -> sqlx::Result<Option<SessionAuthRow>> {
     sqlx::query_as(
         "SELECT s.id AS session_id, s.csrf_token, s.last_seen_at, u.id AS user_id, u.email, \
-                u.name, u.email_verified_at, u.totp_enabled_at \
+                u.name, u.email_verified_at, u.totp_enabled_at, u.operator_since \
          FROM user_sessions s JOIN users u ON u.id = s.user_id \
-         WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.disabled_at IS NULL",
+         WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.disabled_at IS NULL \
+           AND s.console = $3",
     )
     .bind(token_hash)
     .bind(now)
+    .bind(console)
     .fetch_optional(db)
+    .await
+}
+
+/// Makes a user an operator (`since`), or not (`None`). `false`: no such user.
+pub async fn set_operator(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    since: Option<OffsetDateTime>,
+) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("UPDATE users SET operator_since = $2 WHERE id = $1")
+            .bind(user_id)
+            .bind(since)
+            .execute(db)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// Disables a user (`at`) or enables them again (`None`). `false`: no such user.
+pub async fn set_user_disabled(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    at: Option<OffsetDateTime>,
+) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("UPDATE users SET disabled_at = $2 WHERE id = $1")
+            .bind(user_id)
+            .bind(at)
+            .execute(db)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// A user as the CLI and the Console list them.
+#[derive(Debug, Clone, FromRow)]
+pub struct UserListRow {
+    pub id: Uuid,
+    pub email: String,
+    pub name: String,
+    pub email_verified_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub disabled_at: Option<OffsetDateTime>,
+    pub operator_since: Option<OffsetDateTime>,
+    pub totp_enabled_at: Option<OffsetDateTime>,
+    pub workspaces: i64,
+    /// The last use of any of their logins.
+    pub last_seen_at: Option<OffsetDateTime>,
+}
+
+/// Every user, or only the operators, by e-mail address.
+pub async fn list_users(db: &PgPool, operators_only: bool) -> sqlx::Result<Vec<UserListRow>> {
+    sqlx::query_as(
+        "SELECT u.id, u.email, u.name, u.email_verified_at, u.created_at, u.disabled_at, \
+                u.operator_since, u.totp_enabled_at, \
+                (SELECT count(*) FROM memberships m WHERE m.user_id = u.id) AS workspaces, \
+                (SELECT max(s.last_seen_at) FROM user_sessions s WHERE s.user_id = u.id) \
+                    AS last_seen_at \
+         FROM users u WHERE NOT $1 OR u.operator_since IS NOT NULL ORDER BY u.email",
+    )
+    .bind(operators_only)
+    .fetch_all(db)
     .await
 }
 
@@ -3595,6 +3755,17 @@ pub async fn delete_user_session(db: impl PgExecutor<'_>, session_id: Uuid) -> s
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Ends every Console login of a user. Returns how many ended.
+pub async fn delete_console_sessions(db: impl PgExecutor<'_>, user_id: Uuid) -> sqlx::Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM user_sessions WHERE user_id = $1 AND console")
+            .bind(user_id)
+            .execute(db)
+            .await?
+            .rows_affected(),
+    )
 }
 
 /// Ends every login of a user except `keep`. Returns how many ended.
@@ -4334,6 +4505,129 @@ pub async fn purge_accounts(
     Ok(sessions + challenges + tokens + emails)
 }
 
+// ---- the Console ------------------------------------------------------------------------------
+
+/// A tenant as the Console lists it: its plan and standing, what it used, what it has.
+#[derive(Debug, Clone, FromRow)]
+pub struct TenantSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub display_name: Option<String>,
+    pub plan: String,
+    pub status: String,
+    pub status_reason: Option<String>,
+    pub status_changed_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    /// Messages accepted in the UTC day and month given.
+    pub messages_today: i64,
+    pub messages_month: i64,
+    /// Sessions assigned to it.
+    pub numbers: i64,
+    pub members: i64,
+    /// When it last had a message accepted.
+    pub last_message_at: Option<OffsetDateTime>,
+}
+
+/// The tenants (one, with `only`), by name. Each figure is one indexed lookup per tenant.
+pub async fn tenant_summaries(
+    db: &PgPool,
+    only: Option<Uuid>,
+    day: Date,
+    month: Date,
+) -> sqlx::Result<Vec<TenantSummary>> {
+    sqlx::query_as(
+        "SELECT t.id, t.name, t.display_name, t.plan, t.status, t.status_reason, \
+                t.status_changed_at, t.created_at, \
+                COALESCE((SELECT messages FROM tenant_usage u WHERE u.tenant_id = t.id \
+                           AND u.period = 'day' AND u.period_start = $2), 0) AS messages_today, \
+                COALESCE((SELECT messages FROM tenant_usage u WHERE u.tenant_id = t.id \
+                           AND u.period = 'month' AND u.period_start = $3), 0) AS messages_month, \
+                (SELECT count(*) FROM sessions s WHERE s.tenant_id = t.id) AS numbers, \
+                (SELECT count(*) FROM memberships m WHERE m.tenant_id = t.id) AS members, \
+                (SELECT m.created_at FROM messages m WHERE m.tenant_id = t.id \
+                  ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_message_at \
+         FROM tenants t WHERE $1::uuid IS NULL OR t.id = $1 ORDER BY t.name",
+    )
+    .bind(only)
+    .bind(day)
+    .bind(month)
+    .fetch_all(db)
+    .await
+}
+
+/// A tenant as a workspace, seen by an operator ("view as tenant"): a viewer's view.
+pub async fn tenant_workspace(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<WorkspaceRow>> {
+    sqlx::query_as(
+        "SELECT id, name, display_name, plan, created_at, 'viewer' AS role \
+         FROM tenants WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// The tenant a message belongs to.
+pub async fn message_tenant(db: impl PgExecutor<'_>, id: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar("SELECT tenant_id FROM messages WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// The statement of [`sends_per_minute`]: `$1` the first minute. Public so that a test can
+/// check its plan (it reads `message_attempts_started`).
+pub const SENDS_PER_MINUTE_SQL: &str = "SELECT date_trunc('minute', started_at) AS minute, \
+            outcome, count(*) AS sends \
+     FROM message_attempts WHERE started_at >= $1 GROUP BY 1, 2 ORDER BY 1, 2";
+
+/// Calls to nodes' send endpoints since `since`, per minute and outcome, every tenant.
+pub async fn sends_per_minute(
+    db: &PgPool,
+    since: OffsetDateTime,
+) -> sqlx::Result<Vec<(OffsetDateTime, String, i64)>> {
+    sqlx::query_as(SENDS_PER_MINUTE_SQL)
+        .bind(since)
+        .fetch_all(db)
+        .await
+}
+
+/// A tenant's webhook endpoint that fails or is paused.
+#[derive(Debug, Clone, FromRow)]
+pub struct TroubledEndpoint {
+    pub tenant_id: Uuid,
+    pub tenant_name: String,
+    pub url: String,
+    pub consecutive_failures: i32,
+    pub paused_until: Option<OffsetDateTime>,
+    pub last_success_at: Option<OffsetDateTime>,
+    pub last_failure_at: Option<OffsetDateTime>,
+    pub last_error: Option<String>,
+    /// Its events that failed for good and can be replayed.
+    pub failed_events: i64,
+}
+
+/// Enabled endpoints whose last request failed or that are paused, the longest failing first.
+pub async fn troubled_endpoints(
+    db: &PgPool,
+    now: OffsetDateTime,
+) -> sqlx::Result<Vec<TroubledEndpoint>> {
+    sqlx::query_as(
+        "SELECT e.tenant_id, t.name AS tenant_name, e.url, e.consecutive_failures, \
+                e.paused_until, e.last_success_at, e.last_failure_at, e.last_error, \
+                (SELECT count(*) FROM tenant_events v WHERE v.tenant_id = e.tenant_id \
+                  AND v.status = 'failed') AS failed_events \
+         FROM webhook_endpoints e JOIN tenants t ON t.id = e.tenant_id \
+         WHERE e.enabled AND (e.consecutive_failures > 0 OR e.paused_until > $1) \
+         ORDER BY e.consecutive_failures DESC, t.name",
+    )
+    .bind(now)
+    .fetch_all(db)
+    .await
+}
+
 // ---- audit log --------------------------------------------------------------------------------
 
 pub struct AuditEntry<'a> {
@@ -4400,6 +4694,8 @@ pub struct AuditFilter {
     pub actor_type: Option<String>,
     /// Only this actor: a key's or a user's id.
     pub actor_id: Option<String>,
+    /// Leave out the Console's records of what operators read (`console.read`).
+    pub hide_reads: bool,
 }
 
 /// Audit records, newest first.
@@ -4417,6 +4713,7 @@ pub async fn list_audit(
            AND ($3::bigint IS NULL OR id < $3) \
            AND ($5::text IS NULL OR actor_type = $5) \
            AND ($6::text IS NULL OR actor_id = $6) \
+           AND (NOT $7 OR action <> 'console.read') \
          ORDER BY id DESC LIMIT $4",
     )
     .bind(filter.tenant_id)
@@ -4425,6 +4722,7 @@ pub async fn list_audit(
     .bind(limit)
     .bind(filter.actor_type.as_deref())
     .bind(filter.actor_id.as_deref())
+    .bind(filter.hide_reads)
     .fetch_all(db)
     .await
 }
