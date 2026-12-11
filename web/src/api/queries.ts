@@ -19,12 +19,22 @@ export const keys = {
   invitations: (id: string) => ["workspace", id, "invitations"] as const,
 };
 
+/**
+ * Forgets everything loaded for a login except `/me` itself. Called when a login ends and when a
+ * new one starts: whoever logs in next on this browser must never see, even for a moment, the
+ * workspaces, members or invitations the previous login loaded.
+ */
+export function forgetLogin(client: QueryClient) {
+  client.removeQueries({ predicate: (q) => q.queryKey[0] !== keys.me[0] });
+}
+
 export function makeQueryClient() {
   // A login that ended elsewhere (log out everywhere, a password reset, expiry) shows up as
   // not_logged_in on any request: forget the person, and the pages send them to the login.
   const loggedOut = (error: unknown) => {
     if (isApiError(error, "not_logged_in")) {
       api.setCsrf(null);
+      forgetLogin(client);
       client.setQueryData(keys.me, null);
     }
   };

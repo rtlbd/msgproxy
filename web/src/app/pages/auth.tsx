@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { api, isApiError } from "../../api/client";
 import { errorMessage } from "../../api/errors";
-import { keys, useMe } from "../../api/queries";
+import { forgetLogin, keys, useMe } from "../../api/queries";
 import { pendingInvitation, readFragmentToken, safeNext } from "../../lib/fragment";
 import { Button, Field, Input, Notice, Spinner } from "../../ui";
 import { AuthLayout } from "../AuthLayout";
@@ -188,6 +188,8 @@ export function LoginPage() {
   const [expired, setExpired] = useState<string | null>(null);
 
   const done = async () => {
+    // A new login: nothing the previous one loaded on this browser may show.
+    forgetLogin(qc);
     await qc.invalidateQueries({ queryKey: keys.me });
     navigate(afterLogin(next), { replace: true });
   };

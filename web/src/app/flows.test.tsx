@@ -340,3 +340,50 @@ describe("a login that ended elsewhere", () => {
     expect(router.state.location.pathname).toBe("/login");
   });
 });
+
+describe("another person logging in on the same browser", () => {
+  it("never sees what the previous login loaded", async () => {
+    const bob = { ...ana, id: "u-bob", email: "bob@example.com", name: "Bob" };
+    let who: "ana" | "bob" | null = "ana";
+    fakeApi({
+      "GET /me": () =>
+        who === "ana"
+          ? { body: meBody() }
+          : who === "bob"
+            ? { body: meBody({ user: bob, csrf_token: "csrf-bob", workspaces: [] }) }
+            : apiError(401, "not_logged_in"),
+      "GET /workspaces/w-acme": () => (who === "ana" ? { body: acme } : apiError(404, "not_found")),
+      "GET /workspaces/w-acme/members": () =>
+        who === "ana"
+          ? {
+              body: {
+                members: [
+                  { user_id: "u-ana", email: "ana@example.com", name: "Ana", role: "owner", joined_at: acme.created_at },
+                  { user_id: "u-zed", email: "secret-zed@example.com", name: "", role: "viewer", joined_at: acme.created_at },
+                ],
+              },
+            }
+          : apiError(404, "not_found"),
+      "POST /login": () => {
+        who = "bob";
+        return { body: { user: bob, csrf_token: "csrf-bob" } };
+      },
+    });
+    const user = userEvent.setup();
+    const { queryClient, router } = renderApp("/w/w-acme/members");
+    expect(await screen.findByText("secret-zed@example.com")).toBeInTheDocument();
+
+    // Ana's login ends (logged out elsewhere); the App notices on its next look at /me.
+    who = null;
+    await queryClient.invalidateQueries({ queryKey: ["me"] });
+    await screen.findByRole("heading", { name: "Log in" });
+
+    // Bob logs in on the same page, and is sent back to where Ana was.
+    await user.type(screen.getByLabelText("E-mail address"), "bob@example.com");
+    await user.type(screen.getByLabelText("Password"), "correct horse battery");
+    await user.click(screen.getByRole("button", { name: "Log in" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/w/w-acme/members"));
+    expect(await screen.findByRole("heading", { name: "Workspace not found" })).toBeInTheDocument();
+    expect(screen.queryByText("secret-zed@example.com")).not.toBeInTheDocument();
+  });
+});
