@@ -986,6 +986,8 @@ pub async fn message_page(
         "text_visible": reads,
         "text_length": body.chars().count(),
         "text_preview": preview(&body),
+        // The plan's retention ran out: the text (and a template's parameters) is gone.
+        "text_removed_at": request.redacted_at.map(rfc3339),
         "template": template,
         "requested_session": request.requested_session_id,
         "pinned": request.pinned,

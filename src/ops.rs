@@ -97,6 +97,8 @@ pub struct PlanChange {
     pub max_sessions: Option<LimitArg>,
     /// Offered on the pricing page (`Some`), or as it was.
     pub public: Option<bool>,
+    /// Days message texts are kept (`Some(LimitArg(None))`: forever), or as it was.
+    pub retention_days: Option<LimitArg>,
     /// Prices to set or (amount `None`) remove; the others stay.
     pub prices: Vec<PriceChange>,
 }
@@ -244,7 +246,24 @@ pub async fn set_plan(
     for price in &change.prices {
         check_price(price).map_err(|e| invalid("invalid_plan", e))?;
     }
+    let retention = match change.retention_days {
+        None => None,
+        Some(LimitArg(None)) => Some(None),
+        Some(LimitArg(Some(days))) => match i32::try_from(days) {
+            Ok(d) if (1..=MAX_RETENTION_DAYS).contains(&d) => Some(Some(d)),
+            _ => {
+                return Err(invalid(
+                    "invalid_plan",
+                    format!("retention must be 1..={MAX_RETENTION_DAYS} days, or `none`"),
+                ));
+            }
+        },
+    };
     store::upsert_plan(&mut *tx, &new, now).await?;
+    if let Some(days) = retention {
+        store::set_plan_retention(&mut *tx, name, days).await?;
+    }
+    let retention_days = store::plan_retention(&mut *tx, name).await?.flatten();
     if let Some(public) = change.public {
         store::set_plan_public(&mut *tx, name, public).await?;
     }
@@ -268,6 +287,7 @@ pub async fn set_plan(
             "max_queued": new.max_queued,
             "max_sessions": new.max_sessions,
             "public": change.public,
+            "retention_days": retention_days,
             "prices": prices,
             "created": current.is_none(),
         }),
@@ -278,6 +298,9 @@ pub async fn set_plan(
     tx.commit().await?;
     Ok((new, current.is_none()))
 }
+
+/// Longest retention a plan may have: ten years.
+pub const MAX_RETENTION_DAYS: i32 = 3_650;
 
 /// Deletes a plan no tenant is on (`plan delete`).
 pub async fn delete_plan(db: &PgPool, who: Who<'_>, name: &str) -> Result<(), ApiError> {
@@ -374,6 +397,12 @@ pub async fn set_tenant_suspended(
     let (_, before) = store::lock_tenant_status(&mut tx, tenant_id)
         .await?
         .ok_or_else(no_tenant)?;
+    if matches!(before.as_str(), "deleting" | "deleted") {
+        return Err(ApiError::conflict(
+            "workspace_deleting",
+            "the tenant is being deleted: cancel the deletion first",
+        ));
+    }
     if before == status {
         return Ok(false);
     }
@@ -400,54 +429,86 @@ pub struct DeletedTenant {
     pub numbers_deleted: usize,
     /// Numbers an operator had assigned to it, now unassigned.
     pub numbers_unassigned: usize,
+    /// Its invoices and payments are kept, on a stub of the tenant.
+    pub billing_kept: bool,
 }
 
-/// Deletes a suspended tenant and everything that belongs to it (`tenant delete`): its keys,
-/// messages, events, members and audit records. `confirm` must be its name. The numbers it
-/// created are deleted on their nodes the way the API deletes one; those an operator assigned
-/// are unassigned. The record of the deletion belongs to no tenant, so it stays.
+/// The numbers a tenant gave up.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReleasedNumbers {
+    /// Numbers it created, to be deleted on their nodes.
+    pub deleted: Vec<Uuid>,
+    /// Numbers an operator had assigned to it, now unassigned.
+    pub unassigned: Vec<Uuid>,
+}
+
+/// Gives up every number of the tenant, in `tx`: those it created are deleted on their nodes
+/// the way `DELETE /v1/sessions/{id}` does when the node is out of reach (the poller of an
+/// instance that reaches the node deletes it there, `provisioning::after_poll`); those an
+/// operator assigned are unassigned. Nothing is sent through them from then on: a message
+/// pinned to one of them ends `unknown`, any other finds no number and ends `failed` at its
+/// deadline.
+pub async fn release_numbers(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<ReleasedNumbers> {
+    let mut released = ReleasedNumbers::default();
+    for (id, node, remote_id, self_service) in
+        store::tenant_session_refs(&mut *tx, tenant_id).await?
+    {
+        if self_service {
+            store::retire_session(&mut *tx, tenant_id, id, now, true).await?;
+            released.deleted.push(id);
+        } else {
+            store::unassign_session(&mut *tx, &node, &remote_id, now).await?;
+            released.unassigned.push(id);
+        }
+    }
+    Ok(released)
+}
+
+/// Deletes a suspended tenant (or one being deleted) at once (`tenant delete`): everything that
+/// belongs to it, keys, messages, events, members and audit records, but its invoices and
+/// payments, which stay for the law on a stub of the tenant. `confirm` must be its name. Its
+/// numbers are given up ([`release_numbers`]). The record of the deletion belongs to no
+/// tenant, so it stays. The files of its exports in `export_dir` are deleted.
 pub async fn delete_tenant(
     db: &PgPool,
     who: Who<'_>,
     tenant_id: Uuid,
     confirm: &str,
+    export_dir: Option<&std::path::Path>,
 ) -> Result<DeletedTenant, ApiError> {
     let now = OffsetDateTime::now_utc();
     let mut tx = db.begin().await?;
     let (name, status) = store::lock_tenant_status(&mut tx, tenant_id)
         .await?
         .ok_or_else(no_tenant)?;
+    if status == "deleted" {
+        return Err(no_tenant());
+    }
     if confirm != name {
         return Err(invalid(
             "confirmation",
             format!("type the tenant's name, {name:?}, to confirm"),
         ));
     }
-    if status != "suspended" {
+    if status != "suspended" && status != "deleting" {
         return Err(ApiError::conflict(
             "not_suspended",
             "suspend the tenant first: deleting it cannot be undone",
         ));
     }
-    let mut deleted = DeletedTenant {
+    let released = release_numbers(&mut tx, tenant_id, now).await?;
+    let files = store::tenant_export_paths(&mut *tx, tenant_id).await?;
+    let purged = store::purge_tenant(&mut tx, tenant_id, now).await?;
+    let deleted = DeletedTenant {
         name: name.clone(),
-        numbers_deleted: 0,
-        numbers_unassigned: 0,
+        numbers_deleted: released.deleted.len(),
+        numbers_unassigned: released.unassigned.len(),
+        billing_kept: purged == store::Purged::Stub,
     };
-    for (id, node, remote_id, self_service) in
-        store::tenant_session_refs(&mut tx, tenant_id).await?
-    {
-        if self_service {
-            // As `DELETE /v1/sessions/{id}` does when the node is out of reach: the poller of
-            // an instance that reaches the node deletes it there.
-            store::retire_session(&mut tx, tenant_id, id, now, true).await?;
-            deleted.numbers_deleted += 1;
-        } else {
-            store::unassign_session(&mut tx, &node, &remote_id, now).await?;
-            deleted.numbers_unassigned += 1;
-        }
-    }
-    store::delete_tenant(&mut *tx, tenant_id).await?;
     let target = tenant_id.to_string();
     who.record(
         None,
@@ -457,12 +518,14 @@ pub async fn delete_tenant(
             "name": name,
             "numbers_deleted": deleted.numbers_deleted,
             "numbers_unassigned": deleted.numbers_unassigned,
+            "billing_kept": deleted.billing_kept,
         }),
         now,
     )
     .write(&mut *tx)
     .await?;
     tx.commit().await?;
+    crate::exports::remove_files(export_dir, &files).await;
     Ok(deleted)
 }
 

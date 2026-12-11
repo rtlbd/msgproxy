@@ -692,7 +692,7 @@ pub async fn assign_session(
 /// stops, and it is no longer a session its tenant created (`self_service`): whoever gets it
 /// next did not create it. Returns the session's id and the tenant it belonged to, when the session exists.
 pub async fn unassign_session(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     node: &str,
     remote_id: &str,
     now: OffsetDateTime,
@@ -707,12 +707,12 @@ pub async fn unassign_session(
     .bind(node)
     .bind(remote_id)
     .bind(now)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *tx)
     .await?;
     if let Some((id, _)) = found {
         sqlx::query("DELETE FROM contacts WHERE session_id = $1")
             .bind(id)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
     }
     Ok(found)
@@ -892,6 +892,8 @@ pub enum Accepted {
     },
     /// The tenant is suspended: it sends nothing.
     Suspended,
+    /// The tenant is being deleted: it sends nothing.
+    Deleting,
 }
 
 /// Counts a tenant's waiting messages, at most `$2` per status: `$1` is the tenant. Public so
@@ -987,9 +989,16 @@ pub async fn accept_message(db: &PgPool, a: &Acceptance<'_>) -> sqlx::Result<Acc
         .bind(m.tenant_id)
         .fetch_optional(&mut *tx)
         .await?;
-    if status.as_deref() == Some("suspended") {
-        tx.rollback().await?;
-        return Ok(Accepted::Suspended);
+    match status.as_deref() {
+        Some("suspended") => {
+            tx.rollback().await?;
+            return Ok(Accepted::Suspended);
+        }
+        Some("deleting" | "deleted") => {
+            tx.rollback().await?;
+            return Ok(Accepted::Deleting);
+        }
+        _ => {}
     }
 
     // Both counters in one statement, always in the same order: this row lock also makes the
@@ -1169,6 +1178,8 @@ pub struct MessageRequestRow {
     pub next_attempt_at: OffsetDateTime,
     /// The prefix of the key that queued it; `None` for a test message from the dashboard.
     pub api_key_prefix: Option<String>,
+    /// When the retention job cleared its text (`body` is then empty).
+    pub redacted_at: Option<OffsetDateTime>,
 }
 
 pub async fn message_request(
@@ -1178,7 +1189,7 @@ pub async fn message_request(
 ) -> sqlx::Result<Option<MessageRequestRow>> {
     sqlx::query_as(
         "SELECT m.body, m.template, m.requested_session_id, m.pinned, m.next_attempt_at, \
-                k.prefix AS api_key_prefix \
+                k.prefix AS api_key_prefix, m.redacted_at \
          FROM messages m LEFT JOIN api_keys k ON k.id = m.api_key_id \
          WHERE m.tenant_id = $1 AND m.id = $2",
     )
@@ -4117,14 +4128,21 @@ pub struct WorkspaceRow {
     pub billing_status: Option<String>,
     pub trial_ends_at: Option<OffsetDateTime>,
     pub paid_until: Option<OffsetDateTime>,
+    /// The tenant's standing: `active`, `suspended`, `deleting` (`deleted` stubs have no
+    /// members).
+    pub status: String,
+    /// While it is being deleted: when its data goes.
+    pub purge_at: Option<OffsetDateTime>,
 }
 
 pub async fn user_workspaces(db: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<WorkspaceRow>> {
     sqlx::query_as(
         "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, m.role, \
-                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until \
+                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until, \
+                t.status, d.purge_at \
          FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
               LEFT JOIN subscriptions b ON b.tenant_id = t.id \
+              LEFT JOIN workspace_deletions d ON d.tenant_id = t.id \
          WHERE m.user_id = $1 ORDER BY t.name",
     )
     .bind(user_id)
@@ -4140,9 +4158,11 @@ pub async fn user_workspace(
 ) -> sqlx::Result<Option<WorkspaceRow>> {
     sqlx::query_as(
         "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, m.role, \
-                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until \
+                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until, \
+                t.status, d.purge_at \
          FROM memberships m JOIN tenants t ON t.id = m.tenant_id \
               LEFT JOIN subscriptions b ON b.tenant_id = t.id \
+              LEFT JOIN workspace_deletions d ON d.tenant_id = t.id \
          WHERE m.user_id = $1 AND m.tenant_id = $2",
     )
     .bind(user_id)
@@ -4576,8 +4596,10 @@ pub async fn tenant_workspace(
 ) -> sqlx::Result<Option<WorkspaceRow>> {
     sqlx::query_as(
         "SELECT t.id, t.name, t.display_name, t.plan, t.created_at, 'viewer' AS role, \
-                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until \
-         FROM tenants t LEFT JOIN subscriptions b ON b.tenant_id = t.id WHERE t.id = $1",
+                b.status AS billing_status, b.trial_ends_at, b.current_period_end AS paid_until, \
+                t.status, d.purge_at \
+         FROM tenants t LEFT JOIN subscriptions b ON b.tenant_id = t.id \
+              LEFT JOIN workspace_deletions d ON d.tenant_id = t.id WHERE t.id = $1",
     )
     .bind(tenant_id)
     .fetch_optional(db)
@@ -5721,5 +5743,771 @@ pub async fn tenant_label(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Res
     sqlx::query_scalar("SELECT COALESCE(display_name, name) FROM tenants WHERE id = $1")
         .bind(tenant_id)
         .fetch_one(db)
+        .await
+}
+
+// ---- data: retention ----------------------------------------------------------------------------
+
+/// How long the plan keeps message texts, in days: `Some(None)` forever, `None` no such plan.
+pub async fn plan_retention(
+    db: impl PgExecutor<'_>,
+    plan: &str,
+) -> sqlx::Result<Option<Option<i32>>> {
+    sqlx::query_scalar("SELECT retention_days FROM plans WHERE name = $1")
+        .bind(plan)
+        .fetch_optional(db)
+        .await
+}
+
+/// Every plan's retention, by name.
+pub async fn plan_retentions(
+    db: impl PgExecutor<'_>,
+) -> sqlx::Result<std::collections::HashMap<String, Option<i32>>> {
+    let rows: Vec<(String, Option<i32>)> = sqlx::query_as("SELECT name, retention_days FROM plans")
+        .fetch_all(db)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Sets how long the plan keeps message texts (`None`: forever).
+pub async fn set_plan_retention(
+    db: impl PgExecutor<'_>,
+    plan: &str,
+    days: Option<i32>,
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE plans SET retention_days = $2 WHERE name = $1")
+        .bind(plan)
+        .bind(days)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The tenants whose plan has a retention: `(tenant, days)`, by id.
+pub async fn retention_tenants(db: &PgPool) -> sqlx::Result<Vec<(Uuid, i32)>> {
+    sqlx::query_as(
+        "SELECT t.id, p.retention_days FROM tenants t JOIN plans p ON p.name = t.plan \
+         WHERE p.retention_days IS NOT NULL AND t.status <> 'deleted' ORDER BY t.id",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// The messages a retention batch clears: `$1` the tenant, `$2` accepted before, `$3` how
+/// many. Only finished messages: a message that may still be sent keeps its text. Public so
+/// that a test can check its plan (it reads `messages_retention`).
+macro_rules! retention_messages_sql {
+    () => {
+        "SELECT id FROM messages \
+         WHERE tenant_id = $1 AND redacted_at IS NULL \
+           AND status IN ('sent', 'delivered', 'read', 'failed', 'unknown') \
+           AND created_at < $2 \
+         ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED"
+    };
+}
+pub const RETENTION_MESSAGES_SQL: &str = retention_messages_sql!();
+
+/// Clears the text (and a template's parameters, keeping its name and language) of up to
+/// `limit` of the tenant's finished messages accepted before `before`. Rows another instance
+/// holds are skipped. Returns how many were cleared.
+pub async fn redact_messages(
+    db: &PgPool,
+    tenant_id: Uuid,
+    before: OffsetDateTime,
+    limit: i64,
+    now: OffsetDateTime,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(concat!(
+        "UPDATE messages SET body = '', redacted_at = $4, \
+                template = CASE WHEN template IS NULL THEN NULL \
+                    ELSE jsonb_build_object('name', template -> 'name', \
+                                            'language', template -> 'language') END \
+         WHERE id IN (",
+        retention_messages_sql!(),
+        ")"
+    ))
+    .bind(tenant_id)
+    .bind(before)
+    .bind(limit)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+/// The inbound messages a retention batch clears: `$1` the tenant, `$2` received before, `$3`
+/// how many. An event still waiting for its delivery keeps its text. Public so that a test can
+/// check its plan (it reads `tenant_events_retention`).
+macro_rules! retention_inbound_sql {
+    () => {
+        "SELECT id FROM tenant_events \
+         WHERE tenant_id = $1 AND type = 'message.received' AND redacted_at IS NULL \
+           AND created_at < $2 AND status NOT IN ('pending', 'delivering') \
+         ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED"
+    };
+}
+pub const RETENTION_INBOUND_SQL: &str = retention_inbound_sql!();
+
+/// Clears the texts of up to `limit` of the tenant's inbound messages (`message.received`
+/// events) received before `before`: the message's own and the one it quotes. Returns how
+/// many were cleared.
+pub async fn redact_inbound(
+    db: &PgPool,
+    tenant_id: Uuid,
+    before: OffsetDateTime,
+    limit: i64,
+    now: OffsetDateTime,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(concat!(
+        "UPDATE tenant_events SET redacted_at = $4, \
+                payload = CASE \
+                    WHEN jsonb_typeof(payload #> '{data,message,quoted}') = 'object' \
+                    THEN jsonb_set(jsonb_set(payload, '{data,message,text}', 'null'), \
+                                   '{data,message,quoted,text}', 'null') \
+                    WHEN jsonb_typeof(payload #> '{data,message}') = 'object' \
+                    THEN jsonb_set(payload, '{data,message,text}', 'null') \
+                    ELSE payload END \
+         WHERE id IN (",
+        retention_inbound_sql!(),
+        ")"
+    ))
+    .bind(tenant_id)
+    .bind(before)
+    .bind(limit)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected())
+}
+
+// ---- data: exports ------------------------------------------------------------------------------
+
+/// A workspace's export, without its file.
+#[derive(Debug, Clone, FromRow)]
+pub struct ExportRow {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub requested_by: Option<Uuid>,
+    pub requested_email: Option<String>,
+    pub status: String,
+    pub attempts: i32,
+    pub size_bytes: Option<i64>,
+    pub counts: sqlx::types::Json<serde_json::Value>,
+    pub error: Option<String>,
+    pub created_at: OffsetDateTime,
+    pub started_at: Option<OffsetDateTime>,
+    pub finished_at: Option<OffsetDateTime>,
+    pub expires_at: Option<OffsetDateTime>,
+    pub downloads: i32,
+}
+
+macro_rules! export_columns {
+    () => {
+        "id, tenant_id, requested_by, requested_email, status, attempts, size_bytes, counts, \
+         error, created_at, started_at, finished_at, expires_at, downloads"
+    };
+}
+
+/// Queues an export. Fails with a unique violation of `exports_one_waiting` while the tenant
+/// has one queued or running.
+pub async fn insert_export(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    tenant_id: Uuid,
+    requested_by: Option<Uuid>,
+    requested_email: Option<&str>,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO exports (id, tenant_id, requested_by, requested_email, status, created_at) \
+         VALUES ($1, $2, $3, $4, 'queued', $5)",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .bind(requested_by)
+    .bind(requested_email)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The tenant's exports, newest first.
+pub async fn list_exports(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    limit: i64,
+) -> sqlx::Result<Vec<ExportRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        export_columns!(),
+        " FROM exports WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2"
+    ))
+    .bind(tenant_id)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// One of the tenant's exports.
+pub async fn export(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<ExportRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        export_columns!(),
+        " FROM exports WHERE tenant_id = $1 AND id = $2"
+    ))
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// An export a worker holds. Every write about it goes through `lease_id`.
+#[derive(Debug, Clone, FromRow)]
+pub struct ClaimedExport {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub lease_id: Uuid,
+    pub attempts: i32,
+    pub requested_email: Option<String>,
+}
+
+/// Takes the oldest export waiting to be built (or whose worker's lease ran out) until
+/// `lease_until`.
+pub async fn claim_export(
+    db: &PgPool,
+    now: OffsetDateTime,
+    lease_until: OffsetDateTime,
+) -> sqlx::Result<Option<ClaimedExport>> {
+    sqlx::query_as(
+        "UPDATE exports SET status = 'running', locked_until = $2, lease_id = gen_random_uuid(), \
+                            attempts = attempts + 1, started_at = $1 \
+         WHERE id = (SELECT id FROM exports \
+                      WHERE status = 'queued' OR (status = 'running' AND locked_until < $1) \
+                      ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) \
+         RETURNING id, tenant_id, lease_id, attempts, requested_email",
+    )
+    .bind(now)
+    .bind(lease_until)
+    .fetch_optional(db)
+    .await
+}
+
+/// Keeps holding the export until `lease_until`. `false`: the lease was lost.
+pub async fn extend_export_lease(
+    db: &PgPool,
+    e: &ClaimedExport,
+    lease_until: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE exports SET locked_until = $3 WHERE id = $1 AND lease_id = $2 \
+         AND status = 'running'",
+    )
+    .bind(e.id)
+    .bind(e.lease_id)
+    .bind(lease_until)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Where a finished export's file is.
+pub struct ExportFile<'a> {
+    /// The file itself, stored in the database.
+    pub data: Option<&'a [u8]>,
+    /// Its name in `data.export_dir`.
+    pub path: Option<&'a str>,
+    pub size_bytes: i64,
+    pub counts: &'a serde_json::Value,
+}
+
+/// The export is built: ready to download until `expires_at`. `false`: the lease was lost.
+pub async fn export_ready(
+    conn: &mut PgConnection,
+    e: &ClaimedExport,
+    file: &ExportFile<'_>,
+    now: OffsetDateTime,
+    expires_at: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE exports SET status = 'ready', data = $3, path = $4, size_bytes = $5, \
+                            counts = $6, finished_at = $7, expires_at = $8, error = NULL, \
+                            locked_until = NULL, lease_id = NULL \
+         WHERE id = $1 AND lease_id = $2 AND status = 'running'",
+    )
+    .bind(e.id)
+    .bind(e.lease_id)
+    .bind(file.data)
+    .bind(file.path)
+    .bind(file.size_bytes)
+    .bind(sqlx::types::Json(file.counts))
+    .bind(now)
+    .bind(expires_at)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Building the export failed: it waits for another try, or (`give_up`) is `failed`.
+pub async fn export_failed(
+    db: &PgPool,
+    e: &ClaimedExport,
+    error: &str,
+    give_up: bool,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE exports SET status = CASE WHEN $4 THEN 'failed' ELSE 'queued' END, error = $3, \
+                            finished_at = CASE WHEN $4 THEN $5 END, \
+                            locked_until = NULL, lease_id = NULL \
+         WHERE id = $1 AND lease_id = $2 AND status = 'running'",
+    )
+    .bind(e.id)
+    .bind(e.lease_id)
+    .bind(error)
+    .bind(give_up)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// A ready export's file, while it has not expired, counted as one download: `(data, path)`.
+/// `None`: no such export, or it is not ready, or it expired.
+pub async fn take_export_file(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<(Option<Vec<u8>>, Option<String>)>> {
+    sqlx::query_as(
+        "UPDATE exports SET downloads = downloads + 1 \
+         WHERE tenant_id = $1 AND id = $2 AND status = 'ready' AND expires_at > $3 \
+         RETURNING data, path",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .bind(now)
+    .fetch_optional(db)
+    .await
+}
+
+/// Up to `limit` ready exports past their end, now `expired` with their data gone: `(id,
+/// file name in data.export_dir)` so that the caller deletes the files.
+pub async fn expire_exports(
+    db: &PgPool,
+    now: OffsetDateTime,
+    limit: i64,
+) -> sqlx::Result<Vec<(Uuid, Option<String>)>> {
+    sqlx::query_as(
+        "UPDATE exports SET status = 'expired', data = NULL \
+         WHERE id IN (SELECT id FROM exports WHERE status = 'ready' AND expires_at <= $1 \
+                      ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED) \
+         RETURNING id, path",
+    )
+    .bind(now)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// The files of the tenant's exports in `data.export_dir`, to delete with the tenant.
+pub async fn tenant_export_paths(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT path FROM exports WHERE tenant_id = $1 AND path IS NOT NULL ORDER BY id",
+    )
+    .bind(tenant_id)
+    .fetch_all(db)
+    .await
+}
+
+/// A row of an export file and where the next page starts.
+pub type ExportLine = (OffsetDateTime, Uuid, serde_json::Value);
+
+/// Up to `limit` of the tenant's messages after `after` (`created_at`, `id`), oldest first,
+/// each as one JSON object with its sends.
+pub async fn export_messages_page(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    after: Option<(OffsetDateTime, Uuid)>,
+    limit: i64,
+) -> sqlx::Result<Vec<ExportLine>> {
+    let (at, id) = after.unzip();
+    sqlx::query_as(
+        "SELECT m.created_at, m.id, jsonb_build_object( \
+             'type', 'message', 'id', m.id, 'status', m.status, 'to', m.recipient, \
+             'text', CASE WHEN m.template IS NULL THEN m.body END, 'template', m.template, \
+             'text_removed_at', m.redacted_at, 'pool', m.pool, 'session_id', m.session_id, \
+             'requested_session_id', m.requested_session_id, 'attempts', m.attempts, \
+             'provider_message_id', m.provider_message_id, 'error', m.last_error, \
+             'idempotency_key', m.idempotency_key, 'created_at', m.created_at, \
+             'updated_at', m.updated_at, 'sent_at', m.sent_at, 'expires_at', m.expires_at, \
+             'sends', (SELECT COALESCE(jsonb_agg(jsonb_build_object( \
+                           'session_id', a.session_id, 'started_at', a.started_at, \
+                           'finished_at', a.finished_at, 'outcome', a.outcome, \
+                           'http_status', a.http_status, 'detail', a.detail) ORDER BY a.id), \
+                           '[]'::jsonb) \
+                       FROM message_attempts a WHERE a.message_id = m.id)) \
+         FROM messages m \
+         WHERE m.tenant_id = $1 \
+           AND ($2::timestamptz IS NULL OR (m.created_at, m.id) > ($2, $3)) \
+         ORDER BY m.created_at, m.id LIMIT $4",
+    )
+    .bind(tenant_id)
+    .bind(at)
+    .bind(id)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Up to `limit` of the tenant's webhook events after `after`, oldest first, as JSON.
+pub async fn export_events_page(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    after: Option<(OffsetDateTime, Uuid)>,
+    limit: i64,
+) -> sqlx::Result<Vec<ExportLine>> {
+    let (at, id) = after.unzip();
+    sqlx::query_as(
+        "SELECT e.created_at, e.id, jsonb_build_object( \
+             'type', 'event', 'id', e.id, 'event', e.type, 'message_id', e.message_id, \
+             'payload', e.payload, 'status', e.status, 'attempts', e.attempts, \
+             'replays', e.replays, 'created_at', e.created_at, 'delivered_at', e.delivered_at, \
+             'text_removed_at', e.redacted_at) \
+         FROM tenant_events e \
+         WHERE e.tenant_id = $1 \
+           AND ($2::timestamptz IS NULL OR (e.created_at, e.id) > ($2, $3)) \
+         ORDER BY e.created_at, e.id LIMIT $4",
+    )
+    .bind(tenant_id)
+    .bind(at)
+    .bind(id)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Up to `limit` of the tenant's audit records after the id `after`, oldest first, as JSON.
+pub async fn export_audit_page(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    after: i64,
+    limit: i64,
+) -> sqlx::Result<Vec<(i64, serde_json::Value)>> {
+    sqlx::query_as(
+        "SELECT a.id, jsonb_build_object( \
+             'type', 'audit', 'id', a.id, 'at', a.at, 'actor_type', a.actor_type, \
+             'actor_id', a.actor_id, 'actor_name', a.actor_name, 'action', a.action, \
+             'target_type', a.target_type, 'target_id', a.target_id, 'detail', a.detail, \
+             'ip', a.ip, 'request_id', a.request_id) \
+         FROM audit_log a WHERE a.tenant_id = $1 AND a.id > $2 ORDER BY a.id LIMIT $3",
+    )
+    .bind(tenant_id)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+// ---- data: deleting a workspace -----------------------------------------------------------------
+
+/// A workspace waiting to be deleted.
+#[derive(Debug, Clone, FromRow)]
+pub struct DeletionRow {
+    pub tenant_id: Uuid,
+    pub requested_at: OffsetDateTime,
+    pub requested_by_type: String,
+    pub requested_by_id: Option<String>,
+    pub requested_by_name: Option<String>,
+    pub status_before: String,
+    pub status_reason_before: Option<String>,
+    pub purge_at: OffsetDateTime,
+    pub purge_started_at: Option<OffsetDateTime>,
+}
+
+macro_rules! deletion_columns {
+    () => {
+        "d.tenant_id, d.requested_at, d.requested_by_type, d.requested_by_id, \
+         d.requested_by_name, d.status_before, d.status_reason_before, d.purge_at, \
+         d.purge_started_at"
+    };
+}
+
+/// What [`insert_deletion`] records.
+pub struct NewDeletion<'a> {
+    pub tenant_id: Uuid,
+    pub requested_by_type: &'a str,
+    pub requested_by_id: Option<&'a str>,
+    pub requested_by_name: Option<&'a str>,
+    pub status_before: &'a str,
+    pub status_reason_before: Option<&'a str>,
+    pub purge_at: OffsetDateTime,
+    pub now: OffsetDateTime,
+}
+
+pub async fn insert_deletion(conn: &mut PgConnection, d: &NewDeletion<'_>) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO workspace_deletions (tenant_id, requested_at, requested_by_type, \
+                requested_by_id, requested_by_name, status_before, status_reason_before, \
+                purge_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(d.tenant_id)
+    .bind(d.now)
+    .bind(d.requested_by_type)
+    .bind(d.requested_by_id)
+    .bind(d.requested_by_name)
+    .bind(d.status_before)
+    .bind(d.status_reason_before)
+    .bind(d.purge_at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The tenant's deletion, locked for the transaction.
+pub async fn lock_deletion(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<DeletionRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        deletion_columns!(),
+        " FROM workspace_deletions d WHERE d.tenant_id = $1 FOR UPDATE"
+    ))
+    .bind(tenant_id)
+    .fetch_optional(conn)
+    .await
+}
+
+/// The tenant's deletion, locked for the transaction unless another one holds it (`None`
+/// then, as when there is none).
+pub async fn try_lock_deletion(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<DeletionRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        deletion_columns!(),
+        " FROM workspace_deletions d WHERE d.tenant_id = $1 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(tenant_id)
+    .fetch_optional(conn)
+    .await
+}
+
+pub async fn delete_deletion(conn: &mut PgConnection, tenant_id: Uuid) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query("DELETE FROM workspace_deletions WHERE tenant_id = $1")
+            .bind(tenant_id)
+            .execute(conn)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+pub async fn mark_purge_started(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE workspace_deletions SET purge_started_at = $2 \
+         WHERE tenant_id = $1 AND purge_started_at IS NULL",
+    )
+    .bind(tenant_id)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A deletion as the Console lists it.
+#[derive(Debug, Clone, FromRow)]
+pub struct DeletionListRow {
+    #[sqlx(flatten)]
+    pub deletion: DeletionRow,
+    pub name: String,
+    pub display_name: Option<String>,
+}
+
+/// Every pending deletion, the soonest first.
+pub async fn list_deletions(db: impl PgExecutor<'_>) -> sqlx::Result<Vec<DeletionListRow>> {
+    sqlx::query_as(concat!(
+        "SELECT ",
+        deletion_columns!(),
+        ", t.name, t.display_name FROM workspace_deletions d \
+           JOIN tenants t ON t.id = d.tenant_id ORDER BY d.purge_at, d.tenant_id"
+    ))
+    .fetch_all(db)
+    .await
+}
+
+/// Tenants whose grace period ended by `now`, the longest waiting first.
+pub async fn due_purges(db: &PgPool, now: OffsetDateTime, limit: i64) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT tenant_id FROM workspace_deletions WHERE purge_at <= $1 \
+         ORDER BY purge_at, tenant_id LIMIT $2",
+    )
+    .bind(now)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Deletes up to `limit` rows of the tenant's biggest tables: messages (with their attempts
+/// and events), then events, then audit records, one kind per call. Returns how many went: 0
+/// when none of them is left.
+pub async fn purge_batch(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    limit: i64,
+) -> sqlx::Result<u64> {
+    // Before the messages, whose deletion would otherwise look for these one by one.
+    sqlx::query("DELETE FROM recent_requests WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&mut *conn)
+        .await?;
+    for sql in [
+        "DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE tenant_id = $1 \
+         ORDER BY created_at DESC, id DESC LIMIT $2)",
+        "DELETE FROM tenant_events WHERE id IN (SELECT id FROM tenant_events \
+         WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2)",
+        "DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log WHERE tenant_id = $1 \
+         ORDER BY id DESC LIMIT $2)",
+    ] {
+        let n = sqlx::query(sql)
+            .bind(tenant_id)
+            .bind(limit)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        if n > 0 {
+            return Ok(n);
+        }
+    }
+    Ok(0)
+}
+
+/// What [`purge_tenant`] left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purged {
+    /// The tenant had no invoice or payment: it is gone, row and all.
+    Deleted,
+    /// Its invoices, payments and refunds stay for the law, on a stub of the tenant (status
+    /// `deleted`, renamed, no members, nothing else).
+    Stub,
+    NoSuchTenant,
+}
+
+/// Deletes everything of the tenant except its invoices, payments and refunds, and the
+/// tenant itself unless those exist (then it becomes a stub that holds only them). Its
+/// sessions must have been given up already. Unbounded: the purge job empties the big tables
+/// in batches ([`purge_batch`]) first.
+pub async fn purge_tenant(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<Purged> {
+    let billed: Option<bool> = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM invoices WHERE tenant_id = $1) \
+             OR EXISTS (SELECT 1 FROM payments WHERE tenant_id = $1) \
+         FROM tenants WHERE id = $1 FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(billed) = billed else {
+        return Ok(Purged::NoSuchTenant);
+    };
+    sqlx::query("DELETE FROM recent_requests WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .execute(&mut *conn)
+        .await?;
+    if !billed {
+        sqlx::query("DELETE FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(Purged::Deleted);
+    }
+    // Every table that belongs to a tenant but the billing records. A test checks that this
+    // list leaves nothing else behind.
+    for sql in [
+        "DELETE FROM messages WHERE tenant_id = $1",
+        "DELETE FROM tenant_events WHERE tenant_id = $1",
+        "DELETE FROM audit_log WHERE tenant_id = $1",
+        "DELETE FROM api_keys WHERE tenant_id = $1",
+        "DELETE FROM contacts WHERE tenant_id = $1",
+        "DELETE FROM tenant_usage WHERE tenant_id = $1",
+        "DELETE FROM webhook_endpoints WHERE tenant_id = $1",
+        "DELETE FROM session_provisions WHERE tenant_id = $1",
+        "DELETE FROM memberships WHERE tenant_id = $1",
+        "DELETE FROM invitations WHERE tenant_id = $1",
+        "DELETE FROM message_stats_daily WHERE tenant_id = $1",
+        "DELETE FROM subscriptions WHERE tenant_id = $1",
+        "DELETE FROM exports WHERE tenant_id = $1",
+        "DELETE FROM workspace_deletions WHERE tenant_id = $1",
+        "DELETE FROM tenant_event_deliveries WHERE tenant_id = $1",
+    ] {
+        sqlx::query(sql).bind(tenant_id).execute(&mut *conn).await?;
+    }
+    sqlx::query(
+        "UPDATE tenants SET name = 'deleted-' || replace(id::text, '-', ''), \
+                            display_name = NULL, plan = 'default', status = 'deleted', \
+                            status_reason = NULL, status_changed_at = $2 \
+         WHERE id = $1",
+    )
+    .bind(tenant_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(Purged::Stub)
+}
+
+// ---- data: deleting an account ------------------------------------------------------------------
+
+/// Deletes a user and, by their foreign keys, their logins, tokens, recovery codes and
+/// memberships. Invitations they sent stay, without them.
+pub async fn delete_user(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<bool> {
+    Ok(sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(conn)
+        .await?
+        .rows_affected()
+        == 1)
+}
+
+/// The e-mail address of the workspace's owner.
+pub async fn owner_email(db: impl PgExecutor<'_>, tenant_id: Uuid) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.tenant_id = $1 AND m.role = 'owner'",
+    )
+    .bind(tenant_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// The workspaces a user is a member of, with the role: `(tenant, role)`.
+pub async fn user_memberships(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+) -> sqlx::Result<Vec<(Uuid, String)>> {
+    sqlx::query_as("SELECT tenant_id, role FROM memberships WHERE user_id = $1 ORDER BY tenant_id")
+        .bind(user_id)
+        .fetch_all(db)
         .await
 }

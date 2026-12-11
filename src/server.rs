@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::state::AppState;
-use crate::{api, billing, dispatcher, mail, poller, stats, webhooks};
+use crate::{api, billing, data, dispatcher, exports, mail, poller, stats, webhooks};
 
 /// How a server run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +62,9 @@ pub async fn run(
     // The dashboard's daily counts; kept whether or not the dashboard is on, so that its charts
     // have a history when it is turned on.
     workers.spawn(stats::run_worker(state.clone(), cancel.clone()));
+    // Retention, the purge of deleted workspaces, expired exports; and building exports.
+    workers.spawn(data::run_worker(state.clone(), cancel.clone()));
+    workers.spawn(exports::run_worker(state.clone(), cancel.clone()));
 
     let app = api::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let stop_http = cancel.clone();

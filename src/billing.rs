@@ -505,6 +505,11 @@ async fn step_one(
     let Some(s) = store::try_lock_subscription(&mut tx, tenant_id).await? else {
         return Ok(false);
     };
+    // A workspace being deleted is neither reminded, charged nor suspended: if the deletion is
+    // cancelled, the next check picks it up where it is.
+    if store::tenant_status(&mut *tx, tenant_id).await? == "deleting" {
+        return Ok(false);
+    }
     let price = store::plan_price(&mut *tx, renewal_plan(&s), &s.currency, &s.cycle).await?;
     let Some(step) = next_step(&s, price, now, policy) else {
         return Ok(false);
@@ -548,7 +553,8 @@ async fn suspend_tenant(
     let (_, status) = store::lock_tenant_status(&mut *conn, tenant_id)
         .await?
         .unwrap_or_default();
-    if status == "suspended" {
+    // An operator's suspension stays theirs; a workspace being deleted stays so.
+    if matches!(status.as_str(), "suspended" | "deleting" | "deleted") {
         return Ok(false);
     }
     store::set_tenant_status(&mut *conn, tenant_id, "suspended", Some(reason), now).await

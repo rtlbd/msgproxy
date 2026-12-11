@@ -88,6 +88,25 @@ retention_days = 365
 interval_secs = 60
 recount_days = 3
 
+# Data (docs/operations.md#data). Message texts are kept for their plan's retention_days
+# (`plan set --retention-days`, 90 for a new plan, none: forever), then cleared by a job that
+# runs every interval_secs on every instance, in bounded batches: at most
+# retention_batch * retention_max_batches messages each time. A deleted workspace stops
+# sending at once and its data goes deletion_grace_days later (cancellable until then);
+# invoices and payments stay. Exports are built in the background, kept export_link_hours,
+# in the database or, with export_dir, in a directory every instance shares.
+[data]
+interval_secs = 300
+retention_batch = 1000
+retention_max_batches = 50
+deletion_grace_days = 7
+purge_batch = 2000
+purge_max_batches = 50
+# export_dir = "/var/lib/msgproxy/exports"
+export_link_hours = 24
+export_max_rows = 1000000
+export_poll_secs = 5
+
 # On SIGTERM: /readyz answers 503 for drain_delay_secs, then the listener closes and in-flight
 # work gets grace_secs to finish. Give the container at least drain_delay_secs + grace_secs + 5
 # before it is killed (compose: stop_grace_period).

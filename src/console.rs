@@ -80,6 +80,11 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/console/v1/tenants/{id}/reinstate", post(reinstate_tenant))
         .route("/console/v1/tenants/{id}/events", get(tenant_events))
         .route(
+            "/console/v1/tenants/{id}/deletion",
+            axum::routing::delete(cancel_deletion),
+        )
+        .route("/console/v1/deletions", get(list_deletions))
+        .route(
             "/console/v1/tenants/{id}/events/replay",
             post(replay_tenant_events),
         )
@@ -508,7 +513,13 @@ async fn get_tenant(
     )
     .await?;
     let (trial, billing) = crate::console_billing::tenant_billing(&state, id).await?;
+    let mut tx = state.db.begin().await?;
+    let deletion = store::lock_deletion(&mut tx, id)
+        .await?
+        .map(|d| crate::deletion::DeletionView::new(&d, now));
+    tx.rollback().await?;
     Ok(Json(json!({
+        "deletion": deletion,
         "tenant": TenantView::from(tenant),
         "usage": usage,
         "members": members,
@@ -606,8 +617,51 @@ async fn delete_tenant(
     let id = tenant_path(path)?;
     let op = Operator::new(&user, &ctx);
     Ok(Json(
-        ops::delete_tenant(&state.db, op.who(), id, &req.confirm).await?,
+        ops::delete_tenant(
+            &state.db,
+            op.who(),
+            id,
+            &req.confirm,
+            state.config.data.export_dir.as_deref(),
+        )
+        .await?,
     ))
+}
+
+/// `GET /console/v1/deletions`: workspaces being deleted, the soonest purge first.
+async fn list_deletions(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let deletions: Vec<Value> = store::list_deletions(&state.db)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let mut v = json!(crate::deletion::DeletionView::new(&row.deletion, now));
+            v["name"] = json!(row.name);
+            v["display_name"] = json!(row.display_name.unwrap_or_else(|| row.name.clone()));
+            v
+        })
+        .collect();
+    Ok(Json(json!({
+        "deletions": deletions,
+        "grace_days": state.config.data.deletion_grace_days,
+    })))
+}
+
+/// `DELETE /console/v1/tenants/{id}/deletion`: an operator cancels a workspace's deletion
+/// during its grace period, as its owner can.
+async fn cancel_deletion(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    user: User,
+    path: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let id = tenant_path(path)?;
+    let op = Operator::new(&user, &ctx);
+    let mut tx = state.db.begin().await?;
+    crate::deletion::cancel(&mut tx, &state, op.who(), id, OffsetDateTime::now_utc()).await?;
+    tx.commit().await?;
+    let status = store::tenant_status(&state.db, id).await?;
+    Ok(Json(json!({ "status": status })))
 }
 
 async fn tenant_events(
@@ -660,6 +714,8 @@ struct PlanView {
     messages_per_month: Option<i64>,
     max_queued: Option<i64>,
     max_sessions: Option<i32>,
+    /// Days message texts are kept; `null`: forever.
+    retention_days: Option<i32>,
     tenants: i64,
     public: bool,
     prices: Vec<store::PriceRow>,
@@ -670,9 +726,11 @@ fn plan_view(
     tenants: i64,
     public: bool,
     prices: &[store::PriceRow],
+    retention_days: Option<i32>,
 ) -> PlanView {
     PlanView {
         public,
+        retention_days,
         prices: prices
             .iter()
             .filter(|x| x.plan == p.name)
@@ -693,10 +751,12 @@ async fn list_plans(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
     let mut plans = Vec::new();
     let public = store::public_plan_names(&state.db).await?;
     let prices = store::plan_prices(&state.db, None).await?;
+    let retentions = store::plan_retentions(&state.db).await?;
     for p in store::list_plans(&state.db).await? {
         let tenants = store::plan_tenant_count(&state.db, &p.name).await?;
         let is_public = public.contains(&p.name);
-        plans.push(plan_view(p, tenants, is_public, &prices));
+        let retention = retentions.get(&p.name).copied().flatten();
+        plans.push(plan_view(p, tenants, is_public, &prices, retention));
     }
     Ok(Json(json!({ "plans": plans })))
 }
@@ -723,6 +783,9 @@ pub struct PlanBody {
     pub max_queued: Option<Option<i64>>,
     #[serde(default, deserialize_with = "limit_field")]
     pub max_sessions: Option<Option<i64>>,
+    /// Days message texts are kept; `null`: forever. Absent keeps it (90 for a new plan).
+    #[serde(default, deserialize_with = "limit_field")]
+    pub retention_days: Option<Option<i64>>,
     /// Offered on the pricing page; absent keeps it.
     #[serde(default)]
     pub public: Option<bool>,
@@ -757,6 +820,7 @@ impl PlanBody {
             messages_per_month: arg("messages_per_month", self.messages_per_month)?,
             max_queued: arg("max_queued", self.max_queued)?,
             max_sessions: arg("max_sessions", self.max_sessions)?,
+            retention_days: arg("retention_days", self.retention_days)?,
             public: self.public,
             prices: self
                 .prices
@@ -786,7 +850,8 @@ async fn set_plan(
     let tenants = store::plan_tenant_count(&state.db, &name).await?;
     let public = store::plan_public(&state.db, &name).await?.unwrap_or(false);
     let prices = store::plan_prices(&state.db, Some(&name)).await?;
-    let plan = plan_view(plan, tenants, public, &prices);
+    let retention = store::plan_retention(&state.db, &name).await?.flatten();
+    let plan = plan_view(plan, tenants, public, &prices, retention);
     let status = if created {
         StatusCode::CREATED
     } else {

@@ -309,6 +309,54 @@ pub fn receipt(workspace: &str, invoice: &str, amount: &str, until: &str, link: 
     }
 }
 
+// ---- data ------------------------------------------------------------------------------------
+
+pub fn workspace_deleting(workspace: &str, purge_at: &str, link: &str) -> Email {
+    Email {
+        subject: format!("{workspace} is being deleted"),
+        body: format!(
+            "The workspace {workspace} on msgproxy is being deleted. It sends nothing any more \
+             and its numbers were unlinked. Its messages, events, keys and members are \
+             removed on {purge_at}; invoices and payments are kept, as the law requires.\n\n\
+             Until then you can export its data, or cancel the deletion:\n\n{link}\n"
+        ),
+    }
+}
+
+pub fn workspace_deletion_cancelled(workspace: &str, link: &str) -> Email {
+    Email {
+        subject: format!("{workspace} will not be deleted"),
+        body: format!(
+            "The deletion of the workspace {workspace} on msgproxy was cancelled: nothing is \
+             removed. Its numbers have to be linked again before it sends:\n\n{link}\n"
+        ),
+    }
+}
+
+pub fn export_ready(workspace: &str, until: &str, link: &str) -> Email {
+    Email {
+        subject: format!("The export of {workspace} is ready"),
+        body: format!(
+            "The export of the workspace {workspace} (its messages, events and audit log) is \
+             ready. Download it until {until}, logged in as an owner or admin of the \
+             workspace:\n\n{link}\n\n\
+             The link itself opens nothing without that login. After {until} the export is \
+             deleted.\n"
+        ),
+    }
+}
+
+pub fn account_deleted(email: &str) -> Email {
+    Email {
+        subject: "Your msgproxy account is deleted".into(),
+        body: format!(
+            "The msgproxy account {email} was deleted, as you asked: you were logged out \
+             everywhere and left every workspace you were a member of. If you did not ask \
+             for this, reply to this e-mail.\n"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

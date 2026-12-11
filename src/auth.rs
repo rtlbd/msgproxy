@@ -139,8 +139,23 @@ impl Caller {
                 message: format!("this needs the role {} or higher", min.as_str()),
             });
         }
-        Ok(())
+        refuse_deleting(&mut *conn, self.tenant_id).await
     }
+}
+
+/// A workspace being deleted changes nothing in the App until the deletion is cancelled
+/// (reading, exporting and cancelling still work).
+pub async fn refuse_deleting(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+) -> Result<(), ApiError> {
+    if store::tenant_status(&mut *conn, tenant_id).await? == "deleting" {
+        return Err(ApiError::conflict(
+            "workspace_deleting",
+            "the workspace is being deleted: cancel the deletion to change it",
+        ));
+    }
+    Ok(())
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Tenant {

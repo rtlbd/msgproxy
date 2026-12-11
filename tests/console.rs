@@ -1104,3 +1104,119 @@ async fn viewing_as_a_tenant_is_read_only_and_shown_in_the_tenants_log(db: PgPoo
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+// ---- data ---------------------------------------------------------------------------------------
+
+#[sqlx::test]
+async fn an_operator_sees_pending_deletions_and_cancels_one(db: PgPool) {
+    let h = console(db).await;
+    let (console, _, _) = operator(&h).await;
+    let id = h.tenant_id;
+
+    let (status, list) = console.get(&h, "/console/v1/deletions").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["deletions"], json!([]));
+    assert!(list["grace_days"].as_u64().unwrap() > 0);
+    let (status, body) = console
+        .send(
+            &h,
+            "DELETE",
+            &format!("/console/v1/tenants/{id}/deletion"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_deleting");
+
+    // As the owner would: the workspace is being deleted.
+    let actor = cli();
+    let mut tx = h.state.db.begin().await.unwrap();
+    msgproxy::deletion::request(
+        &mut tx,
+        &h.state,
+        Who::cli(&actor),
+        id,
+        "acme",
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let (_, list) = console.get(&h, "/console/v1/deletions").await;
+    let deletions = list["deletions"].as_array().unwrap();
+    assert_eq!(deletions.len(), 1, "{list}");
+    assert_eq!(deletions[0]["tenant_id"], id.to_string());
+    assert_eq!(deletions[0]["name"], "acme");
+    assert!(deletions[0]["purge_at"].is_string());
+    let (_, page) = console.get(&h, &format!("/console/v1/tenants/{id}")).await;
+    assert_eq!(page["tenant"]["status"], "deleting", "{page}");
+    assert!(page["deletion"]["purge_at"].is_string(), "{page}");
+
+    // A workspace being deleted is not suspended or resumed: the deletion is cancelled first.
+    let (status, body) = console
+        .post(&h, &format!("/console/v1/tenants/{id}/suspend"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "workspace_deleting");
+
+    let (status, body) = console
+        .send(
+            &h,
+            "DELETE",
+            &format!("/console/v1/tenants/{id}/deletion"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "active");
+    recorded(&h, "workspace.delete_cancel", Some(id)).await;
+    let (_, list) = console.get(&h, "/console/v1/deletions").await;
+    assert_eq!(list["deletions"], json!([]));
+}
+
+#[sqlx::test]
+async fn a_plans_retention_is_set_in_the_console(db: PgPool) {
+    let h = console(db).await;
+    let (console, _, _) = operator(&h).await;
+
+    let (status, made) = console
+        .send(&h, "PUT", "/console/v1/plans/team", Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["retention_days"], 90, "a new plan keeps texts 90 days");
+    let (status, changed) = console
+        .send(
+            &h,
+            "PUT",
+            "/console/v1/plans/team",
+            Some(json!({ "retention_days": 30 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["retention_days"], 30);
+    let detail = recorded(&h, "plan.set", None).await;
+    assert!(detail.to_string().contains("retention_days"), "{detail}");
+    let (_, kept) = console
+        .send(
+            &h,
+            "PUT",
+            "/console/v1/plans/team",
+            Some(json!({ "retention_days": null })),
+        )
+        .await;
+    assert_eq!(
+        kept["retention_days"],
+        Value::Null,
+        "null keeps texts forever"
+    );
+    for bad in [
+        json!({ "retention_days": 0 }),
+        json!({ "retention_days": 4000 }),
+    ] {
+        let (status, body) = console
+            .send(&h, "PUT", "/console/v1/plans/team", Some(bad.clone()))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+    }
+}

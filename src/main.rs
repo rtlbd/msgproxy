@@ -180,6 +180,10 @@ enum PlanCommand {
         /// Offer the plan on the pricing page and in the App (`true`), or not (`false`).
         #[arg(long)]
         public: Option<bool>,
+        /// Days the texts of messages are kept, then cleared (`none`: forever). A new plan
+        /// keeps them 90 days.
+        #[arg(long, value_parser = parse_limit)]
+        retention_days: Option<LimitArg>,
     },
     /// Delete a plan no tenant is on.
     Delete { name: String },
@@ -395,7 +399,7 @@ async fn main() -> anyhow::Result<()> {
             println!("migrations applied");
             Ok(())
         }
-        Command::Tenant(cmd) => tenant(&db, &operator, cmd).await,
+        Command::Tenant(cmd) => tenant(&db, &config, &operator, cmd).await,
         Command::Plan(cmd) => plan(&db, &operator, cmd).await,
         Command::Key(cmd) => key(&db, &operator, cmd).await,
         Command::Session(cmd) => session(db, config, &operator, cmd).await,
@@ -564,7 +568,12 @@ fn limit_text(limit: Option<impl std::fmt::Display>) -> String {
     limit.map_or_else(|| "none".to_owned(), |n| n.to_string())
 }
 
-async fn tenant(db: &sqlx::PgPool, operator: &Actor, cmd: TenantCommand) -> anyhow::Result<()> {
+async fn tenant(
+    db: &sqlx::PgPool,
+    config: &Config,
+    operator: &Actor,
+    cmd: TenantCommand,
+) -> anyhow::Result<()> {
     match cmd {
         TenantCommand::Create { name } => {
             if !config::is_slug(&name) {
@@ -630,12 +639,25 @@ async fn tenant(db: &sqlx::PgPool, operator: &Actor, cmd: TenantCommand) -> anyh
         }
         TenantCommand::Delete { tenant, confirm } => {
             let id = tenant_id(db, &tenant).await?;
-            let deleted = ops::delete_tenant(db, Who::cli(operator), id, &confirm)
-                .await
-                .map_err(ApiError::into_cli)?;
+            let deleted = ops::delete_tenant(
+                db,
+                Who::cli(operator),
+                id,
+                &confirm,
+                config.data.export_dir.as_deref(),
+            )
+            .await
+            .map_err(ApiError::into_cli)?;
             println!(
-                "deleted tenant {}: {} number(s) to delete on their nodes, {} unassigned",
-                deleted.name, deleted.numbers_deleted, deleted.numbers_unassigned
+                "deleted tenant {}: {} number(s) to delete on their nodes, {} unassigned{}",
+                deleted.name,
+                deleted.numbers_deleted,
+                deleted.numbers_unassigned,
+                if deleted.billing_kept {
+                    "; its invoices and payments are kept"
+                } else {
+                    ""
+                }
             );
         }
         TenantCommand::Usage { tenant } => {
@@ -672,13 +694,14 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
     match cmd {
         PlanCommand::List => {
             println!(
-                "NAME\tREQUESTS/MIN\tBURST\tMESSAGES/DAY\tMESSAGES/MONTH\tMAX QUEUED\tMAX SESSIONS\tTENANTS\tPUBLIC\tPRICES"
+                "NAME\tREQUESTS/MIN\tBURST\tMESSAGES/DAY\tMESSAGES/MONTH\tMAX QUEUED\tMAX SESSIONS\tTENANTS\tPUBLIC\tPRICES\tRETENTION"
             );
             let public = store::public_plan_names(db).await?;
             let prices = store::plan_prices(db, None).await?;
+            let retentions = store::plan_retentions(db).await?;
             for p in store::list_plans(db).await? {
                 println!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     p.name,
                     limit_text(p.requests_per_minute),
                     limit_text(p.burst),
@@ -693,6 +716,7 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
                         "no"
                     },
                     prices_text(&prices, &p.name),
+                    retention_text(retentions.get(&p.name).copied().flatten()),
                 );
             }
         }
@@ -706,8 +730,10 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
             max_sessions,
             prices,
             public,
+            retention_days,
         } => {
             let change = PlanChange {
+                retention_days,
                 requests_per_minute,
                 burst,
                 messages_per_day,
@@ -731,10 +757,12 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
             );
             let public = store::plan_public(db, &name).await?.unwrap_or(false);
             let prices = store::plan_prices(db, Some(&name)).await?;
+            let retention = store::plan_retention(db, &name).await?.flatten();
             println!(
-                "{name}\tpublic {}\tprices {}",
+                "{name}\tpublic {}\tprices {}\tretention {}",
                 if public { "yes" } else { "no" },
-                prices_text(&prices, &name)
+                prices_text(&prices, &name),
+                retention_text(retention)
             );
         }
         PlanCommand::Delete { name } => {
@@ -745,6 +773,11 @@ async fn plan(db: &sqlx::PgPool, operator: &Actor, cmd: PlanCommand) -> anyhow::
         }
     }
     Ok(())
+}
+
+/// How long a plan keeps message texts: `90 days`, or `forever`.
+fn retention_text(days: Option<i32>) -> String {
+    days.map_or_else(|| "forever".to_owned(), |d| format!("{d} days"))
 }
 
 /// A plan's prices for a listing: `BDT 1,500.00/month, USD 15.00/month`, or `none`.

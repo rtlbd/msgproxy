@@ -579,6 +579,15 @@ pub async fn accept(
                     .into(),
             ));
         }
+        Accepted::Deleting => {
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "deleting")]);
+            return Err(ApiError::conflict(
+                "workspace_deleting",
+                "this workspace is being deleted: it cannot send messages (reading still works)",
+            ));
+        }
         Accepted::QueueFull { limit } => {
             tracing::info!(tenant_id = %caller.tenant_id, limit, "message refused: queue full");
             state

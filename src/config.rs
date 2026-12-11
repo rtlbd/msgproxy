@@ -51,6 +51,8 @@ pub struct Config {
     pub stats: StatsConfig,
     #[serde(default)]
     pub billing: BillingConfig,
+    #[serde(default)]
+    pub data: DataConfig,
     /// The URL nodes reach msgproxy at, e.g. `https://msgproxy.internal` (no path). When set,
     /// msgproxy registers its webhook on every session a tenant uses.
     #[serde(default)]
@@ -496,6 +498,90 @@ impl Default for StatsConfig {
             interval_secs: 60,
             recount_days: 3,
         }
+    }
+}
+
+/// Data (phase 5, `docs/operations.md#data`): the retention of message texts, workspace
+/// exports and the deletion of workspaces.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DataConfig {
+    /// How often retention, the purge of deleted workspaces and the expiry of exports run, in
+    /// seconds.
+    pub interval_secs: u64,
+    /// Messages (or inbound messages) whose text one statement of the retention job clears.
+    pub retention_batch: i64,
+    /// Statements the retention job runs at most each time, across every tenant: the most
+    /// work one run does is `retention_batch * retention_max_batches` rows.
+    pub retention_max_batches: u32,
+    /// Days between a workspace's deletion and the removal of its data; the deletion can be
+    /// cancelled until then.
+    pub deletion_grace_days: i64,
+    /// Rows one statement of the purge of a deleted workspace removes.
+    pub purge_batch: i64,
+    /// Statements the purge runs at most each time.
+    pub purge_max_batches: u32,
+    /// Where finished exports are written. Must be shared by every instance (a volume). Not
+    /// set: they are stored in the database.
+    pub export_dir: Option<std::path::PathBuf>,
+    /// Hours an export can be downloaded once it is ready; then it is deleted.
+    pub export_link_hours: i64,
+    /// Most rows of each kind (messages, events, audit records) one export holds.
+    pub export_max_rows: i64,
+    /// How often an instance looks for an export to build, in seconds.
+    pub export_poll_secs: u64,
+}
+
+impl Default for DataConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 300,
+            retention_batch: 1_000,
+            retention_max_batches: 50,
+            deletion_grace_days: 7,
+            purge_batch: 2_000,
+            purge_max_batches: 50,
+            export_dir: None,
+            export_link_hours: 24,
+            export_max_rows: 1_000_000,
+            export_poll_secs: 5,
+        }
+    }
+}
+
+impl DataConfig {
+    fn check(&self) -> Result<(), String> {
+        if !(10..=86_400).contains(&self.interval_secs) {
+            return Err("data.interval_secs must be 10..=86400".into());
+        }
+        if !(1..=100_000).contains(&self.retention_batch)
+            || !(1..=100_000).contains(&self.purge_batch)
+        {
+            return Err("data.retention_batch and data.purge_batch must be 1..=100000".into());
+        }
+        if !(1..=10_000).contains(&self.retention_max_batches)
+            || !(1..=10_000).contains(&self.purge_max_batches)
+        {
+            return Err(
+                "data.retention_max_batches and data.purge_max_batches must be 1..=10000".into(),
+            );
+        }
+        if !(0..=365).contains(&self.deletion_grace_days) {
+            return Err("data.deletion_grace_days must be 0..=365".into());
+        }
+        if !(1..=24 * 30).contains(&self.export_link_hours) {
+            return Err("data.export_link_hours must be 1..=720".into());
+        }
+        if !(1..=100_000_000).contains(&self.export_max_rows) {
+            return Err("data.export_max_rows must be 1..=100000000".into());
+        }
+        if !(1..=3600).contains(&self.export_poll_secs) {
+            return Err("data.export_poll_secs must be 1..=3600".into());
+        }
+        if self.export_dir.as_ref().is_some_and(|d| !d.is_absolute()) {
+            return Err("data.export_dir must be an absolute path".into());
+        }
+        Ok(())
     }
 }
 
@@ -1039,6 +1125,9 @@ impl Config {
         }
         if !(1..=90).contains(&self.stats.recount_days) {
             return bad("stats.recount_days must be 1..=90".into());
+        }
+        if let Err(reason) = self.data.check() {
+            return bad(reason);
         }
         let meta = &self.meta_cloud;
         if !is_api_version(&meta.api_version) {
@@ -1795,6 +1884,7 @@ mod tests {
         assert_eq!(format!("{:?}", c.recovery), format!("{:?}", d.recovery));
         assert_eq!(format!("{:?}", c.webhooks), format!("{:?}", d.webhooks));
         assert_eq!(format!("{:?}", c.audit), format!("{:?}", d.audit));
+        assert_eq!(format!("{:?}", c.data), format!("{:?}", d.data));
         assert_eq!(format!("{:?}", c.shutdown), format!("{:?}", d.shutdown));
         assert_eq!(c.trusted_proxy_hops, d.trusted_proxy_hops);
         assert!(c.metrics.token.is_none(), "metrics are off in the example");

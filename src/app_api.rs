@@ -65,6 +65,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
     // A login, and limited per address as well.
     let guarded = Router::new()
         .route("/app/v1/password/change", post(change_password))
+        .route("/app/v1/me/delete", post(delete_account))
         .route("/app/v1/email/resend", post(resend_verification))
         .route("/app/v1/two-factor/setup", post(two_factor_setup))
         .route("/app/v1/two-factor/enable", post(two_factor_enable))
@@ -112,6 +113,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .merge(crate::app_core::routes())
         // Phase 4: billing, the owner's.
         .merge(crate::app_billing::routes())
+        // Phase 5: exports and deleting the workspace.
+        .merge(crate::app_data::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             accounts::authenticate,
@@ -163,6 +166,11 @@ pub(crate) struct WorkspaceView {
     created_at: OffsetDateTime,
     /// Its subscription (`null`: it is not billed): status, trial end, paid period's end.
     billing: Option<serde_json::Value>,
+    /// `active`, `suspended` or `deleting`.
+    status: String,
+    /// While it is being deleted: when its data goes (`null` otherwise).
+    #[serde(with = "time::serde::rfc3339::option")]
+    purge_at: Option<OffsetDateTime>,
 }
 
 impl From<WorkspaceRow> for WorkspaceView {
@@ -187,6 +195,8 @@ impl From<WorkspaceRow> for WorkspaceView {
             plan: w.plan,
             role: w.role,
             created_at: w.created_at,
+            status: w.status,
+            purge_at: w.purge_at,
         }
     }
 }
@@ -331,7 +341,9 @@ async fn locked_role(
     let role = store::lock_member_role(&mut *tx, tenant_id, user.id)
         .await?
         .ok_or(ApiError::NotFound(NO_WORKSPACE))?;
-    require(&role, min)
+    let role = require(&role, min)?;
+    crate::auth::refuse_deleting(&mut *tx, tenant_id).await?;
+    Ok(role)
 }
 
 pub(crate) fn require(role: &str, min: Role) -> Result<Role, ApiError> {
@@ -1283,6 +1295,99 @@ async fn update_me(
     let mut view = UserView::from(&user);
     view.name = name;
     Ok(Json(view))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteAccountRequest {
+    /// The account's e-mail address, typed again.
+    confirm: String,
+    password: String,
+    /// With two-factor login on: a code or a recovery code.
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// `POST /app/v1/me/delete`: deletes the person's account, at once. They must own no
+/// workspace (transfer or delete those first) and not be an operator; they type their e-mail
+/// address, give their password and, with two-factor login on, a code. Every login of theirs
+/// ends, and they leave every workspace they are in (each workspace's audit log says so).
+async fn delete_account(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    user: User,
+    body: Result<Json<DeleteAccountRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(req) = body.map_err(bad_body)?;
+    if user.console {
+        return Err(ApiError::NotFound("no such route"));
+    }
+    if accounts::normalize_email(&req.confirm).as_deref() != Some(user.email.as_str()) {
+        return Err(ApiError::invalid(
+            "confirmation",
+            "type your e-mail address to confirm",
+        ));
+    }
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    // Locks the user's row: a workspace created at the same moment is counted.
+    let owned = store::lock_and_count_owned_workspaces(&mut tx, user.id).await?;
+    let row = store::user_by_id(&mut *tx, user.id)
+        .await?
+        .ok_or(ApiError::NotLoggedIn)?;
+    confirm_password(&row, req.password).await?;
+    if row.totp_enabled_at.is_some() {
+        let code = req.code.as_deref().unwrap_or_default();
+        second_factor(&mut tx, &state, &row, code, now)
+            .await?
+            .ok_or_else(invalid_code)?;
+    }
+    if owned > 0 {
+        return Err(ApiError::conflict(
+            "owns_workspaces",
+            format!(
+                "you own {owned} workspace(s): transfer their ownership or delete them first \
+                 (a workspace being deleted counts until its data is gone)"
+            ),
+        ));
+    }
+    if row.operator_since.is_some() {
+        return Err(ApiError::conflict(
+            "operator",
+            "an operator's account is deleted only after `msgproxy user operator revoke`",
+        ));
+    }
+    let audit = Audit {
+        actor: &user.actor(),
+        ctx: &ctx,
+        at: now,
+    };
+    let target = user.id.to_string();
+    for (tenant_id, role) in store::user_memberships(&mut *tx, user.id).await? {
+        audit
+            .write(
+                &mut tx,
+                Some(tenant_id),
+                "member.leave",
+                Some(("user", &target)),
+                json!({ "role": role, "account_deleted": true }),
+            )
+            .await?;
+    }
+    audit
+        .write(
+            &mut tx,
+            None,
+            "user.delete",
+            Some(("user", &target)),
+            json!({ "email": user.email }),
+        )
+        .await?;
+    let email = mail::account_deleted(&user.email);
+    store::enqueue_email(&mut *tx, &user.email, &email.subject, &email.body, now).await?;
+    store::delete_user(&mut tx, user.id).await?;
+    tx.commit().await?;
+    Ok(logged_out(&state))
 }
 
 // ---- workspaces ---------------------------------------------------------------------------------
