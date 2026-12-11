@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::accounts::Role;
 use crate::audit::Actor;
 use crate::error::ApiError;
 use crate::metrics::Counter;
@@ -76,13 +77,69 @@ impl Tenant {
 
     /// The plan's rate limit, when it has one.
     pub fn rate(&self) -> Option<Rate> {
-        match (self.plan.requests_per_minute, self.plan.burst) {
-            (Some(per_minute), Some(burst)) => Some(Rate {
-                per_minute: u32::try_from(per_minute).unwrap_or(1),
-                burst: u32::try_from(burst).unwrap_or(1),
-            }),
-            _ => None,
+        plan_rate(&self.plan)
+    }
+
+    /// The key as the caller of the logic `/v1` shares with the dashboard.
+    pub fn caller(&self) -> Caller {
+        Caller {
+            tenant_id: self.tenant_id,
+            plan: self.plan.clone(),
+            actor: self.actor(),
+            api_key_id: Some(self.api_key_id),
+            member: None,
         }
+    }
+}
+
+/// A plan's rate limit, when it has one.
+pub fn plan_rate(plan: &PlanRow) -> Option<Rate> {
+    match (plan.requests_per_minute, plan.burst) {
+        (Some(per_minute), Some(burst)) => Some(Rate {
+            per_minute: u32::try_from(per_minute).unwrap_or(1),
+            burst: u32::try_from(burst).unwrap_or(1),
+        }),
+        _ => None,
+    }
+}
+
+/// Who acts on a tenant, whether through an API key (`/v1`) or as a person in the dashboard
+/// (`/app/v1`). The logic both share takes this, so that a rule holds whichever door a request
+/// came in by; only authentication differs.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    /// Always the tenant of the key, or of the membership that was checked: never one named
+    /// in a request.
+    pub tenant_id: Uuid,
+    pub plan: PlanRow,
+    /// Who the audit log names.
+    pub actor: Actor,
+    /// The key, for a client: messages record which key queued them.
+    pub api_key_id: Option<Uuid>,
+    /// For a person: their user id and the role the action needs. Checked again, with the
+    /// membership locked, inside the transaction that makes a change ([`Caller::recheck`]).
+    pub member: Option<(Uuid, Role)>,
+}
+
+impl Caller {
+    /// For a person: their membership, locked for the transaction, still has the role the
+    /// action needs. A change by somebody whose role is taken away at the same moment waits for
+    /// that, and is then refused. Nothing to check for an API key.
+    pub async fn recheck(&self, conn: &mut sqlx::PgConnection) -> Result<(), ApiError> {
+        let Some((user_id, min)) = self.member else {
+            return Ok(());
+        };
+        let role = store::lock_member_role(&mut *conn, self.tenant_id, user_id)
+            .await?
+            .and_then(|r| Role::parse(&r))
+            .ok_or(ApiError::NotFound("no such workspace"))?;
+        if role < min {
+            return Err(ApiError::Forbidden {
+                code: "role",
+                message: format!("this needs the role {} or higher", min.as_str()),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -126,6 +183,7 @@ pub async fn authenticate(
         Ok(None) => return ApiError::Unauthorized.into_response(),
         Err(e) => return ApiError::from(e).into_response(),
     };
+    note_key_used(&state, row.api_key_id, row.last_used_at);
     let tenant = Tenant {
         tenant_id: row.tenant_id,
         api_key_id: row.api_key_id,
@@ -175,6 +233,24 @@ pub async fn authenticate(
     headers.insert(RATE_REMAINING, HeaderValue::from(remaining));
     headers.insert(RATE_RESET, HeaderValue::from(reset));
     response
+}
+
+/// How often a key's `last_used_at` is written, at most.
+pub const KEY_USE_EVERY: time::Duration = time::Duration::minutes(1);
+
+/// Notes that a key was used, at most once a minute per key, in a task of its own: the request
+/// never waits for it, and a failure only leaves the time a little older.
+fn note_key_used(state: &AppState, id: Uuid, last: Option<time::OffsetDateTime>) {
+    let now = time::OffsetDateTime::now_utc();
+    if last.is_some_and(|at| now - at < KEY_USE_EVERY) {
+        return;
+    }
+    let db = state.db.clone();
+    tokio::spawn(async move {
+        if let Err(e) = store::touch_api_key(&db, id, now, KEY_USE_EVERY).await {
+            tracing::debug!(error = %e, "noting an API key's last use failed");
+        }
+    });
 }
 
 fn ceil_secs(d: std::time::Duration) -> u64 {

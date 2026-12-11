@@ -78,6 +78,9 @@ enum Command {
     /// Read the audit log.
     #[command(subcommand)]
     Audit(AuditCommand),
+    /// The dashboard's daily message counts.
+    #[command(subcommand)]
+    Stats(StatsCommand),
     /// Exit 0 when a running server answers its liveness check (for container healthchecks).
     /// Does not read the configuration.
     Healthcheck {
@@ -323,6 +326,16 @@ enum AuditCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum StatsCommand {
+    /// Recount the daily message counts of the last DAYS UTC days, today included (for a
+    /// history the periodic recount does not cover, e.g. after an upgrade).
+    Recount {
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=3660))]
+        days: u32,
+    },
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
@@ -350,6 +363,14 @@ async fn main() -> anyhow::Result<()> {
         Command::Node(cmd) => node(&db, &config, &operator, cmd).await,
         Command::Webhook(cmd) => webhook(&db, &config, &operator, cmd).await,
         Command::Audit(cmd) => audit_log(&db, cmd).await,
+        Command::Stats(StatsCommand::Recount { days }) => {
+            let from = msgproxy::stats::recount_from(OffsetDateTime::now_utc(), days);
+            match store::recount_message_stats(&db, from, OffsetDateTime::now_utc()).await? {
+                Some(rows) => println!("recounted from {from}: {rows} row(s)"),
+                None => bail!("another instance is recounting right now: try again in a moment"),
+            }
+            Ok(())
+        }
         Command::Healthcheck { .. } => unreachable!("handled before loading the configuration"),
     }
 }
@@ -1534,6 +1555,7 @@ async fn audit_log(db: &sqlx::PgPool, cmd: AuditCommand) -> anyhow::Result<()> {
                     tenant_id,
                     action,
                     before: None,
+                    ..AuditFilter::default()
                 },
                 limit,
             )

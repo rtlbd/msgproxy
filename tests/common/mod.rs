@@ -2,6 +2,9 @@
 
 #![allow(dead_code)] // each test binary uses a different subset
 
+pub mod browser;
+pub mod fake_node;
+
 use std::time::Duration;
 
 use axum::Router;

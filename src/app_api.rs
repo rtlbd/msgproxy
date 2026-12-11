@@ -47,7 +47,7 @@ const CHALLENGE_ATTEMPTS: i32 = 5;
 
 const KIND_VERIFY: &str = "verify_email";
 const KIND_RESET: &str = "reset_password";
-const NO_WORKSPACE: &str = "no such workspace";
+pub(crate) const NO_WORKSPACE: &str = "no such workspace";
 
 pub fn router(state: &AppState) -> Router<AppState> {
     // No login; each takes a password or sends an e-mail, so each is limited per address.
@@ -108,6 +108,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
             delete(revoke_invitation),
         )
         .route("/app/v1/invitations/accept", post(accept_invitation))
+        // Phase 2: a workspace's numbers, messages, keys, webhook, usage and audit log.
+        .merge(crate::app_core::routes())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             accounts::authenticate,
@@ -299,7 +301,7 @@ async fn locked_role(
     require(&role, min)
 }
 
-fn require(role: &str, min: Role) -> Result<Role, ApiError> {
+pub(crate) fn require(role: &str, min: Role) -> Result<Role, ApiError> {
     let role = Role::parse(role).ok_or_else(|| anyhow::anyhow!("unknown role {role:?}"))?;
     if role < min {
         return Err(ApiError::Forbidden {
@@ -1159,6 +1161,8 @@ async fn me(
         "csrf_token": user.csrf_token,
         "recovery_codes_left": recovery_codes_left,
         "workspaces": workspaces,
+        // Where programs reach /v1, for the examples the dashboard shows.
+        "api_url": state.config.app.api_url.as_deref().unwrap_or(app_url(&state)),
     })))
 }
 

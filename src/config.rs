@@ -45,6 +45,8 @@ pub struct Config {
     pub app: AppConfig,
     #[serde(default)]
     pub email: EmailConfig,
+    #[serde(default)]
+    pub stats: StatsConfig,
     /// The URL nodes reach msgproxy at, e.g. `https://msgproxy.internal` (no path). When set,
     /// msgproxy registers its webhook on every session a tenant uses.
     #[serde(default)]
@@ -419,6 +421,10 @@ pub struct AppConfig {
     /// Requests a minute per client address to the routes that take a password or send an
     /// e-mail (sign-up, login, password reset), in each instance; half of it at once.
     pub attempts_per_minute: u32,
+    /// Where clients reach `/v1`, shown in the dashboard's examples (`curl`). Default: `url`.
+    pub api_url: Option<String>,
+    /// Most messages one CSV export of the message log holds.
+    pub export_max_rows: i64,
 }
 
 impl Default for AppConfig {
@@ -433,6 +439,28 @@ impl Default for AppConfig {
             session_days: 30,
             cookie_secure: true,
             attempts_per_minute: 20,
+            api_url: None,
+            export_max_rows: 100_000,
+        }
+    }
+}
+
+/// The daily message counts of the dashboard's charts (`message_stats_daily`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StatsConfig {
+    /// How often the counts are recounted, in seconds.
+    pub interval_secs: u64,
+    /// UTC days recounted each time, today included: a message's status can still change
+    /// (a receipt, a late `read`) for this long after it was accepted.
+    pub recount_days: u32,
+}
+
+impl Default for StatsConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 60,
+            recount_days: 3,
         }
     }
 }
@@ -782,6 +810,12 @@ impl Config {
         if self.trusted_proxy_hops > 16 {
             return bad("trusted_proxy_hops must be 0..=16".into());
         }
+        if !(10..=3600).contains(&self.stats.interval_secs) {
+            return bad("stats.interval_secs must be 10..=3600".into());
+        }
+        if !(1..=90).contains(&self.stats.recount_days) {
+            return bad("stats.recount_days must be 1..=90".into());
+        }
         let meta = &self.meta_cloud;
         if !is_api_version(&meta.api_version) {
             return bad("meta_cloud.api_version must look like v25.0".into());
@@ -839,6 +873,17 @@ impl Config {
         }
         if !is_slug(&a.workspace_plan) {
             return Err("app.workspace_plan must be the name of a plan".into());
+        }
+        if let Some(url) = &a.api_url
+            && !is_origin(url)
+        {
+            return Err(
+                "app.api_url must be http(s)://host[:port] without a path, query or trailing /"
+                    .into(),
+            );
+        }
+        if !(1..=10_000_000).contains(&a.export_max_rows) {
+            return Err("app.export_max_rows must be 1..=10000000".into());
         }
         if !(1..=100).contains(&a.max_owned_workspaces) {
             return Err("app.max_owned_workspaces must be 1..=100".into());

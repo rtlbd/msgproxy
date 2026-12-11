@@ -1311,6 +1311,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "clap",
+ "futures-util",
  "hex",
  "hmac",
  "http-body-util",

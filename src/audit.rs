@@ -35,28 +35,28 @@ pub struct Record<'a> {
     pub at: OffsetDateTime,
 }
 
+impl Actor {
+    /// `(actor_type, actor_id, actor_name)` of an audit record.
+    pub fn columns(&self) -> (&'static str, Option<String>, Option<&str>) {
+        match self {
+            Actor::ApiKey { id, prefix } => ("api_key", Some(id.to_string()), Some(prefix)),
+            Actor::Operator { user } => ("operator", None, Some(user)),
+            Actor::System { component } => ("system", None, Some(component)),
+            Actor::User { id, email } => ("user", Some(id.to_string()), Some(email)),
+        }
+    }
+}
+
 impl Record<'_> {
     pub async fn write(&self, db: impl sqlx::PgExecutor<'_>) -> sqlx::Result<()> {
-        let id;
-        let (actor_type, actor_id, actor_name) = match self.actor {
-            Actor::ApiKey { id: key, prefix } => {
-                id = key.to_string();
-                ("api_key", Some(id.as_str()), Some(prefix.as_str()))
-            }
-            Actor::Operator { user } => ("operator", None, Some(user.as_str())),
-            Actor::System { component } => ("system", None, Some(*component)),
-            Actor::User { id: user, email } => {
-                id = user.to_string();
-                ("user", Some(id.as_str()), Some(email.as_str()))
-            }
-        };
+        let (actor_type, actor_id, actor_name) = self.actor.columns();
         store::insert_audit(
             db,
             &AuditEntry {
                 at: self.at,
                 tenant_id: self.tenant_id,
                 actor_type,
-                actor_id,
+                actor_id: actor_id.as_deref(),
                 actor_name,
                 action: self.action,
                 target_type: self.target.map(|(kind, _)| kind),

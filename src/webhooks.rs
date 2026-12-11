@@ -244,45 +244,120 @@ fn truncate(s: &str) -> String {
     format!("{}…", &s[..end])
 }
 
-async fn send(state: &AppState, event: &ClaimedEvent, now: OffsetDateTime) -> Sent {
+/// Most bytes of an endpoint's answer kept in the delivery log.
+pub const EXCERPT_MAX: usize = 256;
+
+/// The first bytes of an answer's body as text, for the delivery log: at most
+/// [`EXCERPT_MAX`] bytes, invalid UTF-8 replaced, NUL removed (PostgreSQL cannot store it).
+pub fn excerpt(bytes: &[u8]) -> Option<String> {
+    let cut = &bytes[..bytes.len().min(EXCERPT_MAX)];
+    let text: String = String::from_utf8_lossy(cut).replace('\0', "");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Reads at most [`EXCERPT_MAX`] bytes of an answer's body.
+async fn read_excerpt(mut response: reqwest::Response) -> Option<String> {
+    let mut bytes = Vec::new();
+    while bytes.len() < EXCERPT_MAX {
+        match response.chunk().await {
+            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    excerpt(&bytes)
+}
+
+/// One signed request to an endpoint.
+struct Post<'a> {
+    url: &'a str,
+    secret: &'a str,
+    event_id: uuid::Uuid,
+    kind: &'a str,
+    attempt: i32,
+    replays: i32,
+    payload: &'a serde_json::Value,
+}
+
+async fn send(
+    state: &AppState,
+    event: &ClaimedEvent,
+    now: OffsetDateTime,
+) -> (Sent, Option<String>) {
+    post(
+        state,
+        &Post {
+            url: &event.url,
+            secret: &event.secret,
+            event_id: event.id,
+            kind: &event.kind,
+            attempt: event.attempts,
+            replays: event.replays,
+            payload: &event.payload.0,
+        },
+        now,
+    )
+    .await
+}
+
+/// Sends one request as every delivery is sent: the same address checks, headers and
+/// signature. Returns the result and the first bytes of the answer.
+async fn post(state: &AppState, p: &Post<'_>, now: OffsetDateTime) -> (Sent, Option<String>) {
     let config = &state.config.webhooks;
     // The URL was validated when it was stored; the configuration may have become stricter.
-    let url = match validate_url(&event.url, config) {
+    let url = match validate_url(p.url, config) {
         Ok(url) => url,
-        Err(reason) => return Sent::Refused(format!("endpoint URL refused: {reason}")),
+        Err(reason) => {
+            return (
+                Sent::Refused(format!("endpoint URL refused: {reason}")),
+                None,
+            );
+        }
     };
     if !config.allow_private_addresses
         && let Some(ip) = literal_address(&url)
         && !is_public(ip)
     {
-        return Sent::Refused("endpoint URL refused: not a public address".into());
+        return (
+            Sent::Refused("endpoint URL refused: not a public address".into()),
+            None,
+        );
     }
-    let body = match serde_json::to_vec(&event.payload.0) {
+    let body = match serde_json::to_vec(p.payload) {
         Ok(body) => body,
-        Err(e) => return Sent::Refused(format!("event cannot be serialised: {e}")),
+        Err(e) => {
+            return (
+                Sent::Refused(format!("event cannot be serialised: {e}")),
+                None,
+            );
+        }
     };
     let timestamp = now.unix_timestamp();
     let mut request = state
         .webhook_http
         .post(url)
         .header("Content-Type", "application/json")
-        .header("X-Msgproxy-Event-Id", event.id.to_string())
-        .header("X-Msgproxy-Event-Type", &event.kind)
-        .header("X-Msgproxy-Delivery-Attempt", event.attempts.to_string())
+        .header("X-Msgproxy-Event-Id", p.event_id.to_string())
+        .header("X-Msgproxy-Event-Type", p.kind)
+        .header("X-Msgproxy-Delivery-Attempt", p.attempt.to_string())
         .header("X-Msgproxy-Timestamp", timestamp.to_string())
-        .header(
-            "X-Msgproxy-Signature",
-            sign(&event.secret, timestamp, &body),
-        );
-    if event.replays > 0 {
-        request = request.header("X-Msgproxy-Replay", event.replays.to_string());
+        .header("X-Msgproxy-Signature", sign(p.secret, timestamp, &body));
+    if p.replays > 0 {
+        request = request.header("X-Msgproxy-Replay", p.replays.to_string());
     }
     match request.body(body).send().await {
-        Ok(response) if response.status().is_success() => Sent::Ok(response.status().as_u16()),
-        Ok(response) => Sent::Failed {
-            status: Some(response.status().as_u16()),
-            error: format!("HTTP {}", response.status().as_u16()),
-        },
+        Ok(response) => {
+            let status = response.status();
+            let excerpt = read_excerpt(response).await;
+            let sent = if status.is_success() {
+                Sent::Ok(status.as_u16())
+            } else {
+                Sent::Failed {
+                    status: Some(status.as_u16()),
+                    error: format!("HTTP {}", status.as_u16()),
+                }
+            };
+            (sent, excerpt)
+        }
         Err(e) => {
             // The URL may carry a token in its query string: keep it out of stored errors.
             let e = e.without_url();
@@ -293,11 +368,71 @@ async fn send(state: &AppState, event: &ClaimedEvent, now: OffsetDateTime) -> Se
                 text.push_str(&cause.to_string());
                 source = cause.source();
             }
-            Sent::Failed {
-                status: None,
-                error: truncate(&text),
-            }
+            (
+                Sent::Failed {
+                    status: None,
+                    error: truncate(&text),
+                },
+                None,
+            )
         }
+    }
+}
+
+/// The event type of a test request: never stored, never in [`crate::events::TYPES`].
+pub const TEST_EVENT: &str = "webhook.test";
+
+/// What a test request to an endpoint found.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TestResult {
+    pub success: bool,
+    pub http_status: Option<u16>,
+    pub error: Option<String>,
+    pub response_excerpt: Option<String>,
+    pub duration_ms: u64,
+    /// The `X-Msgproxy-Event-Id` it carried.
+    pub event_id: uuid::Uuid,
+}
+
+/// Sends a `webhook.test` event to an endpoint now, signed with its secret, and waits for the
+/// answer. Nothing is stored: it is not an event and is never retried.
+pub async fn send_test(state: &AppState, url: &str, secret: &str) -> TestResult {
+    let id = uuid::Uuid::new_v4();
+    let now = OffsetDateTime::now_utc();
+    let payload = serde_json::json!({
+        "id": id,
+        "type": TEST_EVENT,
+        "created_at": now.format(&time::format_description::well_known::Rfc3339).ok(),
+        "data": { "test": true },
+    });
+    let started = std::time::Instant::now();
+    let (sent, response_excerpt) = post(
+        state,
+        &Post {
+            url,
+            secret,
+            event_id: id,
+            kind: TEST_EVENT,
+            attempt: 1,
+            replays: 0,
+            payload: &payload,
+        },
+        now,
+    )
+    .await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (success, http_status, error) = match sent {
+        Sent::Ok(status) => (true, Some(status), None),
+        Sent::Failed { status, error } => (false, status, Some(error)),
+        Sent::Refused(reason) => (false, None, Some(reason)),
+    };
+    TestResult {
+        success,
+        http_status,
+        error,
+        response_excerpt,
+        duration_ms,
+        event_id: id,
     }
 }
 
@@ -310,7 +445,7 @@ async fn deliver(state: &AppState, event: ClaimedEvent) -> anyhow::Result<()> {
     }
     let config = &state.config.webhooks;
     let started_at = OffsetDateTime::now_utc();
-    let sent = send(state, &event, started_at).await;
+    let (sent, response_excerpt) = send(state, &event, started_at).await;
     let finished_at = OffsetDateTime::now_utc();
 
     let result = match &sent {
@@ -341,6 +476,7 @@ async fn deliver(state: &AppState, event: ClaimedEvent) -> anyhow::Result<()> {
             finished_at,
             http_status: http_status.map(i32::from),
             error,
+            response_excerpt: response_excerpt.as_deref(),
             after,
             pause_base_secs: PAUSE_BASE.as_secs_f64(),
             pause_max_secs: PAUSE_MAX.as_secs_f64(),

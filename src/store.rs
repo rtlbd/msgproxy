@@ -165,18 +165,116 @@ pub async fn insert_api_key(
     prefix: &str,
     hash: &[u8],
 ) -> sqlx::Result<Uuid> {
+    create_api_key(
+        db,
+        &NewApiKey {
+            tenant_id,
+            name,
+            prefix,
+            hash,
+            created_by: None,
+            now: OffsetDateTime::now_utc(),
+        },
+    )
+    .await
+}
+
+pub struct NewApiKey<'a> {
+    pub tenant_id: Uuid,
+    pub name: &'a str,
+    pub prefix: &'a str,
+    pub hash: &'a [u8],
+    /// The dashboard user who created it; `None` at the CLI.
+    pub created_by: Option<Uuid>,
+    pub now: OffsetDateTime,
+}
+
+pub async fn create_api_key(db: impl PgExecutor<'_>, k: &NewApiKey<'_>) -> sqlx::Result<Uuid> {
     let id = Uuid::new_v4();
     sqlx::query(
-        "INSERT INTO api_keys (id, tenant_id, name, prefix, key_hash) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO api_keys (id, tenant_id, name, prefix, key_hash, created_by, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(id)
-    .bind(tenant_id)
-    .bind(name)
-    .bind(prefix)
-    .bind(hash)
+    .bind(k.tenant_id)
+    .bind(k.name)
+    .bind(k.prefix)
+    .bind(k.hash)
+    .bind(k.created_by)
+    .bind(k.now)
     .execute(db)
     .await?;
     Ok(id)
+}
+
+/// Notes that a key was used at `now`, unless that was already noted less than `every` ago
+/// (by this instance or another). One row, by its primary key.
+pub async fn touch_api_key(
+    db: impl PgExecutor<'_>,
+    id: Uuid,
+    now: OffsetDateTime,
+    every: time::Duration,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE api_keys SET last_used_at = $2 \
+         WHERE id = $1 AND (last_used_at IS NULL OR last_used_at <= $3)",
+    )
+    .bind(id)
+    .bind(now)
+    .bind(now - every)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A key as the dashboard lists it: never its hash.
+#[derive(Debug, Clone, FromRow)]
+pub struct ApiKeyRow {
+    pub id: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub created_at: OffsetDateTime,
+    pub created_by: Option<Uuid>,
+    /// The e-mail address of `created_by`, while that user exists.
+    pub created_by_email: Option<String>,
+    pub last_used_at: Option<OffsetDateTime>,
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+/// The tenant's keys that are not revoked, newest first.
+pub async fn tenant_api_keys(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+) -> sqlx::Result<Vec<ApiKeyRow>> {
+    sqlx::query_as(
+        "SELECT k.id, k.name, k.prefix, k.created_at, k.created_by, u.email AS created_by_email, \
+                k.last_used_at, k.revoked_at \
+         FROM api_keys k LEFT JOIN users u ON u.id = k.created_by \
+         WHERE k.tenant_id = $1 AND k.revoked_at IS NULL \
+         ORDER BY k.created_at DESC, k.id",
+    )
+    .bind(tenant_id)
+    .fetch_all(db)
+    .await
+}
+
+/// Revokes one of the tenant's active keys. Returns its prefix, or `None` when the tenant has
+/// no such active key.
+pub async fn revoke_tenant_api_key(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "UPDATE api_keys SET revoked_at = $3 \
+         WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL RETURNING prefix",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .bind(now)
+    .fetch_optional(db)
+    .await
 }
 
 /// An active key with its tenant's plan: everything a request needs to be admitted.
@@ -192,13 +290,14 @@ pub struct AuthRow {
     pub messages_per_month: Option<i64>,
     pub max_queued: Option<i64>,
     pub max_sessions: Option<i32>,
+    pub last_used_at: Option<OffsetDateTime>,
 }
 
 pub async fn authenticate(db: &PgPool, hash: &[u8]) -> sqlx::Result<Option<AuthRow>> {
     sqlx::query_as(
         "SELECT k.id AS api_key_id, k.prefix AS key_prefix, k.tenant_id, p.name AS plan, \
                 p.requests_per_minute, p.burst, p.messages_per_day, p.messages_per_month, \
-                p.max_queued, p.max_sessions \
+                p.max_queued, p.max_sessions, k.last_used_at \
          FROM api_keys k \
          JOIN tenants t ON t.id = k.tenant_id \
          JOIN plans p ON p.name = t.plan \
@@ -651,7 +750,8 @@ pub async fn bind_contact(
 pub struct NewMessage<'a> {
     pub id: Uuid,
     pub tenant_id: Uuid,
-    pub api_key_id: Uuid,
+    /// The key that queued it; `None` for a test message sent from the dashboard.
+    pub api_key_id: Option<Uuid>,
     pub idempotency_key: Option<&'a str>,
     pub request_hash: &'a [u8],
     pub recipient: &'a str,
@@ -892,6 +992,219 @@ pub async fn message_view(
     .bind(id)
     .fetch_optional(db)
     .await
+}
+
+// ---- messages: the dashboard's log ------------------------------------------------------------
+
+/// Which of a tenant's messages to list. Every condition is optional.
+#[derive(Debug, Clone, Default)]
+pub struct MessageFilter {
+    pub recipient: Option<String>,
+    pub status: Option<String>,
+    /// The session of the latest attempt.
+    pub session_id: Option<Uuid>,
+    /// Accepted at or after.
+    pub since: Option<OffsetDateTime>,
+    /// Accepted before.
+    pub until: Option<OffsetDateTime>,
+    pub idempotency_key: Option<String>,
+    pub id: Option<Uuid>,
+    /// Only messages older than this one (`created_at`, `id`), for paging.
+    pub before: Option<(OffsetDateTime, Uuid)>,
+}
+
+/// A message in the log: as [`MessageView`], with the length and the first characters of its
+/// text instead of the text.
+#[derive(Debug, Clone, FromRow)]
+pub struct MessageListRow {
+    #[sqlx(flatten)]
+    pub view: MessageView,
+    /// Characters of the text (0 for a template).
+    pub body_length: i32,
+    pub body_prefix: String,
+}
+
+/// The statement of [`list_messages`]: `$1` the tenant, `$2`–`$8` the filters (`NULL`: any),
+/// `$9` and `$11` the position of the previous page's last message, `$10` characters of the
+/// text, `$12` the limit. Public so that a test can check its plan.
+pub const LIST_MESSAGES_SQL: &str = "SELECT m.id, m.status, m.recipient, m.pool, m.session_id, \
+            s.phone AS session_phone, m.attempts, m.provider_message_id, m.last_error, \
+            m.idempotency_key, m.template ->> 'name' AS template, \
+            m.created_at, m.updated_at, m.sent_at, m.expires_at, \
+            char_length(m.body) AS body_length, left(m.body, $10) AS body_prefix \
+     FROM messages m LEFT JOIN sessions s ON s.id = m.session_id \
+     WHERE m.tenant_id = $1 \
+       AND ($2::text IS NULL OR m.recipient = $2) \
+       AND ($3::text IS NULL OR m.status = $3) \
+       AND ($4::uuid IS NULL OR m.session_id = $4) \
+       AND ($5::timestamptz IS NULL OR m.created_at >= $5) \
+       AND ($6::timestamptz IS NULL OR m.created_at < $6) \
+       AND ($7::text IS NULL OR m.idempotency_key = $7) \
+       AND ($8::uuid IS NULL OR m.id = $8) \
+       AND ($9::timestamptz IS NULL OR (m.created_at, m.id) < ($9, $11)) \
+     ORDER BY m.created_at DESC, m.id DESC LIMIT $12";
+
+/// The tenant's messages, newest first, in the order of `messages_tenant_created` (or, for one
+/// recipient, `messages_tenant_recipient`), so that a page stops after `limit` rows.
+pub async fn list_messages(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    filter: &MessageFilter,
+    prefix_chars: i32,
+    limit: i64,
+) -> sqlx::Result<Vec<MessageListRow>> {
+    let (before_at, before_id) = filter.before.unzip();
+    sqlx::query_as(LIST_MESSAGES_SQL)
+        .bind(tenant_id)
+        .bind(filter.recipient.as_deref())
+        .bind(filter.status.as_deref())
+        .bind(filter.session_id)
+        .bind(filter.since)
+        .bind(filter.until)
+        .bind(filter.idempotency_key.as_deref())
+        .bind(filter.id)
+        .bind(before_at)
+        .bind(prefix_chars)
+        .bind(before_id)
+        .bind(limit)
+        .fetch_all(db)
+        .await
+}
+
+/// What a message's page shows beyond [`MessageView`]: what was asked for.
+#[derive(Debug, Clone, FromRow)]
+pub struct MessageRequestRow {
+    pub body: String,
+    pub template: Option<sqlx::types::Json<serde_json::Value>>,
+    pub requested_session_id: Option<Uuid>,
+    pub pinned: bool,
+    pub next_attempt_at: OffsetDateTime,
+    /// The prefix of the key that queued it; `None` for a test message from the dashboard.
+    pub api_key_prefix: Option<String>,
+}
+
+pub async fn message_request(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> sqlx::Result<Option<MessageRequestRow>> {
+    sqlx::query_as(
+        "SELECT m.body, m.template, m.requested_session_id, m.pinned, m.next_attempt_at, \
+                k.prefix AS api_key_prefix \
+         FROM messages m LEFT JOIN api_keys k ON k.id = m.api_key_id \
+         WHERE m.tenant_id = $1 AND m.id = $2",
+    )
+    .bind(tenant_id)
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// One send of a message to a node, with the number it went through.
+#[derive(Debug, Clone, FromRow)]
+pub struct AttemptRow {
+    pub session_id: Uuid,
+    pub session_phone: Option<String>,
+    pub started_at: OffsetDateTime,
+    pub finished_at: OffsetDateTime,
+    pub outcome: String,
+    pub http_status: Option<i32>,
+    pub detail: Option<String>,
+}
+
+/// The attempts of one of the tenant's messages, oldest first.
+pub async fn message_attempts(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+    message_id: Uuid,
+) -> sqlx::Result<Vec<AttemptRow>> {
+    sqlx::query_as(
+        "SELECT a.session_id, s.phone AS session_phone, a.started_at, a.finished_at, a.outcome, \
+                a.http_status, a.detail \
+         FROM message_attempts a \
+         JOIN messages m ON m.id = a.message_id AND m.tenant_id = $1 \
+         LEFT JOIN sessions s ON s.id = a.session_id \
+         WHERE a.message_id = $2 ORDER BY a.id",
+    )
+    .bind(tenant_id)
+    .bind(message_id)
+    .fetch_all(db)
+    .await
+}
+
+// ---- messages: daily counts --------------------------------------------------------------------
+
+/// The advisory lock of a recount, so that two instances do not recount at once.
+pub const STATS_LOCK: i64 = 0x6d70_7374_6174_7331; // "mpstats1"
+
+/// Recounts `message_stats_daily` for every UTC day from `from` on: the messages accepted on
+/// each day, by their status now. Reads each tenant's messages through
+/// `messages_tenant_created`, from `from` only. `None` when another instance is recounting.
+pub async fn recount_message_stats(
+    db: &PgPool,
+    from: Date,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<u64>> {
+    let mut tx = db.begin().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(STATS_LOCK)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !locked {
+        return Ok(None);
+    }
+    let start = from.midnight().assume_utc();
+    sqlx::query("DELETE FROM message_stats_daily WHERE day >= $1")
+        .bind(from)
+        .execute(&mut *tx)
+        .await?;
+    let written = sqlx::query(
+        "INSERT INTO message_stats_daily (tenant_id, day, status, messages, updated_at) \
+         SELECT t.id, c.day, c.status, c.n, $2 \
+           FROM tenants t \
+          CROSS JOIN LATERAL ( \
+                SELECT (m.created_at AT TIME ZONE 'UTC')::date AS day, m.status, \
+                       count(*) AS n \
+                  FROM messages m \
+                 WHERE m.tenant_id = t.id AND m.created_at >= $1 \
+                 GROUP BY 1, 2) c",
+    )
+    .bind(start)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(Some(written))
+}
+
+/// The tenant's daily counts from `from` to `to` (both included): `(day, status, messages)`.
+pub async fn daily_stats(
+    db: &PgPool,
+    tenant_id: Uuid,
+    from: Date,
+    to: Date,
+) -> sqlx::Result<Vec<(Date, String, i64)>> {
+    sqlx::query_as(
+        "SELECT day, status, messages FROM message_stats_daily \
+         WHERE tenant_id = $1 AND day BETWEEN $2 AND $3 ORDER BY day, status",
+    )
+    .bind(tenant_id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(db)
+    .await
+}
+
+/// When the tenant's counts were last recounted, if they ever were.
+pub async fn stats_updated_at(
+    db: &PgPool,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<OffsetDateTime>> {
+    sqlx::query_scalar("SELECT max(updated_at) FROM message_stats_daily WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .fetch_one(db)
+        .await
 }
 
 /// A message held by one dispatcher worker. Every write about it goes through `lease_id`.
@@ -2353,6 +2666,17 @@ pub async fn rotate_endpoint_secret(
         == 1)
 }
 
+/// The endpoint's URL and signing secret, for a test request.
+pub async fn endpoint_target(
+    db: impl PgExecutor<'_>,
+    tenant_id: Uuid,
+) -> sqlx::Result<Option<(String, String)>> {
+    sqlx::query_as("SELECT url, secret FROM webhook_endpoints WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .fetch_optional(db)
+        .await
+}
+
 /// Removes the endpoint; the events still waiting are skipped (and kept). `false`: none.
 pub async fn delete_endpoint(
     tx: &mut Transaction<'_, Postgres>,
@@ -2547,17 +2871,62 @@ pub struct DeliveryRow {
     pub success: bool,
     pub http_status: Option<i32>,
     pub error: Option<String>,
+    pub response_excerpt: Option<String>,
 }
 
 /// The delivery log of an event, oldest first (the newest 100).
 pub async fn event_deliveries(db: &PgPool, event_id: Uuid) -> sqlx::Result<Vec<DeliveryRow>> {
     sqlx::query_as(
-        "SELECT attempt, replay, started_at, finished_at, success, http_status, error FROM ( \
+        "SELECT attempt, replay, started_at, finished_at, success, http_status, error, \
+                response_excerpt FROM ( \
              SELECT * FROM tenant_event_deliveries WHERE event_id = $1 \
               ORDER BY id DESC LIMIT 100) d \
          ORDER BY id",
     )
     .bind(event_id)
+    .fetch_all(db)
+    .await
+}
+
+/// One request to a tenant's endpoint, in the endpoint's delivery log.
+#[derive(Debug, Clone, FromRow)]
+pub struct LoggedDelivery {
+    pub id: i64,
+    pub event_id: Uuid,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub message_id: Option<Uuid>,
+    pub attempt: i32,
+    pub replay: i32,
+    pub started_at: OffsetDateTime,
+    pub finished_at: OffsetDateTime,
+    pub success: bool,
+    pub http_status: Option<i32>,
+    pub error: Option<String>,
+    pub response_excerpt: Option<String>,
+}
+
+/// The requests made to the tenant's endpoint, newest first, before the delivery `before`.
+pub async fn tenant_deliveries(
+    db: &PgPool,
+    tenant_id: Uuid,
+    success: Option<bool>,
+    before: Option<i64>,
+    limit: i64,
+) -> sqlx::Result<Vec<LoggedDelivery>> {
+    sqlx::query_as(
+        "SELECT d.id, d.event_id, e.type, e.message_id, d.attempt, d.replay, d.started_at, \
+                d.finished_at, d.success, d.http_status, d.error, d.response_excerpt \
+         FROM tenant_event_deliveries d JOIN tenant_events e ON e.id = d.event_id \
+         WHERE d.tenant_id = $1 AND e.tenant_id = $1 \
+           AND ($2::boolean IS NULL OR d.success = $2) \
+           AND ($3::bigint IS NULL OR d.id < $3) \
+         ORDER BY d.id DESC LIMIT $4",
+    )
+    .bind(tenant_id)
+    .bind(success)
+    .bind(before)
+    .bind(limit)
     .fetch_all(db)
     .await
 }
@@ -2736,6 +3105,8 @@ pub struct DeliveryOutcome<'a> {
     pub finished_at: OffsetDateTime,
     pub http_status: Option<i32>,
     pub error: Option<&'a str>,
+    /// The first bytes of the endpoint's answer.
+    pub response_excerpt: Option<&'a str>,
     pub after: AfterDelivery,
     /// How long a failure pauses the endpoint: `base × 2^failures`, at most `max`, in seconds.
     pub pause_base_secs: f64,
@@ -2809,8 +3180,9 @@ pub async fn complete_delivery(
         == 1;
     sqlx::query(
         "INSERT INTO tenant_event_deliveries (event_id, attempt, replay, started_at, \
-                                              finished_at, success, http_status, error) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                                              finished_at, success, http_status, error, \
+                                              tenant_id, response_excerpt) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(e.id)
     .bind(e.attempts)
@@ -2820,6 +3192,8 @@ pub async fn complete_delivery(
     .bind(success)
     .bind(o.http_status)
     .bind(o.error)
+    .bind(e.tenant_id)
+    .bind(o.response_excerpt)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -4022,6 +4396,10 @@ pub struct AuditFilter {
     pub action: Option<String>,
     /// Only records with a smaller id, for paging.
     pub before: Option<i64>,
+    /// Only this kind of actor (`api_key`, `operator`, `system`, `user`).
+    pub actor_type: Option<String>,
+    /// Only this actor: a key's or a user's id.
+    pub actor_id: Option<String>,
 }
 
 /// Audit records, newest first.
@@ -4037,12 +4415,16 @@ pub async fn list_audit(
          WHERE ($1::uuid IS NULL OR tenant_id = $1) \
            AND ($2::text IS NULL OR action = $2) \
            AND ($3::bigint IS NULL OR id < $3) \
+           AND ($5::text IS NULL OR actor_type = $5) \
+           AND ($6::text IS NULL OR actor_id = $6) \
          ORDER BY id DESC LIMIT $4",
     )
     .bind(filter.tenant_id)
     .bind(filter.action.as_deref())
     .bind(filter.before)
     .bind(limit)
+    .bind(filter.actor_type.as_deref())
+    .bind(filter.actor_id.as_deref())
     .fetch_all(db)
     .await
 }

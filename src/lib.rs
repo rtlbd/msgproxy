@@ -8,6 +8,7 @@
 pub mod accounts;
 pub mod api;
 pub mod app_api;
+pub mod app_core;
 pub mod audit;
 pub mod auth;
 pub mod breaker;
@@ -35,6 +36,7 @@ pub mod router;
 pub mod secrets;
 pub mod server;
 pub mod state;
+pub mod stats;
 pub mod store;
 pub mod totp;
 pub mod webhooks;

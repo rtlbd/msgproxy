@@ -688,6 +688,19 @@ async fn plan_of(h: &Harness, sql: &'static str, binds: PlanBinds) -> String {
             .bind(now + time::Duration::minutes(1))
             .bind(16_i64)
             .bind(4_i64),
+        PlanBinds::ListMessages(tenant, recipient) => query
+            .bind(tenant)
+            .bind(recipient)
+            .bind(None::<String>)
+            .bind(None::<Uuid>)
+            .bind(None::<OffsetDateTime>)
+            .bind(None::<OffsetDateTime>)
+            .bind(None::<String>)
+            .bind(None::<Uuid>)
+            .bind(Some(now))
+            .bind(20_i32)
+            .bind(Some(Uuid::max()))
+            .bind(50_i64),
     }
     .fetch_all(&mut *tx)
     .await
@@ -697,6 +710,8 @@ async fn plan_of(h: &Harness, sql: &'static str, binds: PlanBinds) -> String {
 
 enum PlanBinds {
     Waiting(Uuid),
+    /// The tenant, and the recipient filter.
+    ListMessages(Uuid, Option<&'static str>),
     ClaimMessages,
     ClaimEvents,
 }
@@ -1021,4 +1036,48 @@ async fn an_expired_lease_is_claimed_in_its_tenants_turn(db: PgPool) {
             .await,
         9
     );
+}
+
+#[sqlx::test]
+async fn the_message_log_reads_a_page_in_index_order(db: PgPool) {
+    let h = harness(db).await;
+    let (other, _) = h.tenant("other").await;
+    // Two tenants with history; the log reads one of them, newest first.
+    for tenant in [h.tenant_id, other] {
+        sqlx::query(
+            "INSERT INTO messages (id, tenant_id, request_hash, recipient, body, status, \
+                                   next_attempt_at, created_at, updated_at, expires_at) \
+             SELECT gen_random_uuid(), $1, '\\x00', '88017' || lpad((n % 50)::text, 8, '0'), \
+                    'x', 'sent', now(), now() - n * interval '1 second', now(), now() \
+             FROM generate_series(1, 3000) n",
+        )
+        .bind(tenant)
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+    }
+    sqlx::query("ANALYZE messages")
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+
+    // A page of everything: the tenant's index, in its order, with no sort of the history.
+    let plan = plan_of(
+        &h,
+        store::LIST_MESSAGES_SQL,
+        PlanBinds::ListMessages(h.tenant_id, None),
+    )
+    .await;
+    assert!(plan.contains("messages_tenant_created"), "{plan}");
+    assert!(!plan.contains("Sort"), "{plan}");
+
+    // One recipient: the recipient's index, which reads only that recipient's messages
+    // (few enough that the planner may sort them).
+    let plan = plan_of(
+        &h,
+        store::LIST_MESSAGES_SQL,
+        PlanBinds::ListMessages(h.tenant_id, Some("8801700000007")),
+    )
+    .await;
+    assert!(plan.contains("messages_tenant_recipient"), "{plan}");
 }
