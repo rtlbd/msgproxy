@@ -20,6 +20,7 @@ import type {
   NumberView,
   Usage,
   User,
+  WorkspaceDeletion,
 } from "../api/types";
 
 export const CONSOLE_BASE = "/console/v1";
@@ -29,7 +30,8 @@ export function pointAtConsole() {
   api.configure({ base: CONSOLE_BASE, workspaces: "/view", readOnly: true });
 }
 
-export type TenantStatus = "active" | "suspended";
+/** `deleting`: in its grace period; `deleted`: only its invoices and payments are left. */
+export type TenantStatus = "active" | "suspended" | "deleting" | "deleted";
 
 export interface Tenant {
   id: string;
@@ -70,6 +72,8 @@ export interface TenantPage {
     last_success_at: string | null;
   } | null;
   audit: AuditRecord[];
+  /** Its deletion, while it is being deleted. */
+  deletion?: WorkspaceDeletion | null;
   /** The trial, while the tenant has never paid; null otherwise. */
   trial: { ends_at: string; extendable: boolean } | null;
   billing: {
@@ -111,6 +115,8 @@ export interface Plan {
   messages_per_month: number | null;
   max_queued: number | null;
   max_sessions: number | null;
+  /** Days message texts are kept; null: as long as the tenant exists. */
+  retention_days: number | null;
   tenants: number;
   public: boolean;
   prices: Price[];
@@ -129,6 +135,7 @@ export type LimitKey = (typeof LIMITS)[number][0];
 /** A plan change: absent keeps, null removes, a number sets. */
 export type PlanChange = Partial<Record<LimitKey, number | null>> & {
   public?: boolean;
+  retention_days?: number | null;
   /** Prices to set (an amount) or remove (null); those not named are kept. */
   prices?: { currency: Currency; interval: Interval; amount: number | null }[];
 };
@@ -330,6 +337,11 @@ export const consoleApi = {
       since,
     }),
 
+  deletions: () =>
+    api.request<{ deletions: ConsoleDeletion[]; grace_days: number }>("GET", "/deletions"),
+  cancelDeletion: (id: string) =>
+    api.request<{ status: TenantStatus }>("DELETE", `/tenants/${enc(id)}/deletion`),
+
   plans: async () => (await api.request<{ plans: Plan[] }>("GET", "/plans")).plans,
   setPlan: (name: string, change: PlanChange) => api.request<Plan>("PUT", `/plans/${enc(name)}`, change),
   deletePlan: (name: string) => api.request<void>("DELETE", `/plans/${enc(name)}`),
@@ -438,6 +450,33 @@ export function planChange(
     return { error: "Burst needs a limit of requests a minute." };
   }
   return { change };
+}
+
+/** The longest retention a plan can have, as msgproxy checks it. */
+export const MAX_RETENTION_DAYS = 3650;
+
+/** A plan form's retention (empty: forever) as a change: only when it differs from `before`. */
+export function retentionChange(
+  text: string,
+  before?: Plan,
+): { retention_days?: number | null } | { error: string } {
+  const raw = text.trim().replace(/[\s,_]/g, "");
+  const value = raw === "" ? null : Number(raw);
+  if (value !== null && (!Number.isInteger(value) || value < 1 || value > MAX_RETENTION_DAYS)) {
+    return { error: `Texts kept: 1 to ${MAX_RETENTION_DAYS} days, or empty to keep them.` };
+  }
+  if (before && before.retention_days === value) return {};
+  return { retention_days: value };
+}
+
+export function retentionText(days: number | null) {
+  return days === null ? "forever" : days === 1 ? "1 day" : `${days.toLocaleString()} days`;
+}
+
+/** A pending deletion as the Console lists it. */
+export interface ConsoleDeletion extends WorkspaceDeletion {
+  name: string;
+  display_name: string;
 }
 
 /** Seconds as `4 s`, `3 min`, `2 h`. */

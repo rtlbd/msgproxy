@@ -21,6 +21,58 @@ export interface Workspace {
   created_at: string;
   /** Its subscription, when billing is on and the workspace is billed; null otherwise. */
   billing?: WorkspaceBilling | null;
+  /** `deleting`: its owner asked to delete it; it sends nothing until that is cancelled. */
+  status?: WorkspaceStatus;
+  /** While it is being deleted: when its data goes. */
+  purge_at?: string | null;
+}
+
+export type WorkspaceStatus = "active" | "suspended" | "deleting";
+
+/** An export of a workspace's messages, events and audit log (docs/app-api.md#data). */
+export interface DataExport {
+  id: string;
+  status: "queued" | "running" | "ready" | "failed" | "expired";
+  /** The e-mail address of the person who asked for it. */
+  requested_by: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  /** Until when it can be downloaded. */
+  expires_at: string | null;
+  size_bytes: number | null;
+  counts: { messages?: number; events?: number; audit?: number; truncated?: boolean };
+  attempts: number;
+  error: string | null;
+  downloads: number;
+}
+
+export interface WorkspaceDeletion {
+  tenant_id: string;
+  requested_at: string;
+  requested_by: { type: string; id: string | null; name: string | null };
+  /** When the data goes; until then the deletion can be cancelled. */
+  purge_at: string;
+  /** The purge has begun: it can no longer be cancelled. */
+  purging: boolean;
+  status_before: "active" | "suspended";
+}
+
+export interface DataPage {
+  workspace: { id: string; name: string; status: WorkspaceStatus };
+  /** Days message texts are kept on the plan; null: kept as long as the workspace is. */
+  retention_days: number | null;
+  exports: DataExport[];
+  export_link_hours: number;
+  deletion: WorkspaceDeletion | null;
+  deletion_grace_days: number;
+  role: Role;
+}
+
+export interface DeletionStarted {
+  deletion: WorkspaceDeletion;
+  numbers_deleted: number;
+  numbers_unassigned: number;
 }
 
 export type BillingStatus = "trialing" | "active" | "past_due" | "suspended" | "cancelled";

@@ -4,6 +4,9 @@
 import type {
   ApiKey,
   BillingDetails,
+  DataExport,
+  DataPage,
+  DeletionStarted,
   BillingPage,
   Checkout,
   Currency,
@@ -232,6 +235,16 @@ export class Client {
     return this.request<void>("POST", "/password/change", { current_password, new_password });
   }
 
+  /** Deletes the person's account at once; they must own no workspace. */
+  async deleteAccount(confirm: string, password: string, code?: string) {
+    await this.request<void>("POST", "/me/delete", {
+      confirm,
+      password,
+      ...(code ? { code: code.trim() } : {}),
+    });
+    this.csrf = null;
+  }
+
   // ---- two-factor login ----------------------------------------------------------------------
 
   twoFactorSetup(password: string) {
@@ -310,6 +323,29 @@ export class Client {
 
   acceptInvitation(token: string) {
     return this.request<Workspace>("POST", "/invitations/accept", { token });
+  }
+
+  // ---- a workspace's data: retention, exports, deletion ---------------------------------------
+
+  dataPage(id: string) {
+    return this.request<DataPage>("GET", `/workspaces/${enc(id)}/data`);
+  }
+
+  requestExport(id: string) {
+    return this.request<DataExport>("POST", `/workspaces/${enc(id)}/exports`);
+  }
+
+  /** The address of a ready export's file (a download, not a fetch). */
+  exportDownloadUrl(id: string, exportId: string) {
+    return `${this.endpoints.base}/workspaces/${enc(id)}/exports/${enc(exportId)}/download`;
+  }
+
+  deleteWorkspace(id: string, confirm: string) {
+    return this.request<DeletionStarted>("POST", `/workspaces/${enc(id)}/deletion`, { confirm });
+  }
+
+  cancelDeletion(id: string) {
+    return this.request<{ status: string }>("DELETE", `/workspaces/${enc(id)}/deletion`);
   }
 
   // ---- a workspace's pages -------------------------------------------------------------------

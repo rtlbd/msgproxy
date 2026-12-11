@@ -10,7 +10,7 @@ import { atLeast, keys, useMe } from "../api/queries";
 import type { Me, Workspace } from "../api/types";
 import { Mark } from "../ui/brand";
 import { BillingBanner } from "./pages/billing";
-import { Button, Notice, Spinner, cx } from "../ui";
+import { Button, Notice, Spinner, cx, formatDate } from "../ui";
 
 const LAST_WORKSPACE = "msgproxy.workspace";
 
@@ -113,7 +113,31 @@ function Shell({ me }: { me: Me }) {
 function CurrentBillingBanner({ me }: { me: Me }) {
   const { workspaceId } = useParams();
   const current = workspaceId ? me.workspaces.find((w) => w.id === workspaceId) : undefined;
-  return current ? <BillingBanner workspace={current} /> : null;
+  if (!current) return null;
+  if (current.status === "deleting") return <DeletingBanner workspace={current} />;
+  return <BillingBanner workspace={current} />;
+}
+
+/** On every page of a workspace being deleted: it sends nothing, and when its data goes. */
+function DeletingBanner({ workspace }: { workspace: Workspace }) {
+  return (
+    <div className="mb-8 max-w-[56rem] rounded-panel border border-brick/40 bg-brick-soft px-5 py-4" role="status">
+      <p className="font-semibold text-ink">
+        {workspace.display_name} is being deleted
+        {workspace.purge_at ? ` on ${formatDate(workspace.purge_at)}` : ""}.
+      </p>
+      <p className="mt-1 text-[0.95rem] text-ink/80">
+        It sends nothing and changes nothing until then.{" "}
+        {atLeast(workspace.role, "admin") ? (
+          <Link className="font-semibold text-bottle underline underline-offset-4" to={`/w/${workspace.id}/data`}>
+            {workspace.role === "owner" ? "Keep it or export its data" : "Export its data"}
+          </Link>
+        ) : (
+          "Ask the owner if it should stay."
+        )}
+      </p>
+    </div>
+  );
 }
 
 function VerifyBanner({ email }: { email: string }) {
@@ -196,6 +220,7 @@ function Rail({ me, open }: { me: Me; open: boolean }) {
             <RailLink to={`/w/${current.id}/members`}>Members</RailLink>
             {atLeast(current.role, "admin") && <RailLink to={`/w/${current.id}/invitations`}>Invitations</RailLink>}
             {current.role === "owner" && current.billing && <RailLink to={`/w/${current.id}/billing`}>Billing</RailLink>}
+            {atLeast(current.role, "admin") && <RailLink to={`/w/${current.id}/data`}>Data</RailLink>}
             <RailLink to={`/w/${current.id}/settings`}>Settings</RailLink>
           </ul>
         </div>

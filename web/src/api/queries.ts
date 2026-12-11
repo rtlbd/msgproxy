@@ -31,6 +31,7 @@ export const keys = {
   deliveries: (id: string, success?: boolean) => ["workspace", id, "deliveries", success ?? "all"] as const,
   event: (id: string, eventId: string) => ["workspace", id, "event", eventId] as const,
   billing: (id: string) => ["workspace", id, "billing"] as const,
+  data: (id: string) => ["workspace", id, "data"] as const,
   payment: (id: string, paymentId: string) => ["workspace", id, "payment", paymentId] as const,
   pricing: ["pricing"] as const,
   audit: (id: string, filters: { action?: string; actor_type?: string }) =>
@@ -173,6 +174,16 @@ export function usePayment(id: string, paymentId: string | null) {
     queryFn: () => api.payment(id, paymentId ?? ""),
     enabled: paymentId !== null,
     refetchInterval: (q) => (q.state.data?.status === "pending" ? 2000 : false),
+  });
+}
+
+/** The data page; asked again every few seconds while an export is being prepared. */
+export function useDataPage(id: string) {
+  return useQuery({
+    queryKey: keys.data(id),
+    queryFn: () => api.dataPage(id),
+    refetchInterval: (q) =>
+      q.state.data?.exports.some((e) => e.status === "queued" || e.status === "running") ? 3000 : false,
   });
 }
 

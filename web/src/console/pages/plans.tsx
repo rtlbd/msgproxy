@@ -16,6 +16,8 @@ import {
   planChange,
   priceChanges,
   priceKey,
+  retentionChange,
+  retentionText,
   type LimitKey,
   type Plan,
 } from "../api";
@@ -62,6 +64,7 @@ export function PlansPage() {
                   {label}
                 </th>
               ))}
+              <th className={cx(th, "text-right")}>Texts kept</th>
               <th className={th}>Prices</th>
               <th className={cx(th, "text-right")}>Tenants</th>
               <th className={th}>
@@ -81,6 +84,9 @@ export function PlansPage() {
                     {limitText(p[key])}
                   </td>
                 ))}
+                <td className={cx(td, "text-right whitespace-nowrap tabular-nums", p.retention_days === null && "text-moss")}>
+                  {retentionText(p.retention_days)}
+                </td>
                 <td className={cx(td, "text-sm whitespace-nowrap tabular-nums")}>
                   {p.prices.length === 0 ? (
                     <span className="text-moss">none</span>
@@ -140,6 +146,10 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
     ),
   );
   const [isPublic, setPublic] = useState(plan?.public ?? false);
+  // A new plan keeps texts 90 days unless told otherwise, as msgproxy does.
+  const [retention, setRetention] = useState(
+    plan ? (plan.retention_days === null ? "" : String(plan.retention_days)) : "90",
+  );
   const [problem, setProblem] = useState<string | null>(null);
   const qc = useQueryClient();
   const save = useMutation({
@@ -167,8 +177,13 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
       setProblem(priced.error);
       return;
     }
+    const kept = retentionChange(retention, plan);
+    if ("error" in kept) {
+      setProblem(kept.error);
+      return;
+    }
     setProblem(null);
-    const change = { ...result.change, ...(priced.prices.length ? { prices: priced.prices } : {}) };
+    const change = { ...result.change, ...kept, ...(priced.prices.length ? { prices: priced.prices } : {}) };
     if (!plan || plan.public !== isPublic) change.public = isPublic;
     save.mutate({ name: n, change });
   };
@@ -195,6 +210,13 @@ function PlanForm({ plan, onDone }: { plan?: Plan; onDone: () => void }) {
               )}
             </Field>
           ))}
+        </div>
+        <div className="max-w-xs">
+          <Field label="Texts kept, days" hint="Message and inbound texts are cleared after this; counts and invoices stay. Empty keeps them.">
+            {(p) => (
+              <Input {...p} inputMode="numeric" placeholder="forever" value={retention} onChange={(e) => setRetention(e.target.value)} />
+            )}
+          </Field>
         </div>
         <fieldset className="flex flex-col gap-3">
           <legend className="mb-2 font-semibold text-ink">Prices a period, before VAT</legend>

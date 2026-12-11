@@ -79,6 +79,18 @@ const MESSAGES: Record<string, string> = {
     "The next period is already paid for on another plan. Change the plan once that period has started.",
   provider_unavailable: "The payment page could not be opened. Try again in a minute.",
 
+  // Data: exports and deletion.
+  workspace_deleting:
+    "This workspace is being deleted, so it cannot send or change anything. The owner can cancel the deletion on the Data page.",
+  export_running: "An export is already being prepared. Wait for it to finish.",
+  export_not_ready: "This export is not ready yet.",
+  export_expired: "This export's link has expired. Ask for a new export.",
+  not_deleting: "This workspace is not being deleted.",
+  purge_started: "Its data is already being deleted: the deletion can no longer be cancelled.",
+  owns_workspaces:
+    "You still own a workspace. Transfer it to another member or delete it first.",
+  operator: "Operators cannot delete their account here. Another operator must remove the operator role first.",
+
   // The Console (docs/console-api.md).
   two_factor_required:
     "Operators need two-factor login. Turn it on in the App (Account, Two-factor login), then log in here again.",

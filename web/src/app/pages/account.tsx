@@ -1,8 +1,8 @@
-// The person's own settings: name, password, logins, two-factor login.
+// The person's own settings: name, password, logins, two-factor login, deleting the account.
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { api, isApiError } from "../../api/client";
 import { errorMessage } from "../../api/errors";
 import { keys, useMe, useMeMutation } from "../../api/queries";
@@ -21,6 +21,7 @@ export function AccountPage() {
         <PasswordPanel />
         <TwoFactorPanel me={me.data} />
         <LoginsPanel />
+        <DeleteAccountPanel me={me.data} />
       </div>
     </>
   );
@@ -442,5 +443,91 @@ function PasswordAndCode<R>({
         </Button>
       </div>
     </form>
+  );
+}
+
+/** Deleting the account: only once the person owns no workspace. It happens at once. */
+function DeleteAccountPanel({ me }: { me: Me }) {
+  const owned = me.workspaces.filter((w) => w.role === "owner");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [code, setCode] = useState("");
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const remove = useMutation({
+    mutationFn: () => api.deleteAccount(email.trim(), password, me.user.two_factor_enabled ? code : undefined),
+    onSuccess: () => {
+      qc.clear();
+      qc.setQueryData(keys.me, null);
+      navigate("/login", { replace: true });
+    },
+  });
+  const ec = isApiError(remove.error) ? remove.error.code : null;
+  const matches = email.trim().toLowerCase() === me.user.email.toLowerCase();
+  return (
+    <Panel
+      tone="danger"
+      title="Delete your account"
+      description="Your logins end and you leave every workspace you are in. The workspaces' audit logs keep a record that you left. This cannot be undone."
+    >
+      {owned.length > 0 ? (
+        <p className="max-w-[62ch]">
+          You own {owned.length === 1 ? "a workspace" : `${owned.length} workspaces`}:{" "}
+          {owned.map((w, i) => (
+            <span key={w.id}>
+              {i > 0 && ", "}
+              <Link className="font-semibold text-bottle underline underline-offset-4" to={`/w/${w.id}/members`}>
+                {w.display_name}
+              </Link>
+            </span>
+          ))}
+          . Transfer {owned.length === 1 ? "it" : "each"} to another member, or delete{" "}
+          {owned.length === 1 ? "it" : "them"} on the Data page, before deleting your account.
+        </p>
+      ) : (
+        <form
+          className="flex max-w-[28rem] flex-col gap-4"
+          noValidate
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (matches && password) remove.mutate();
+          }}
+        >
+          {remove.error && ec !== "wrong_password" && ec !== "invalid_code" && ec !== "confirmation" && (
+            <Notice tone="error">{errorMessage(remove.error)}</Notice>
+          )}
+          <Field
+            label={`Type ${me.user.email} to confirm`}
+            error={ec === "confirmation" ? "Type your e-mail address exactly." : null}
+          >
+            {(p) => (
+              <Input {...p} type="email" autoComplete="off" spellCheck={false} value={email} onChange={(e) => setEmail(e.target.value)} />
+            )}
+          </Field>
+          <Field label="Your password" error={ec === "wrong_password" ? errorMessage(remove.error) : null}>
+            {(p) => (
+              <Input {...p} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+            )}
+          </Field>
+          {me.user.two_factor_enabled && (
+            <Field label="Code from the app, or a recovery code" error={ec === "invalid_code" ? errorMessage(remove.error) : null}>
+              {(p) => (
+                <Input {...p} autoComplete="one-time-code" spellCheck={false} className="font-mono" value={code} onChange={(e) => setCode(e.target.value)} />
+              )}
+            </Field>
+          )}
+          <div>
+            <Button
+              type="submit"
+              variant="danger"
+              busy={remove.isPending}
+              disabled={!matches || !password || (me.user.two_factor_enabled && !code.trim())}
+            >
+              Delete my account
+            </Button>
+          </div>
+        </form>
+      )}
+    </Panel>
   );
 }

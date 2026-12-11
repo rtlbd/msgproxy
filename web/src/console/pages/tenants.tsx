@@ -46,7 +46,11 @@ export function TenantStatusBadge({ status }: { status: TenantStatus }) {
     <span
       className={cx(
         "inline-flex items-center rounded-full px-2.5 py-0.5 text-[0.8rem] font-semibold",
-        status === "suspended" ? "bg-brick-soft text-brick" : "bg-bottle/12 text-bottle",
+        status === "active"
+          ? "bg-bottle/12 text-bottle"
+          : status === "deleted"
+            ? "bg-paddy text-moss border border-line"
+            : "bg-brick-soft text-brick",
       )}
     >
       {status}
@@ -86,6 +90,8 @@ export function TenantsPage() {
                 <option value="">Any</option>
                 <option value="active">Active</option>
                 <option value="suspended">Suspended</option>
+                <option value="deleting">Being deleted</option>
+                <option value="deleted">Deleted (invoices kept)</option>
               </Select>
             )}
           </Field>
@@ -139,7 +145,7 @@ export function TenantsPage() {
   );
 }
 
-type Pending = "suspend" | "reinstate" | "delete" | null;
+type Pending = "suspend" | "reinstate" | "delete" | "keep" | null;
 
 export function TenantPage() {
   const { tenantId = "" } = useParams();
@@ -163,6 +169,7 @@ export function TenantPage() {
     mutationFn: async (kind: Exclude<Pending, null>) => {
       if (kind === "suspend") return consoleApi.suspend(tenantId, reason);
       if (kind === "reinstate") return consoleApi.reinstate(tenantId);
+      if (kind === "keep") return consoleApi.cancelDeletion(tenantId);
       return consoleApi.deleteTenant(tenantId, confirm.trim());
     },
     onSuccess: (r, kind) => {
@@ -172,7 +179,13 @@ export function TenantPage() {
         navigate("/tenants", { replace: true });
         return;
       }
-      setDone(kind === "suspend" ? "Suspended: its new messages are refused." : "Reinstated: it can send again.");
+      setDone(
+        kind === "suspend"
+          ? "Suspended: its new messages are refused."
+          : kind === "keep"
+            ? "The deletion is cancelled: it has its standing back, but not its numbers."
+            : "Reinstated: it can send again.",
+      );
       setReason("");
       void refresh();
       void r;
@@ -196,6 +209,8 @@ export function TenantPage() {
   }
   const { tenant, usage, members, numbers, keys, messages, webhook, audit } = page.data;
   const suspended = tenant.status === "suspended";
+  const deleting = tenant.status === "deleting";
+  const deletion = page.data.deletion ?? null;
   const close = () => {
     setPending(null);
     act.reset();
@@ -225,6 +240,21 @@ export function TenantPage() {
       {suspended && (
         <Notice tone="error" className="mb-4" title={`Suspended ${relativeTime(tenant.status_changed_at)}`}>
           {sentence(tenant.status_reason ?? "No reason was given.")} New messages are refused with 402; everything else works.
+        </Notice>
+      )}
+      {deleting && deletion && (
+        <Notice
+          tone="error"
+          className="mb-4"
+          title={deletion.purging ? "Its data is being deleted now" : `Being deleted: its data goes ${relativeTime(deletion.purge_at)}`}
+        >
+          Asked {relativeTime(deletion.requested_at)} by {deletion.requested_by.name ?? deletion.requested_by.type}. It sends
+          nothing; on {formatDateTime(deletion.purge_at)} its data is deleted, except invoices and payments.
+        </Notice>
+      )}
+      {tenant.status === "deleted" && (
+        <Notice tone="info" className="mb-4" title="Deleted">
+          Only its invoices and payments are kept, as the law requires.
         </Notice>
       )}
       <div className="flex flex-col gap-6">
@@ -394,12 +424,26 @@ export function TenantPage() {
           <AuditTable records={audit} />
         </Panel>
 
+        {deleting ? (
+          <Panel
+            title="Cancel or delete now"
+            tone="danger"
+            description="Cancelled, it gets back the standing it had before; its numbers do not come back. Deleted now, it goes at once instead of at the end of the grace period."
+          >
+            <div className="flex flex-wrap gap-2">
+              {!deletion?.purging && <Button onClick={() => setPending("keep")}>Cancel the deletion</Button>}
+              <Button variant="danger" onClick={() => setPending("delete")}>
+                Delete now
+              </Button>
+            </div>
+          </Panel>
+        ) : tenant.status === "deleted" ? null : (
         <Panel
           title={suspended ? "Reinstate or delete" : "Suspend"}
           tone="danger"
           description={
             suspended
-              ? "Reinstated, it can send again at once. Deleted, it is gone with its keys, messages, events, members and audit records; the numbers it created are deleted on their nodes."
+              ? "Reinstated, it can send again at once. Deleted, it is gone with its keys, messages, events, members and audit records; the numbers it created are deleted on their nodes. Invoices and payments are kept."
               : "A suspended tenant's new messages are refused with 402 payment_required. Reading, keys and webhooks keep working, and queued messages are still sent."
           }
         >
@@ -418,6 +462,7 @@ export function TenantPage() {
             )}
           </div>
         </Panel>
+        )}
       </div>
 
       <ConfirmDialog
@@ -433,6 +478,18 @@ export function TenantPage() {
         <Field label="Reason" hint="Optional, for the audit log. At most 500 characters.">
           {(p) => <Input {...p} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} />}
         </Field>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={pending === "keep"}
+        title={`Keep ${tenant.display_name}?`}
+        confirmLabel="Cancel the deletion"
+        tone="primary"
+        busy={act.isPending}
+        error={act.error ? errorMessage(act.error) : null}
+        onConfirm={() => act.mutate("keep")}
+        onClose={close}
+      >
+        It gets back the standing it had ({deletion?.status_before ?? "active"}). The owner is told by e-mail.
       </ConfirmDialog>
       <ConfirmDialog
         open={pending === "reinstate"}

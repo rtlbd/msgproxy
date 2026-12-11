@@ -12,7 +12,8 @@ import { api } from "../api/client";
 import { KNOWN_ERROR_CODES } from "../api/errors";
 import { apiError, fakeApi } from "../test/http";
 import { makeConsoleQueryClient, routes } from "./ConsoleApp";
-import { amountText, duration, parseAmount, planChange, pointAtConsole, priceChanges, type Plan, type Tenant } from "./api";
+import { amountText, duration, parseAmount, planChange, pointAtConsole, priceChanges, retentionChange, type Plan, type Tenant } from "./api";
+import { requester } from "./pages/deletions";
 import { revenueByMonth } from "./pages/billing";
 import { dayBefore } from "./pages/webhooks";
 
@@ -87,8 +88,8 @@ function tenantPage(t: Tenant = acme) {
 }
 
 const plans: Plan[] = [
-  { name: "default", requests_per_minute: 3000, burst: 300, messages_per_day: null, messages_per_month: null, max_queued: 10000, max_sessions: 0, tenants: 1, public: true, prices: [{ plan: "default", currency: "BDT", interval: "month", amount: 150000 }] },
-  { name: "team", requests_per_minute: null, burst: null, messages_per_day: 1000, messages_per_month: null, max_queued: null, max_sessions: 3, tenants: 0, public: false, prices: [] },
+  { name: "default", requests_per_minute: 3000, burst: 300, messages_per_day: null, messages_per_month: null, max_queued: 10000, max_sessions: 0, retention_days: null, tenants: 1, public: true, prices: [{ plan: "default", currency: "BDT", interval: "month", amount: 150000 }] },
+  { name: "team", requests_per_minute: null, burst: null, messages_per_day: 1000, messages_per_month: null, max_queued: null, max_sessions: 3, retention_days: 30, tenants: 0, public: false, prices: [] },
 ];
 
 describe("the Console's pure logic", () => {
@@ -422,5 +423,96 @@ describe("billing in the Console", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Accept" }));
     await userEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Accept payment" }));
     await waitFor(() => expect(calls.some((c) => c.path.endsWith("/accept"))).toBe(true));
+  });
+});
+
+describe("retention and deletions", () => {
+  it("turns the retention field into a change, and checks it", () => {
+    expect(retentionChange("90")).toEqual({ retention_days: 90 });
+    expect(retentionChange("")).toEqual({ retention_days: null });
+    expect(retentionChange("30", plans[1])).toEqual({});
+    expect(retentionChange("", plans[1])).toEqual({ retention_days: null });
+    expect(retentionChange("0")).toEqual({ error: expect.stringMatching(/1 to 3650/) });
+    expect(retentionChange("4000")).toEqual({ error: expect.stringMatching(/1 to 3650/) });
+    expect(retentionChange("1.5")).toEqual({ error: expect.stringMatching(/Texts kept/) });
+    expect(requester({ requested_by: { type: "user", id: "u", name: "ana@example.com" } })).toBe("ana@example.com");
+    expect(requester({ requested_by: { type: "operator", id: "u", name: "ops@example.com" } })).toBe("operator ops@example.com");
+  });
+
+  it("a new plan keeps texts 90 days unless the form says otherwise", async () => {
+    const { calls } = fakeApi({ ...me, "GET /plans": { body: { plans } }, "PUT /plans/pro": { status: 201, body: plans[1] } });
+    renderConsole("/plans");
+    expect(await screen.findByText("forever")).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole("button", { name: "New plan" }));
+    await userEvent.type(screen.getByLabelText("Name"), "pro");
+    expect(screen.getByLabelText("Texts kept, days")).toHaveValue("90");
+    await userEvent.clear(screen.getByLabelText("Texts kept, days"));
+    await userEvent.type(screen.getByLabelText("Texts kept, days"), "30");
+    await userEvent.click(screen.getByRole("button", { name: "Save plan" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
+    expect(calls.find((c) => c.method === "PUT")!.body).toMatchObject({ retention_days: 30 });
+  });
+
+  it("lists pending deletions and cancels one", async () => {
+    const pending = {
+      tenant_id: acme.id,
+      name: "acme",
+      display_name: "Acme Ltd",
+      requested_at: "2026-12-11T09:00:00Z",
+      requested_by: { type: "user", id: "u-ana", name: "ana@example.com" },
+      purge_at: "2026-12-18T09:00:00Z",
+      purging: false,
+      status_before: "suspended",
+    };
+    let deletions = [pending];
+    const { calls } = fakeApi({
+      ...me,
+      "GET /deletions": () => ({ body: { deletions, grace_days: 7 } }),
+      [`DELETE /tenants/${acme.id}/deletion`]: () => {
+        deletions = [];
+        return { body: { status: "suspended" } };
+      },
+    });
+    renderConsole("/deletions");
+    expect(await screen.findByRole("link", { name: "Acme Ltd" })).toHaveAttribute("href", `/tenants/${acme.id}`);
+    expect(screen.getByText("by ana@example.com")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Cancel the deletion of Acme Ltd/ }));
+    const dialog = await screen.findByRole("dialog", { name: /Keep Acme Ltd/ });
+    expect(dialog).toHaveTextContent(/suspended/);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel the deletion" }));
+    expect(await screen.findByText(/Acme Ltd is kept: it is suspended again/)).toBeInTheDocument();
+    expect(await screen.findByText("No workspace is being deleted")).toBeInTheDocument();
+    expect(calls.find((c) => c.method === "DELETE")!.headers["x-csrf-token"]).toBe("csrf-c");
+  });
+
+  it("shows a tenant being deleted with a way to keep it", async () => {
+    const deleting: Tenant = { ...acme, status: "deleting" };
+    const { calls } = fakeApi({
+      ...me,
+      "GET /plans": { body: { plans } },
+      [`GET /tenants/${acme.id}`]: {
+        body: {
+          ...tenantPage(deleting),
+          deletion: {
+            tenant_id: acme.id,
+            requested_at: "2026-12-11T09:00:00Z",
+            requested_by: { type: "user", id: "u-ana", name: "ana@example.com" },
+            purge_at: "2026-12-18T09:00:00Z",
+            purging: false,
+            status_before: "active",
+          },
+        },
+      },
+      [`DELETE /tenants/${acme.id}/deletion`]: { body: { status: "active" } },
+    });
+    renderConsole(`/tenants/${acme.id}`);
+    expect(await screen.findByText(/Being deleted: its data goes/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Suspend" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete now" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Cancel the deletion" }));
+    const dialog = await screen.findByRole("dialog", { name: /Keep Acme Ltd/ });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel the deletion" }));
+    await screen.findByText(/The deletion is cancelled/);
+    expect(calls.some((c) => c.method === "DELETE" && c.path === `/tenants/${acme.id}/deletion`)).toBe(true);
   });
 });

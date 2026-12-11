@@ -42,6 +42,7 @@ import { NodesPage } from "./pages/nodes";
 import { NumbersOverviewPage } from "./pages/numbers";
 import { OperatorsPage } from "./pages/operators";
 import { OverviewBoard } from "./pages/overview";
+import { DeletionsPage } from "./pages/deletions";
 import { PlansPage } from "./pages/plans";
 import { TenantPage, TenantsPage } from "./pages/tenants";
 import { ViewAsFrame } from "./pages/view";
@@ -228,6 +229,7 @@ function RequireOperator() {
 const SECTIONS: { to: string; label: string; end?: boolean }[] = [
   { to: "/", label: "Overview", end: true },
   { to: "/tenants", label: "Tenants" },
+  { to: "/deletions", label: "Deletions" },
   { to: "/plans", label: "Plans" },
   { to: "/billing", label: "Billing" },
   { to: "/nodes", label: "Nodes" },
@@ -366,6 +368,7 @@ export const routes: RouteObject[] = [
           { path: "/", element: <OverviewBoard /> },
           { path: "/tenants", element: <TenantsPage /> },
           { path: "/tenants/:tenantId", element: <TenantPage /> },
+          { path: "/deletions", element: <DeletionsPage /> },
           { path: "/plans", element: <PlansPage /> },
           { path: "/billing", element: <BillingOverviewPage /> },
           { path: "/nodes", element: <NodesPage /> },

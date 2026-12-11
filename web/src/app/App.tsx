@@ -12,6 +12,7 @@ import {
   VerifyEmailPage,
 } from "./pages/auth";
 import { BillingPage, PricingPage } from "./pages/billing";
+import { DataPage } from "./pages/data";
 import { ApiKeysPage, AuditPage, UsagePage, WebhookPage } from "./pages/developer";
 import { InvitationPage } from "./pages/invitation";
 import { InboundPage, MessagePage, MessagesPage, SendPage } from "./pages/messages";
@@ -71,6 +72,7 @@ export const routes: RouteObject[] = [
           { path: "/w/:workspaceId/members", element: <MembersPage /> },
           { path: "/w/:workspaceId/invitations", element: <InvitationsPage /> },
           { path: "/w/:workspaceId/billing", element: <BillingPage /> },
+          { path: "/w/:workspaceId/data", element: <DataPage /> },
         ],
       },
       { path: "*", element: <NotFound /> },
