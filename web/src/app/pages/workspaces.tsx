@@ -146,7 +146,8 @@ export function useCurrentWorkspace(): { id: string; workspace?: Workspace; view
   const { workspaceId = "" } = useParams();
   const workspace = useWorkspace(workspaceId);
   useEffect(() => {
-    if (workspace.data) rememberWorkspace(workspace.data.id);
+    // A look from the Console is no workspace of the person's.
+    if (workspace.data && !api.readOnly) rememberWorkspace(workspace.data.id);
   }, [workspace.data]);
   if (workspace.isPending) return { id: workspaceId, view: <Spinner label="Loading" /> };
   if (workspace.isError) {
@@ -341,7 +342,7 @@ export function MembersPage() {
                       Remove
                     </Button>
                   )}
-                  {self && m.role !== "owner" && (
+                  {self && m.role !== "owner" && !api.readOnly && (
                     <Button size="sm" variant="secondary" onClick={() => setPending({ kind: "leave", member: m })}>
                       Leave workspace
                     </Button>

@@ -19,6 +19,7 @@
   --color-brick: #a8321f;      /* errors, destructive actions */
   --color-brick-soft: #f6ddd5;
   --color-sky: #2d6a8e;        /* information */
+  --color-night: #14211b;      /* the Console's frame: the operator's room, after dark */
 
   --font-display: "Bricolage Grotesque Variable", "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
   --font-sans: "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;

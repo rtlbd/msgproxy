@@ -20,7 +20,7 @@ export function fakeApi(routes: Record<string, Handler | Answer>) {
   const calls: Recorded[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
-    const path = url.replace(/^\/app\/v1/, "");
+    const path = url.replace(/^\/(app|console)\/v1/, "");
     const method = (init?.method ?? "GET").toUpperCase();
     const headers = Object.fromEntries(
       Object.entries((init?.headers ?? {}) as Record<string, string>).map(([k, v]) => [k.toLowerCase(), v]),

@@ -31,6 +31,16 @@ import type {
 
 export const BASE = "/app/v1";
 
+/** Where the client sends requests, and how a workspace's pages are addressed. The App uses the
+ * defaults; the Console's "view as tenant" sends the same pages to `/console/v1/view/{id}`. */
+export interface Endpoints {
+  base: string;
+  /** The path of a workspace, before its id: `/workspaces` in the App, `/view` in the Console. */
+  workspaces: string;
+  /** Pages hide what changes something (and the CSV export) when true. */
+  readOnly: boolean;
+}
+
 /** An error answer of the API (`{"error": {"code", "message"}}`), or a failure to reach it. */
 export class ApiError extends Error {
   readonly status: number;
@@ -62,9 +72,29 @@ export class Client {
   private readonly fetchFn: typeof fetch;
   /** Called when a request needs a fresh CSRF token (it fetches GET /me). */
   private refreshing: Promise<void> | null = null;
+  private endpoints: Endpoints = { base: BASE, workspaces: "/workspaces", readOnly: false };
 
   constructor(options: ClientOptions = {}) {
     this.fetchFn = options.fetch ?? ((...args) => fetch(...args));
+  }
+
+  /** Points the client elsewhere (the Console does, once, at start). */
+  configure(endpoints: Partial<Endpoints>) {
+    this.endpoints = { ...this.endpoints, ...endpoints };
+  }
+
+  get base(): string {
+    return this.endpoints.base;
+  }
+
+  /** Whether the pages are a read-only view (the Console's "view as tenant"). */
+  get readOnly(): boolean {
+    return this.endpoints.readOnly;
+  }
+
+  /** The path of a workspace (`/workspaces/{id}`), relative to the base. */
+  ws(id: string) {
+    return `${this.endpoints.workspaces}/${enc(id)}`;
   }
 
   setCsrf(token: string | null) {
@@ -87,7 +117,7 @@ export class Client {
     if (method !== "GET" && this.csrf) headers["X-CSRF-Token"] = this.csrf;
     let response: Response;
     try {
-      response = await this.fetchFn(BASE + path, {
+      response = await this.fetchFn(this.endpoints.base + path, {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -222,7 +252,7 @@ export class Client {
   }
 
   workspace(id: string) {
-    return this.request<Workspace>("GET", `/workspaces/${enc(id)}`);
+    return this.request<Workspace>("GET", this.ws(id));
   }
 
   createWorkspace(name: string, display_name?: string) {
@@ -237,7 +267,7 @@ export class Client {
   }
 
   async members(id: string): Promise<Member[]> {
-    return (await this.request<{ members: Member[] }>("GET", `/workspaces/${enc(id)}/members`))
+    return (await this.request<{ members: Member[] }>("GET", `${this.ws(id)}/members`))
       .members;
   }
 
@@ -275,110 +305,110 @@ export class Client {
   // ---- a workspace's pages -------------------------------------------------------------------
 
   overview(id: string) {
-    return this.request<Overview>("GET", `${ws(id)}/overview`);
+    return this.request<Overview>("GET", `${this.ws(id)}/overview`);
   }
 
   usage(id: string) {
-    return this.request<Usage>("GET", `${ws(id)}/usage`);
+    return this.request<Usage>("GET", `${this.ws(id)}/usage`);
   }
 
   numbers(id: string) {
-    return this.request<Numbers>("GET", `${ws(id)}/sessions`);
+    return this.request<Numbers>("GET", `${this.ws(id)}/sessions`);
   }
 
   number(id: string, sessionId: string) {
-    return this.request<NumberView>("GET", `${ws(id)}/sessions/${enc(sessionId)}`);
+    return this.request<NumberView>("GET", `${this.ws(id)}/sessions/${enc(sessionId)}`);
   }
 
   addNumber(id: string, pool?: string) {
-    return this.request<NumberView>("POST", `${ws(id)}/sessions`, pool ? { pool } : {});
+    return this.request<NumberView>("POST", `${this.ws(id)}/sessions`, pool ? { pool } : {});
   }
 
   startNumber(id: string, sessionId: string) {
-    return this.request<NumberView>("POST", `${ws(id)}/sessions/${enc(sessionId)}/start`);
+    return this.request<NumberView>("POST", `${this.ws(id)}/sessions/${enc(sessionId)}/start`);
   }
 
   qrCode(id: string, sessionId: string) {
     return this.request<{ qr_code: string; status: string }>(
       "GET",
-      `${ws(id)}/sessions/${enc(sessionId)}/qr`,
+      `${this.ws(id)}/sessions/${enc(sessionId)}/qr`,
     );
   }
 
   pairingCode(id: string, sessionId: string, phone: string) {
     return this.request<{ pairing_code: string; status: string }>(
       "POST",
-      `${ws(id)}/sessions/${enc(sessionId)}/pairing-code`,
+      `${this.ws(id)}/sessions/${enc(sessionId)}/pairing-code`,
       { phone },
     );
   }
 
   deleteNumber(id: string, sessionId: string) {
-    return this.request<void>("DELETE", `${ws(id)}/sessions/${enc(sessionId)}`);
+    return this.request<void>("DELETE", `${this.ws(id)}/sessions/${enc(sessionId)}`);
   }
 
   messages(id: string, filters: MessageFilters, before?: string | null, limit = 50) {
     return this.request<MessagePage>(
       "GET",
-      `${ws(id)}/messages${query({ ...filters, before: before ?? undefined, limit: String(limit) })}`,
+      `${this.ws(id)}/messages${query({ ...filters, before: before ?? undefined, limit: String(limit) })}`,
     );
   }
 
   /** The address of the CSV export of the filtered log (a download, not a fetch). */
   exportUrl(id: string, filters: MessageFilters) {
-    return `${BASE}${ws(id)}/messages/export${query({ ...filters })}`;
+    return `${this.endpoints.base}${this.ws(id)}/messages/export${query({ ...filters })}`;
   }
 
   message(id: string, messageId: string) {
-    return this.request<MessageDetail>("GET", `${ws(id)}/messages/${enc(messageId)}`);
+    return this.request<MessageDetail>("GET", `${this.ws(id)}/messages/${enc(messageId)}`);
   }
 
   sendTest(id: string, message: SendTest, idempotencyKey?: string) {
-    return this.request<Message>("POST", `${ws(id)}/messages`, message, {
+    return this.request<Message>("POST", `${this.ws(id)}/messages`, message, {
       headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
     });
   }
 
   inbound(id: string, before?: string | null) {
-    return this.request<InboundPage>("GET", `${ws(id)}/inbound${query({ before: before ?? undefined })}`);
+    return this.request<InboundPage>("GET", `${this.ws(id)}/inbound${query({ before: before ?? undefined })}`);
   }
 
   async apiKeys(id: string): Promise<ApiKey[]> {
-    return (await this.request<{ keys: ApiKey[] }>("GET", `${ws(id)}/keys`)).keys;
+    return (await this.request<{ keys: ApiKey[] }>("GET", `${this.ws(id)}/keys`)).keys;
   }
 
   createApiKey(id: string, name: string) {
-    return this.request<ApiKey>("POST", `${ws(id)}/keys`, { name });
+    return this.request<ApiKey>("POST", `${this.ws(id)}/keys`, { name });
   }
 
   revokeApiKey(id: string, keyId: string) {
-    return this.request<void>("DELETE", `${ws(id)}/keys/${enc(keyId)}`);
+    return this.request<void>("DELETE", `${this.ws(id)}/keys/${enc(keyId)}`);
   }
 
   webhook(id: string) {
-    return this.request<WebhookInfo>("GET", `${ws(id)}/webhook`);
+    return this.request<WebhookInfo>("GET", `${this.ws(id)}/webhook`);
   }
 
   setWebhook(id: string, endpoint: { url: string; events: string[]; enabled: boolean }) {
-    return this.request<Endpoint>("PUT", `${ws(id)}/webhook`, endpoint);
+    return this.request<Endpoint>("PUT", `${this.ws(id)}/webhook`, endpoint);
   }
 
   deleteWebhook(id: string) {
-    return this.request<void>("DELETE", `${ws(id)}/webhook`);
+    return this.request<void>("DELETE", `${this.ws(id)}/webhook`);
   }
 
   rotateWebhookSecret(id: string) {
-    return this.request<Endpoint>("POST", `${ws(id)}/webhook/secret`);
+    return this.request<Endpoint>("POST", `${this.ws(id)}/webhook/secret`);
   }
 
   testWebhook(id: string) {
-    return this.request<WebhookTest>("POST", `${ws(id)}/webhook/test`);
+    return this.request<WebhookTest>("POST", `${this.ws(id)}/webhook/test`);
   }
 
   deliveries(id: string, success?: boolean, before?: number | null) {
     return this.request<DeliveryPage>(
       "GET",
-      `${ws(id)}/webhook/deliveries${query({
+      `${this.ws(id)}/webhook/deliveries${query({
         success: success === undefined ? undefined : String(success),
         before: before == null ? undefined : String(before),
       })}`,
@@ -386,17 +416,17 @@ export class Client {
   }
 
   event(id: string, eventId: string) {
-    return this.request<WorkspaceEvent>("GET", `${ws(id)}/events/${enc(eventId)}`);
+    return this.request<WorkspaceEvent>("GET", `${this.ws(id)}/events/${enc(eventId)}`);
   }
 
   replayEvent(id: string, eventId: string) {
-    return this.request<WorkspaceEvent>("POST", `${ws(id)}/events/${enc(eventId)}/replay`);
+    return this.request<WorkspaceEvent>("POST", `${this.ws(id)}/events/${enc(eventId)}/replay`);
   }
 
   replayFailed(id: string, since: string) {
     return this.request<{ replayed: number; more: boolean; next_after: string | null }>(
       "POST",
-      `${ws(id)}/events/replay`,
+      `${this.ws(id)}/events/replay`,
       { since },
     );
   }
@@ -404,13 +434,9 @@ export class Client {
   auditLog(id: string, filters: { action?: string; actor_type?: string }, before?: number | null) {
     return this.request<AuditPage>(
       "GET",
-      `${ws(id)}/audit-logs${query({ ...filters, before: before == null ? undefined : String(before) })}`,
+      `${this.ws(id)}/audit-logs${query({ ...filters, before: before == null ? undefined : String(before) })}`,
     );
   }
-}
-
-function ws(id: string) {
-  return `/workspaces/${enc(id)}`;
 }
 
 /** `?a=1&b=2` of the parameters that are set; empty when none is. */

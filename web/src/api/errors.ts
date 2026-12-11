@@ -60,6 +60,31 @@ const MESSAGES: Record<string, string> = {
   qr_not_available: "There is no QR code for this number right now.",
   node_unavailable: "The number's gateway is not answering. Try again in a minute.",
   webhook_not_configured: "Set a webhook endpoint first.",
+  payment_required:
+    "This workspace is suspended, so it cannot send messages. Everything else still works; contact the operator.",
+
+  // The Console (docs/console-api.md).
+  two_factor_required:
+    "Operators need two-factor login. Turn it on in the App (Account, Two-factor login), then log in here again.",
+  invalid_plan: "That plan does not exist, or a limit is not valid.",
+  default_plan: "The default plan cannot be deleted: new workspaces start on it.",
+  plan_in_use: "Workspaces are on this plan. Move them to another plan first.",
+  not_suspended: "Suspend the workspace first; only a suspended workspace can be deleted.",
+  confirmation: "Type the workspace's short name exactly to confirm.",
+  invalid_reason: "Keep the reason under 500 characters.",
+  invalid_node: "The node's settings are not valid.",
+  invalid_base_url: "Enter the node's address as an http(s) URL with a host, without a password.",
+  configured_node: "This node is defined in the configuration file; change it there.",
+  node_exists: "A node with that name exists. Choose to replace it, or use another name.",
+  provider_change: "A node cannot change its provider. Add the new one under another name.",
+  sealed_secret: "A stored secret of this node cannot be opened with the secret key. Enter it again.",
+  no_secret_key: "msgproxy has no secret key, so nodes cannot be added here. Set MSGPROXY_SECRET_KEY.",
+  node_unreachable: "The node did not answer. Check its address and key, or add it without the check.",
+  node_in_use: "Numbers are still assigned to this node. Remove anyway to unassign them.",
+  unknown_plan: "That plan does not exist.",
+  nothing_to_reset: "This node's circuit is closed: there is nothing to reset.",
+  invalid_pool: "Use lower-case letters, digits and hyphens for the pool.",
+  invalid_session: "Enter the number's id on its node (1 to 200 characters).",
 };
 
 /** Codes whose API message is more precise than the general text above. */
@@ -72,6 +97,13 @@ const PREFER_SERVER = new Set([
   "invalid_recipient",
   "invalid_events",
   "quota_exceeded",
+  "invalid_plan",
+  "invalid_node",
+  "invalid_base_url",
+  "node_unreachable",
+  "sealed_secret",
+  "provider_change",
+  "configured_node",
 ]);
 
 export function errorMessage(error: unknown): string {

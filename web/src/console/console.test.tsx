@@ -1,0 +1,344 @@
+// The Console against a fake /console/v1: its login, its pages and what each action sends, and
+// "view as tenant", which shows the App's pages read-only.
+
+import { QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { RouterProvider, createMemoryRouter } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../api/client";
+import { KNOWN_ERROR_CODES } from "../api/errors";
+import { apiError, fakeApi } from "../test/http";
+import { makeConsoleQueryClient, routes } from "./ConsoleApp";
+import { duration, planChange, pointAtConsole, type Plan, type Tenant } from "./api";
+import { dayBefore } from "./pages/webhooks";
+
+pointAtConsole();
+
+beforeEach(() => {
+  localStorage.clear();
+  HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+    this.setAttribute("open", "");
+  };
+  HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+    this.removeAttribute("open");
+  };
+});
+afterEach(() => vi.unstubAllGlobals());
+
+function renderConsole(path: string) {
+  api.setCsrf(null);
+  const queryClient = makeConsoleQueryClient();
+  const router = createMemoryRouter(routes, { initialEntries: [path] });
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return { ...view, router };
+}
+
+const ops = { id: "u-ops", email: "ops@example.com", name: "Ops", email_verified: true, two_factor_enabled: true };
+const me = { "GET /me": { body: { user: ops, operator: true, csrf_token: "csrf-c", workspaces: [], app_url: "https://app.example.com" } } };
+
+const acme: Tenant = {
+  id: "t-acme",
+  name: "acme",
+  display_name: "Acme Ltd",
+  plan: "default",
+  status: "active",
+  status_reason: null,
+  status_changed_at: null,
+  created_at: "2026-12-01T09:00:00Z",
+  messages_today: 12,
+  messages_month: 340,
+  numbers: 1,
+  members: 2,
+  last_message_at: "2026-12-11T09:00:00Z",
+};
+
+const usage = {
+  plan: "default",
+  rate_limit: null,
+  messages: {
+    day: { used: 12, limit: 1000, resets_at: "2026-12-12T00:00:00Z" },
+    month: { used: 340, limit: null, resets_at: "2027-01-01T00:00:00Z" },
+  },
+  queue: { waiting: 0, limit: null },
+  sessions: { used: 1, limit: null },
+};
+
+function tenantPage(t: Tenant = acme) {
+  return {
+    tenant: t,
+    usage,
+    members: [{ user_id: "u-ana", email: "ana@example.com", name: "Ana", role: "owner", joined_at: "2026-12-01T09:00:00Z" }],
+    numbers: [],
+    keys: [{ id: "k1", name: "shop", prefix: "mpk_ab12", created_at: "2026-12-01T09:00:00Z", created_by: null, last_used_at: null }],
+    messages: [],
+    webhook: null,
+    audit: [],
+    trial: null,
+  };
+}
+
+const plans: Plan[] = [
+  { name: "default", requests_per_minute: 3000, burst: 300, messages_per_day: null, messages_per_month: null, max_queued: 10000, max_sessions: 0, tenants: 1 },
+  { name: "team", requests_per_minute: null, burst: null, messages_per_day: 1000, messages_per_month: null, max_queued: null, max_sessions: 3, tenants: 0 },
+];
+
+describe("the Console's pure logic", () => {
+  it("turns a plan form into the change plan set makes", () => {
+    expect(planChange({ messages_per_day: "1,000", max_sessions: "" })).toEqual({
+      change: {
+        requests_per_minute: null,
+        burst: null,
+        messages_per_day: 1000,
+        messages_per_month: null,
+        max_queued: null,
+        max_sessions: null,
+      },
+    });
+    // Only what changed is sent for an existing plan.
+    expect(planChange({ ...asFields(plans[1]!), messages_per_day: "" }, plans[1])).toEqual({
+      change: { messages_per_day: null },
+    });
+    expect(planChange({ max_queued: "-1" })).toEqual({ error: expect.stringMatching(/Messages waiting/) });
+    expect(planChange({ burst: "5" })).toEqual({ error: expect.stringMatching(/requests a minute/) });
+  });
+
+  it("says durations and the day before in words and RFC 3339", () => {
+    expect(duration(4.2)).toBe("4 s");
+    expect(duration(180)).toBe("3 min");
+    expect(duration(7200)).toBe("2 h");
+    expect(dayBefore(Date.UTC(2026, 11, 11, 10, 0, 0))).toBe("2026-12-10T10:00:00Z");
+  });
+
+  it("has a message for every error code docs/console-api.md documents", () => {
+    const doc = readFileSync(resolve(__dirname, "../../../docs/console-api.md"), "utf8");
+    const documented = new Set([...doc.matchAll(/`\d{3} ([a-z_]+)`/g)].map((m) => m[1]!));
+    expect(documented.size).toBeGreaterThan(5);
+    expect([...documented].filter((c) => !KNOWN_ERROR_CODES.includes(c))).toEqual([]);
+  });
+
+  it("points the shared client at /console/v1 and the views at /view/{id}", () => {
+    expect(api.base).toBe("/console/v1");
+    expect(api.ws("t 1")).toBe("/view/t%201");
+    expect(api.readOnly).toBe(true);
+  });
+});
+
+function asFields(p: Plan) {
+  return Object.fromEntries(
+    (["requests_per_minute", "burst", "messages_per_day", "messages_per_month", "max_queued", "max_sessions"] as const).map(
+      (k) => [k, p[k] === null ? "" : String(p[k])],
+    ),
+  );
+}
+
+describe("logging in", () => {
+  it("sends anyone without a Console login to its login, which asks for the second factor", async () => {
+    const { calls } = fakeApi({
+      "GET /me": apiError(404, "not_found", "no such route"),
+      "POST /login": { body: { two_factor_required: true, challenge: "mpc_1", expires_in: 300 } },
+      "POST /login/two-factor": { body: { user: ops, csrf_token: "csrf-c" } },
+    });
+    const { router } = renderConsole("/tenants");
+    expect(await screen.findByRole("heading", { name: "Operator login" })).toBeInTheDocument();
+    expect(router.state.location.search).toBe("?next=%2Ftenants");
+    await userEvent.type(screen.getByLabelText("E-mail address"), "ops@example.com");
+    await userEvent.type(screen.getByLabelText("Password"), "correct horse battery");
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await userEvent.type(await screen.findByLabelText("Code"), "123456");
+    await userEvent.click(screen.getByRole("button", { name: "Log in" }));
+    await waitFor(() => expect(calls.some((c) => c.path === "/login/two-factor")).toBe(true));
+    expect(calls.find((c) => c.path === "/login/two-factor")!.body).toEqual({ challenge: "mpc_1", code: "123456" });
+  });
+
+  it("tells an operator without two-factor login what to do", async () => {
+    fakeApi({
+      "GET /me": apiError(404, "not_found"),
+      "POST /login": apiError(403, "two_factor_required"),
+    });
+    renderConsole("/login");
+    await userEvent.type(await screen.findByLabelText("E-mail address"), "ops@example.com");
+    await userEvent.type(screen.getByLabelText("Password"), "pw");
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Turn it on in the App/);
+  });
+});
+
+describe("tenants", () => {
+  it("lists tenants and finds them by name", async () => {
+    fakeApi({ ...me, "GET /tenants": { body: { tenants: [acme, { ...acme, id: "t-b", name: "beta", display_name: "Beta", status: "suspended" }] } } });
+    renderConsole("/tenants");
+    const table = await screen.findByRole("table", { name: "Tenants" });
+    expect(within(table).getByRole("link", { name: "Acme Ltd" })).toHaveAttribute("href", "/tenants/t-acme");
+    expect(within(table).getByText("suspended")).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("Find"), "beta");
+    expect(within(table).queryByRole("link", { name: "Acme Ltd" })).not.toBeInTheDocument();
+  });
+
+  it("suspends with a reason, changes the plan, and deletes only once named again", async () => {
+    let current = acme;
+    const { calls } = fakeApi({
+      ...me,
+      "GET /plans": { body: { plans } },
+      [`GET /tenants/${acme.id}`]: () => ({ body: tenantPage(current) }),
+      [`POST /tenants/${acme.id}/suspend`]: () => {
+        current = { ...acme, status: "suspended", status_reason: "unpaid" };
+        return { body: { changed: true, tenant: current } };
+      },
+      [`POST /tenants/${acme.id}/plan`]: () => ({ body: { tenant: { ...current, plan: "team" } } }),
+      [`DELETE /tenants/${acme.id}`]: (req) =>
+        (req.body as { confirm: string }).confirm === "acme"
+          ? { body: { name: "acme", numbers_deleted: 0, numbers_unassigned: 0 } }
+          : apiError(422, "confirmation"),
+      "GET /tenants": { body: { tenants: [] } },
+    });
+    const { router } = renderConsole(`/tenants/${acme.id}`);
+    expect(await screen.findByRole("heading", { name: /Acme Ltd/ })).toBeInTheDocument();
+    expect(screen.getByText("mpk_ab12…")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "View as tenant" })).toHaveAttribute("href", `/w/${acme.id}`);
+
+    await userEvent.selectOptions(await screen.findByLabelText("Plan"), "team");
+    await userEvent.click(screen.getByRole("button", { name: "Change plan" }));
+    await screen.findByText("Acme Ltd is on plan team.");
+
+    await userEvent.click(screen.getByRole("button", { name: "Suspend" }));
+    const dialog = await screen.findByRole("dialog", { name: /Suspend Acme Ltd/ });
+    await userEvent.type(within(dialog).getByLabelText("Reason"), "unpaid");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Suspend" }));
+    await screen.findByText(/its new messages are refused/);
+    const suspend = calls.find((c) => c.path.endsWith("/suspend"))!;
+    expect(suspend.body).toEqual({ reason: "unpaid" });
+    expect(suspend.headers["x-csrf-token"]).toBe("csrf-c");
+
+    await userEvent.click(await screen.findByRole("button", { name: "Delete tenant" }));
+    const del = await screen.findByRole("dialog", { name: /Delete Acme Ltd/ });
+    await userEvent.type(within(del).getByLabelText("Short name"), "acme-ltd");
+    await userEvent.click(within(del).getByRole("button", { name: "Delete tenant" }));
+    expect(await within(del).findByRole("alert")).toHaveTextContent(/short name exactly/);
+    await userEvent.clear(within(del).getByLabelText("Short name"));
+    await userEvent.type(within(del).getByLabelText("Short name"), "acme");
+    await userEvent.click(within(del).getByRole("button", { name: "Delete tenant" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/tenants"));
+  });
+});
+
+describe("plans, nodes and numbers", () => {
+  it("creates a plan with what the form says", async () => {
+    const { calls } = fakeApi({ ...me, "GET /plans": { body: { plans } }, "PUT /plans/pro": { status: 201, body: plans[1] } });
+    renderConsole("/plans");
+    await userEvent.click(await screen.findByRole("button", { name: "New plan" }));
+    await userEvent.type(screen.getByLabelText("Name"), "pro");
+    await userEvent.type(screen.getByLabelText("Messages a day"), "5000");
+    await userEvent.click(screen.getByRole("button", { name: "Save plan" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
+    expect(calls.find((c) => c.method === "PUT")!.body).toMatchObject({ messages_per_day: 5000, max_sessions: null });
+  });
+
+  it("adds a node and shows a made-up verify token once", async () => {
+    const { calls } = fakeApi({
+      ...me,
+      "GET /nodes": { body: { nodes: [], can_add: true } },
+      "POST /nodes": { status: 201, body: { created: true, answered: [2, "phone number(s)"], secret_kept: false, secret_generated: false, verify_token: "vt-123" } },
+    });
+    renderConsole("/nodes");
+    await userEvent.click(await screen.findByRole("button", { name: "Add a node" }));
+    await userEvent.type(screen.getByLabelText("Name"), "meta-1");
+    await userEvent.selectOptions(screen.getByLabelText("Kind"), "meta-cloud");
+    await userEvent.type(screen.getByLabelText("Business account id"), "1022");
+    await userEvent.type(screen.getByLabelText("Access token"), "EAAG");
+    await userEvent.type(screen.getByLabelText(/App secret/), "s3cret-s3cret-s3cret");
+    await userEvent.click(screen.getByRole("button", { name: "Add node" }));
+    expect(await screen.findByLabelText("Verify token")).toHaveTextContent("vt-123");
+    expect(calls.find((c) => c.method === "POST")!.body).toMatchObject({
+      name: "meta-1",
+      provider: "meta-cloud",
+      account_id: "1022",
+      api_key: "EAAG",
+    });
+  });
+
+  it("assigns a waiting number to a tenant", async () => {
+    const waiting = {
+      id: "s1", node: "node-1", remote_id: "r1", tenant_id: null, pool: "default", name: null, phone: "8801700000001",
+      status: "ready", eligible: false, score: 0, reasons: [], explanations: [], webhook: "-", provider: "openwa", quality: null, self_service: false,
+    };
+    const { calls } = fakeApi({
+      ...me,
+      "GET /sessions": { body: { sessions: [waiting], tenants: [{ id: "t-acme", name: "acme" }] } },
+      "POST /sessions/assign": { body: { id: "s1" } },
+    });
+    renderConsole("/numbers");
+    const table = await screen.findByRole("table", { name: "Numbers" });
+    await userEvent.click(within(table).getByRole("button", { name: /^Assign/ }));
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.clear(within(dialog).getByLabelText("Pool"));
+    await userEvent.type(within(dialog).getByLabelText("Pool"), "otp");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Assign" }));
+    await waitFor(() => expect(calls.some((c) => c.path === "/sessions/assign")).toBe(true));
+    expect(calls.find((c) => c.path === "/sessions/assign")!.body).toEqual({
+      node: "node-1",
+      session: "r1",
+      tenant_id: "t-acme",
+      pool: "otp",
+    });
+  });
+});
+
+describe("messages", () => {
+  it("shows a text only when it is opened", async () => {
+    const detail = {
+      message: {
+        id: "m1", status: "delivered", to: "8801712345678", pool: "default", session: null, attempts: 1,
+        provider_message_id: null, error: null, idempotency_key: null, template: null,
+        created_at: "2026-12-11T09:00:00Z", updated_at: "2026-12-11T09:00:00Z", sent_at: null, expires_at: "2026-12-11T10:00:00Z",
+      },
+      text: null, text_visible: false, text_length: 42, text_preview: "", template: null, requested_session: null,
+      pinned: false, next_attempt_at: "2026-12-11T09:00:00Z", queued_by: { type: "dashboard" }, attempts: [], timeline: [], events: [],
+      tenant: { id: "t-acme", name: "acme" },
+    };
+    const { calls } = fakeApi({ ...me, "GET /messages/m1": { body: detail }, "POST /messages/m1/text": { body: { text: "Your code is 482913", template: null } } });
+    renderConsole("/messages/m1");
+    expect(await screen.findByText("42 characters")).toBeInTheDocument();
+    expect(screen.queryByText(/482913/)).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Show the text" }));
+    expect(await screen.findByText("Your code is 482913")).toBeInTheDocument();
+    expect(calls.filter((c) => c.path === "/messages/m1/text")).toHaveLength(1);
+  });
+
+  it("asks for a tenant or an id before listing", async () => {
+    fakeApi({ ...me, "GET /tenants": { body: { tenants: [acme] } } });
+    renderConsole("/messages");
+    expect(await screen.findByText("Choose a tenant first")).toBeInTheDocument();
+  });
+});
+
+describe("view as tenant", () => {
+  it("shows the App's pages for the tenant, read-only, under a banner", async () => {
+    const ws = { id: "t-acme", name: "acme", display_name: "Acme Ltd", plan: "default", role: "viewer", created_at: "2026-12-01T09:00:00Z" };
+    const { calls } = fakeApi({
+      ...me,
+      "GET /view/t-acme": { body: ws },
+      "GET /view/t-acme/members": {
+        body: { members: [{ user_id: "u-ana", email: "ana@example.com", name: "Ana", role: "viewer", joined_at: "2026-12-01T09:00:00Z" }] },
+      },
+      "GET /view/t-acme/messages?limit=50": { body: { messages: [], next_before: null } },
+      "GET /view/t-acme/sessions": { body: { sessions: [], pools: [], limit: { used: 0, limit: null }, can_manage: false } },
+    });
+    renderConsole("/w/t-acme/members");
+    const banner = await screen.findByRole("note", { name: "Read-only view" });
+    await waitFor(() => expect(banner).toHaveTextContent(/Viewing Acme Ltd as a viewer, read-only/));
+    expect(await screen.findByText("ana@example.com")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Leave/ })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("link", { name: "Messages" }));
+    expect(await screen.findByText("No messages yet")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Download as CSV" })).not.toBeInTheDocument();
+    expect(calls.every((c) => c.method === "GET")).toBe(true);
+    expect(calls.some((c) => c.path.startsWith("/workspaces"))).toBe(false);
+  });
+});

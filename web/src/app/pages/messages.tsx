@@ -148,9 +148,11 @@ function MessagesView({ workspace }: { workspace: Workspace }) {
                 Clear filters
               </Button>
             )}
-            <a className={cx(textLink, "ml-auto self-center")} href={api.exportUrl(workspace.id, filters)} download>
-              Download as CSV
-            </a>
+            {!api.readOnly && (
+              <a className={cx(textLink, "ml-auto self-center")} href={api.exportUrl(workspace.id, filters)} download>
+                Download as CSV
+              </a>
+            )}
           </div>
         </form>
       </Panel>
