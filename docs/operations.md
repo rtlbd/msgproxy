@@ -329,6 +329,7 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `per_number_per_minute` | `600` | Sends through one number in any 60 s (1–10000). Meta's own limit is 80 per second by default |
 | **`[app]`** | | the dashboard's accounts API ([below](#the-dashboard)) |
 | `enabled` | `false` | `/app/v1` exists only when true |
+| `name` | `msgproxy` | The service's name as people see it, e.g. in their authenticator app (no `:`) |
 | `url` | none | Where people open the dashboard: `http(s)://host[:port]`, no path. Required when enabled. Links in e-mails point there; a browser request from another origin is refused. |
 | `signup` | `true` | Whether anyone may create an account |
 | `workspace_plan` | `default` | The plan of a workspace created in the dashboard. It must exist (`plan set`). |
@@ -527,6 +528,9 @@ from = "msgproxy <no-reply@example.com>"
   database, with retries for about an hour; a message's text (with its single-use link) is
   deleted once it is sent or given up. Without a mail server, `email.log_only = true` writes them
   to the log instead: for development only, since nobody can verify an address then.
+- **Two-factor login** needs `secret_key` (`MSGPROXY_SECRET_KEY`), the key that already seals
+  the secrets of nodes added at runtime: it seals every authenticator's secret too. Keep it
+  safe and unchanged: without it, or with another, nobody with two-factor login on can log in.
 - **Several instances** share everything except the per-address request limit, which each
   instance keeps for itself.
 - Expired logins and links, and e-mails older than 30 days, are deleted every 10 minutes.

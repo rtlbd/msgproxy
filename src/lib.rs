@@ -36,6 +36,7 @@ pub mod secrets;
 pub mod server;
 pub mod state;
 pub mod store;
+pub mod totp;
 pub mod webhooks;
 
 /// Embedded database migrations (`migrations/`).

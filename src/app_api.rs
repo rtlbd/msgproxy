@@ -18,7 +18,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::accounts::{
-    self, EMAIL_TOKEN_PREFIX, INVITATION_TOKEN_PREFIX, Role, SESSION_TOKEN_PREFIX, User,
+    self, CHALLENGE_TOKEN_PREFIX, EMAIL_TOKEN_PREFIX, INVITATION_TOKEN_PREFIX, Role,
+    SESSION_TOKEN_PREFIX, User,
 };
 use crate::api::bad_body;
 use crate::audit::{Actor, Record};
@@ -26,8 +27,10 @@ use crate::auth::RequestContext;
 use crate::config::is_slug;
 use crate::error::ApiError;
 use crate::mail;
+use crate::secrets::SecretKey;
 use crate::state::AppState;
-use crate::store::{self, InvitationRow, MemberRow, WorkspaceRow};
+use crate::store::{self, InvitationRow, MemberRow, UserRow, WorkspaceRow};
+use crate::totp;
 
 const VERIFY_TTL: time::Duration = time::Duration::hours(48);
 const RESET_TTL: time::Duration = time::Duration::hours(1);
@@ -38,6 +41,10 @@ const EMAIL_INTERVAL: time::Duration = time::Duration::minutes(1);
 const LOCK_AFTER: i32 = 10;
 const LOCK_FOR: time::Duration = time::Duration::minutes(15);
 
+/// How long a login waits for its second factor, and how many codes it may try.
+const CHALLENGE_TTL: time::Duration = time::Duration::minutes(5);
+const CHALLENGE_ATTEMPTS: i32 = 5;
+
 const KIND_VERIFY: &str = "verify_email";
 const KIND_RESET: &str = "reset_password";
 const NO_WORKSPACE: &str = "no such workspace";
@@ -47,6 +54,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
     let public = Router::new()
         .route("/app/v1/signup", post(signup))
         .route("/app/v1/login", post(login))
+        .route("/app/v1/login/two-factor", post(login_two_factor))
         .route("/app/v1/email/verify", post(verify_email))
         .route("/app/v1/password/forgot", post(forgot_password))
         .route("/app/v1/password/reset", post(reset_password))
@@ -58,6 +66,13 @@ pub fn router(state: &AppState) -> Router<AppState> {
     let guarded = Router::new()
         .route("/app/v1/password/change", post(change_password))
         .route("/app/v1/email/resend", post(resend_verification))
+        .route("/app/v1/two-factor/setup", post(two_factor_setup))
+        .route("/app/v1/two-factor/enable", post(two_factor_enable))
+        .route("/app/v1/two-factor/disable", post(two_factor_disable))
+        .route(
+            "/app/v1/two-factor/recovery-codes",
+            post(two_factor_recovery_codes),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             accounts::limit_by_address,
@@ -114,6 +129,7 @@ struct UserView {
     email: String,
     name: String,
     email_verified: bool,
+    two_factor_enabled: bool,
 }
 
 impl From<&User> for UserView {
@@ -123,6 +139,7 @@ impl From<&User> for UserView {
             email: u.email.clone(),
             name: u.name.clone(),
             email_verified: u.email_verified,
+            two_factor_enabled: u.two_factor_enabled,
         }
     }
 }
@@ -527,14 +544,37 @@ async fn login(
             message: "this account is disabled".into(),
         });
     }
+    if row.totp_enabled_at.is_some() {
+        // The password was right; the login waits for the second factor. Failed logins are
+        // counted on until that is right too.
+        let (challenge, hash) = accounts::new_token(CHALLENGE_TOKEN_PREFIX);
+        store::insert_login_challenge(&state.db, &hash, row.id, now, now + CHALLENGE_TTL).await?;
+        return Ok(Json(json!({
+            "two_factor_required": true,
+            "challenge": challenge,
+            "expires_in": CHALLENGE_TTL.whole_seconds(),
+        }))
+        .into_response());
+    }
     store::reset_failed_logins(&state.db, row.id).await?;
+    start_login(&state, &ctx, &headers, &row, "password", now).await
+}
 
+/// Creates the login of a person whose every factor was checked: the cookie, the CSRF token.
+async fn start_login(
+    state: &AppState,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    row: &UserRow,
+    method: &str,
+    now: OffsetDateTime,
+) -> Result<Response, ApiError> {
     let (token, hash) = accounts::new_token(SESSION_TOKEN_PREFIX);
     let (csrf_token, _) = accounts::new_token("");
     let days = state.config.app.session_days;
     let lifetime = time::Duration::days(i64::from(days));
     let ip = ctx.ip_text();
-    let agent = accounts::user_agent(&headers);
+    let agent = accounts::user_agent(headers);
     let mut tx = state.db.begin().await?;
     let session_id = store::insert_user_session(
         &mut *tx,
@@ -556,7 +596,7 @@ async fn login(
     let target = session_id.to_string();
     Audit {
         actor: &actor,
-        ctx: &ctx,
+        ctx,
         at: now,
     }
     .write(
@@ -564,16 +604,17 @@ async fn login(
         None,
         "user.login",
         Some(("login", &target)),
-        json!({}),
+        json!({ "with": method }),
     )
     .await?;
     tx.commit().await?;
 
     let user = UserView {
         id: row.id,
-        email: row.email,
-        name: row.name,
+        email: row.email.clone(),
+        name: row.name.clone(),
         email_verified: row.email_verified_at.is_some(),
+        two_factor_enabled: row.totp_enabled_at.is_some(),
     };
     let mut response = Json(json!({ "user": user, "csrf_token": csrf_token })).into_response();
     response.headers_mut().insert(
@@ -585,6 +626,324 @@ async fn login(
         ),
     );
     Ok(response)
+}
+
+// ---- two-factor login ---------------------------------------------------------------------------
+
+fn secret_key(state: &AppState) -> Result<&SecretKey, ApiError> {
+    state.nodes.key().ok_or_else(|| ApiError::Unavailable {
+        code: "two_factor_unavailable",
+        message: "two-factor login is not available on this server (it has no secret key)".into(),
+    })
+}
+
+/// What a TOTP secret is sealed for: one user's, in one column.
+fn totp_context(user_id: Uuid) -> String {
+    format!("user:{user_id}:totp")
+}
+
+fn invalid_code() -> ApiError {
+    ApiError::invalid("invalid_code", "the code is wrong, or was already used")
+}
+
+/// Checks a second factor: the authenticator's next code, or an unused recovery code (used up
+/// by this). `None` when it is neither.
+async fn second_factor(
+    tx: &mut PgConnection,
+    state: &AppState,
+    row: &UserRow,
+    code: &str,
+    now: OffsetDateTime,
+) -> Result<Option<&'static str>, ApiError> {
+    if row.totp_enabled_at.is_none() {
+        return Ok(None);
+    }
+    if totp::looks_like_code(code) {
+        let Some(sealed) = row.totp_secret_sealed.as_deref() else {
+            return Ok(None);
+        };
+        let secret = secret_key(state)?
+            .open(&totp_context(row.id), sealed)
+            .map_err(|e| anyhow::anyhow!("opening the TOTP secret of user {}: {e}", row.id))?;
+        let Some(step) = totp::matching_step(&secret, code, now, row.totp_last_step) else {
+            return Ok(None);
+        };
+        // Taken in the database, so that two requests with one code cannot both pass.
+        Ok(store::claim_totp_step(&mut *tx, row.id, step)
+            .await?
+            .then_some("totp"))
+    } else {
+        let hash = totp::hash_recovery_code(code);
+        Ok(store::use_recovery_code(&mut *tx, row.id, &hash, now)
+            .await?
+            .then_some("recovery_code"))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TwoFactorLoginRequest {
+    challenge: String,
+    code: String,
+}
+
+/// The second step of a login with two-factor login on: the challenge of `POST /login` and a
+/// code from the authenticator (or a recovery code).
+async fn login_two_factor(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    headers: HeaderMap,
+    body: Result<Json<TwoFactorLoginRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(req) = body.map_err(bad_body)?;
+    let expired = || {
+        ApiError::invalid(
+            "invalid_challenge",
+            "this login has expired or had too many wrong codes: log in again",
+        )
+    };
+    if !accounts::well_formed_token(&req.challenge, CHALLENGE_TOKEN_PREFIX) {
+        return Err(expired());
+    }
+    let hash = accounts::hash_token(&req.challenge);
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    let user_id = store::lock_login_challenge(&mut *tx, &hash, CHALLENGE_ATTEMPTS, now)
+        .await?
+        .ok_or_else(expired)?;
+    let row = store::user_by_id(&mut *tx, user_id)
+        .await?
+        .ok_or_else(expired)?;
+    if row.disabled_at.is_some() {
+        return Err(ApiError::Forbidden {
+            code: "account_disabled",
+            message: "this account is disabled".into(),
+        });
+    }
+    if let Some(until) = row.locked_until
+        && until > now
+    {
+        let left = u64::try_from((until - now).whole_seconds()).unwrap_or(1);
+        return Err(ApiError::TooManyAttempts {
+            retry_after: left.max(1),
+        });
+    }
+    let Some(method) = second_factor(&mut tx, &state, &row, &req.code, now).await? else {
+        store::fail_login_challenge(&mut *tx, &hash).await?;
+        let failures =
+            store::record_failed_login(&mut *tx, row.id, LOCK_AFTER, now + LOCK_FOR).await?;
+        tx.commit().await?;
+        tracing::info!(user_id = %row.id, failures, "a second factor was wrong");
+        return Err(invalid_code());
+    };
+    store::delete_login_challenge(&mut *tx, &hash).await?;
+    store::reset_failed_logins(&mut *tx, row.id).await?;
+    tx.commit().await?;
+    start_login(&state, &ctx, &headers, &row, method, now).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordRequest {
+    password: String,
+}
+
+async fn confirm_password(row: &UserRow, password: String) -> Result<(), ApiError> {
+    if accounts::verify_password(row.password_hash.clone(), password).await {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden {
+            code: "wrong_password",
+            message: "the password is wrong".into(),
+        })
+    }
+}
+
+async fn current_user(state: &AppState, user: &User) -> Result<UserRow, ApiError> {
+    store::user_by_id(&state.db, user.id)
+        .await?
+        .ok_or(ApiError::NotLoggedIn)
+}
+
+fn already_on() -> ApiError {
+    ApiError::conflict("two_factor_enabled", "two-factor login is already on")
+}
+
+/// Starts setting up an authenticator: a new secret, shown once, to confirm with a code.
+async fn two_factor_setup(
+    State(state): State<AppState>,
+    user: User,
+    body: Result<Json<PasswordRequest>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Json(req) = body.map_err(bad_body)?;
+    let key = secret_key(&state)?;
+    let row = current_user(&state, &user).await?;
+    if row.totp_enabled_at.is_some() {
+        return Err(already_on());
+    }
+    confirm_password(&row, req.password).await?;
+    let secret = totp::new_secret();
+    let sealed = key
+        .seal(&totp_context(user.id), &secret)
+        .map_err(|e| anyhow::anyhow!("sealing a TOTP secret: {e}"))?;
+    store::set_totp_pending(&state.db, user.id, &sealed).await?;
+    Ok(Json(json!({
+        "secret": secret,
+        "otpauth_uri": totp::otpauth_uri(&state.config.app.name, &user.email, &secret),
+        "digits": totp::DIGITS,
+        "period": totp::STEP_SECS,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeRequest {
+    code: String,
+}
+
+/// Turns two-factor login on with a code from the authenticator being set up. Answers the
+/// recovery codes, once; every other login of the account ends.
+async fn two_factor_enable(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    user: User,
+    body: Result<Json<CodeRequest>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Json(req) = body.map_err(bad_body)?;
+    let key = secret_key(&state)?;
+    let row = current_user(&state, &user).await?;
+    if row.totp_enabled_at.is_some() {
+        return Err(already_on());
+    }
+    let no_setup = || {
+        ApiError::conflict(
+            "no_setup",
+            "nothing is being set up: start with POST /app/v1/two-factor/setup",
+        )
+    };
+    let pending = row.totp_pending_sealed.ok_or_else(no_setup)?;
+    let secret = key
+        .open(&totp_context(user.id), &pending)
+        .map_err(|e| anyhow::anyhow!("opening a pending TOTP secret: {e}"))?;
+    let now = OffsetDateTime::now_utc();
+    let step = totp::matching_step(&secret, &req.code, now, None).ok_or_else(invalid_code)?;
+    let codes = totp::new_recovery_codes();
+    let hashes: Vec<Vec<u8>> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
+
+    let mut tx = state.db.begin().await?;
+    if !store::enable_totp(&mut *tx, user.id, &pending, step, now).await? {
+        return Err(no_setup());
+    }
+    store::replace_recovery_codes(&mut tx, user.id, &hashes, now).await?;
+    let ended = store::delete_user_sessions(&mut *tx, user.id, Some(user.session_id)).await?;
+    let id = user.id.to_string();
+    Audit {
+        actor: &user.actor(),
+        ctx: &ctx,
+        at: now,
+    }
+    .write(
+        &mut tx,
+        None,
+        "user.two_factor_enabled",
+        Some(("user", &id)),
+        json!({ "other_logins_ended": ended }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "recovery_codes": codes })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmRequest {
+    password: String,
+    code: String,
+}
+
+/// Checks the password and a second factor of a person with two-factor login on, in `tx`.
+async fn confirm_both(
+    tx: &mut PgConnection,
+    state: &AppState,
+    user: &User,
+    req: ConfirmRequest,
+    now: OffsetDateTime,
+) -> Result<&'static str, ApiError> {
+    let row = store::user_by_id(&mut *tx, user.id)
+        .await?
+        .ok_or(ApiError::NotLoggedIn)?;
+    if row.totp_enabled_at.is_none() {
+        return Err(ApiError::conflict(
+            "two_factor_disabled",
+            "two-factor login is off",
+        ));
+    }
+    confirm_password(&row, req.password).await?;
+    second_factor(tx, state, &row, &req.code, now)
+        .await?
+        .ok_or_else(invalid_code)
+}
+
+/// Turns two-factor login off: the password and a code (or a recovery code).
+async fn two_factor_disable(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    user: User,
+    body: Result<Json<ConfirmRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(req) = body.map_err(bad_body)?;
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    let method = confirm_both(&mut tx, &state, &user, req, now).await?;
+    store::disable_totp(&mut tx, user.id).await?;
+    let id = user.id.to_string();
+    Audit {
+        actor: &user.actor(),
+        ctx: &ctx,
+        at: now,
+    }
+    .write(
+        &mut tx,
+        None,
+        "user.two_factor_disabled",
+        Some(("user", &id)),
+        json!({ "with": method }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// New recovery codes in place of the old ones: the password and a code.
+async fn two_factor_recovery_codes(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    user: User,
+    body: Result<Json<ConfirmRequest>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Json(req) = body.map_err(bad_body)?;
+    let now = OffsetDateTime::now_utc();
+    let mut tx = state.db.begin().await?;
+    let method = confirm_both(&mut tx, &state, &user, req, now).await?;
+    let codes = totp::new_recovery_codes();
+    let hashes: Vec<Vec<u8>> = codes.iter().map(|c| totp::hash_recovery_code(c)).collect();
+    store::replace_recovery_codes(&mut tx, user.id, &hashes, now).await?;
+    let id = user.id.to_string();
+    Audit {
+        actor: &user.actor(),
+        ctx: &ctx,
+        at: now,
+    }
+    .write(
+        &mut tx,
+        None,
+        "user.recovery_codes",
+        Some(("user", &id)),
+        json!({ "with": method }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "recovery_codes": codes })))
 }
 
 fn logged_out(state: &AppState) -> Response {
@@ -790,9 +1149,15 @@ async fn me(
         .into_iter()
         .map(WorkspaceView::from)
         .collect();
+    let recovery_codes_left = if user.two_factor_enabled {
+        Some(store::unused_recovery_codes(&state.db, user.id).await?)
+    } else {
+        None
+    };
     Ok(Json(json!({
         "user": UserView::from(&user),
         "csrf_token": user.csrf_token,
+        "recovery_codes_left": recovery_codes_left,
         "workspaces": workspaces,
     })))
 }

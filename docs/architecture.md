@@ -39,7 +39,9 @@ are in the database. Only the request-rate buckets are per instance.
 | `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint. |
 | `audit_log` | Who did what: actor, action, target, detail, address, request id. Append-only. |
 
-| `users` | People with a dashboard login: e-mail (unique, lower case), when it was verified, Argon2id password hash, failed logins in a row and lock, disabled flag. |
+| `users` | People with a dashboard login: e-mail (unique, lower case), when it was verified, Argon2id password hash, failed logins in a row and lock, disabled flag; the TOTP secret (sealed under `MSGPROXY_SECRET_KEY`), when it was turned on, one being set up, and the last step used. |
+| `recovery_codes` | Single-use codes for two-factor login, by SHA-256. |
+| `login_challenges` | Logins whose password was right, waiting for the second factor: token by SHA-256, expiry, attempts. |
 | `user_sessions` | Logins: SHA-256 of the cookie's token, the CSRF token, expiry, last use, address and user agent. |
 | `email_tokens` | Single-use links sent by e-mail (verify the address, reset the password), by SHA-256, with the address they were sent to. |
 | `memberships` | `(tenant, user) → role` (`owner`, `admin`, `developer`, `viewer`); one owner per tenant. |

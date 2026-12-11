@@ -93,6 +93,24 @@ minute of the last one.
 A person who has not verified their address can log in, see `email_verified: false`, and ask
 for a new link; owning or joining a workspace waits for the verification.
 
+With [two-factor login](#two-factor-login) on, the right password does not log in yet. The
+answer is `200` without a cookie:
+
+```json
+{"two_factor_required": true, "challenge": "mpc_…", "expires_in": 300}
+```
+
+### `POST /app/v1/login/two-factor`
+
+```json
+{"challenge": "mpc_…", "code": "492039"}
+```
+
+The second step: the challenge and the authenticator's code, or one of the recovery codes.
+`200` with the cookie, as a login. A challenge lasts 5 minutes and allows 5 codes, then
+`422 invalid_challenge` (log in again); a wrong code is `422 invalid_code` and counts as a failed
+login towards the account's lock.
+
 ### `POST /app/v1/logout`, `POST /app/v1/logout/everywhere`
 
 Ends this login, or every login of the account. `204`, and the cookie is removed.
@@ -125,6 +143,27 @@ account end, this one stays. `403 wrong_password`.
 
 `GET`: the person, the login's `csrf_token` and their workspaces (as below). `PATCH {"name":
 "Ana B."}` changes the name.
+
+## Two-factor login
+
+An authenticator app (Google Authenticator, 1Password, Authy, …) as a second factor: TOTP, RFC
+6238, with SHA-1, 6 digits and 30-second steps. A code is accepted for its step and one step
+either side, and never twice. The server needs `secret_key` (or `MSGPROXY_SECRET_KEY`): the
+secret is sealed with it. Without one, these routes answer `503 two_factor_unavailable`.
+
+| | |
+|---|---|
+| `POST /app/v1/two-factor/setup` | `{"password": "…"}`. `200 {"secret": "JBSW…", "otpauth_uri": "otpauth://totp/…", "digits": 6, "period": 30}`: show the URI as a QR code (and the secret for typing). Nothing changes for logins until it is confirmed; a new setup replaces an unconfirmed one. `409 two_factor_enabled` when it is already on. |
+| `POST /app/v1/two-factor/enable` | `{"code": "…"}`, from the app just set up. `200 {"recovery_codes": ["abcde-fghij", …]}`: ten codes, shown **this once**, each usable once instead of a code. Every other login of the account ends. `422 invalid_code`; `409 no_setup`. |
+| `POST /app/v1/two-factor/recovery-codes` | `{"password": "…", "code": "…"}` (a code or a recovery code). Ten new recovery codes; the old ones stop working. |
+| `POST /app/v1/two-factor/disable` | `{"password": "…", "code": "…"}`. `204`. The secret and the recovery codes are deleted. `409 two_factor_disabled`. |
+
+`GET /app/v1/me` shows `user.two_factor_enabled`, and `recovery_codes_left` while it is on.
+A password reset does **not** turn it off: whoever reads the mailbox still needs the
+authenticator. A person who has lost both the authenticator and the recovery codes needs the
+operator.
+
+These routes need a login and are limited per address like the login itself.
 
 ## Workspaces
 
@@ -185,7 +224,8 @@ accepts.
 ## Audit log
 
 Every change is recorded with the actor type `user` (the user's id and address): `user.signup`,
-`user.login`, `user.email_verified`, `user.password_reset`, `user.password_changed`,
+`user.login` (with `"with"`: `password`, `totp` or `recovery_code`), `user.two_factor_enabled`,
+`user.two_factor_disabled`, `user.recovery_codes`, `user.email_verified`, `user.password_reset`, `user.password_changed`,
 `user.logout_everywhere`, `workspace.create`, `workspace.update`, `workspace.transfer`,
 `member.role`, `member.remove`, `member.leave`, `invitation.create`, `invitation.revoke`,
 `invitation.accept`. Those about a workspace appear in its `GET /v1/audit-logs`.

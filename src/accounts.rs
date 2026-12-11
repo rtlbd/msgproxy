@@ -39,6 +39,8 @@ pub const CSRF_HEADER: HeaderName = HeaderName::from_static("x-csrf-token");
 pub const SESSION_TOKEN_PREFIX: &str = "mps_";
 pub const EMAIL_TOKEN_PREFIX: &str = "mpt_";
 pub const INVITATION_TOKEN_PREFIX: &str = "mpi_";
+/// A login waiting for its second factor.
+pub const CHALLENGE_TOKEN_PREFIX: &str = "mpc_";
 const TOKEN_BYTES: usize = 32;
 
 pub const MIN_PASSWORD_CHARS: usize = 10;
@@ -258,6 +260,7 @@ pub struct User {
     pub email: String,
     pub name: String,
     pub email_verified: bool,
+    pub two_factor_enabled: bool,
     pub session_id: Uuid,
     pub csrf_token: String,
 }
@@ -353,6 +356,7 @@ pub async fn authenticate(
         email: row.email,
         name: row.name,
         email_verified: row.email_verified_at.is_some(),
+        two_factor_enabled: row.totp_enabled_at.is_some(),
         session_id: row.session_id,
         csrf_token: row.csrf_token,
     });

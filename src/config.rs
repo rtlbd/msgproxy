@@ -401,6 +401,8 @@ impl fmt::Debug for MetricsConfig {
 pub struct AppConfig {
     /// `/app/v1` exists only when true.
     pub enabled: bool,
+    /// The service's name as people see it: in authenticator apps, for one.
+    pub name: String,
     /// Where people open the dashboard, e.g. `https://app.example.com` (no path): the links in
     /// e-mails point there, and a browser request from any other origin is refused.
     pub url: Option<String>,
@@ -423,6 +425,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            name: "msgproxy".to_owned(),
             url: None,
             signup: true,
             workspace_plan: "default".to_owned(),
@@ -828,6 +831,12 @@ impl Config {
             }
             Some(_) => {}
         }
+        if a.name.trim().is_empty()
+            || a.name.chars().count() > 64
+            || a.name.chars().any(|c| c.is_control() || c == ':')
+        {
+            return Err("app.name must be 1 to 64 characters, without ':'".into());
+        }
         if !is_slug(&a.workspace_plan) {
             return Err("app.workspace_plan must be the name of a plan".into());
         }
@@ -1032,6 +1041,11 @@ mod tests {
         assert!(err.contains("smtp://"), "{err}");
         let err = with(&format!("{app}session_days = 0\n{from}log_only = true\n")).unwrap_err();
         assert!(err.contains("session_days"), "{err}");
+        let err = with(&format!(
+            "{app}name = \"Acme: SMS\"\n{from}log_only = true\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("app.name"), "{err}");
     }
 
     #[test]

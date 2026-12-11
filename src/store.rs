@@ -3000,12 +3000,17 @@ pub struct UserRow {
     pub locked_until: Option<OffsetDateTime>,
     pub disabled_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
+    pub totp_secret_sealed: Option<Vec<u8>>,
+    pub totp_enabled_at: Option<OffsetDateTime>,
+    pub totp_pending_sealed: Option<Vec<u8>>,
+    pub totp_last_step: Option<i64>,
 }
 
 macro_rules! user_columns {
     () => {
         "id, email, email_verified_at, password_hash, name, failed_logins, locked_until, \
-         disabled_at, created_at"
+         disabled_at, created_at, totp_secret_sealed, totp_enabled_at, totp_pending_sealed, \
+         totp_last_step"
     };
 }
 
@@ -3176,6 +3181,7 @@ pub struct SessionAuthRow {
     pub email: String,
     pub name: String,
     pub email_verified_at: Option<OffsetDateTime>,
+    pub totp_enabled_at: Option<OffsetDateTime>,
 }
 
 /// The login of a cookie: not expired, and its person not disabled.
@@ -3186,7 +3192,7 @@ pub async fn authenticate_user_session(
 ) -> sqlx::Result<Option<SessionAuthRow>> {
     sqlx::query_as(
         "SELECT s.id AS session_id, s.csrf_token, s.last_seen_at, u.id AS user_id, u.email, \
-                u.name, u.email_verified_at \
+                u.name, u.email_verified_at, u.totp_enabled_at \
          FROM user_sessions s JOIN users u ON u.id = s.user_id \
          WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.disabled_at IS NULL",
     )
@@ -3231,6 +3237,191 @@ pub async fn delete_user_sessions(
             .await?
             .rows_affected(),
     )
+}
+
+// ---- accounts: two-factor login ---------------------------------------------------------------
+
+/// Keeps a secret being set up, replacing one that was not confirmed.
+pub async fn set_totp_pending(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    sealed: &[u8],
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE users SET totp_pending_sealed = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(sealed)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Turns the pending secret on, with `step` as the last step used. `false` when there was
+/// none pending any more (another request confirmed or replaced it).
+pub async fn enable_totp(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    pending: &[u8],
+    step: i64,
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE users SET totp_secret_sealed = totp_pending_sealed, totp_pending_sealed = NULL, \
+             totp_enabled_at = $4, totp_last_step = $3 \
+         WHERE id = $1 AND totp_pending_sealed = $2 AND totp_enabled_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(pending)
+    .bind(step)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Turns the second factor off and forgets its secret and recovery codes.
+pub async fn disable_totp(db: &mut PgConnection, user_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE users SET totp_secret_sealed = NULL, totp_enabled_at = NULL, \
+             totp_pending_sealed = NULL, totp_last_step = NULL \
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("DELETE FROM recovery_codes WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}
+
+/// Takes `step` as used, if no later or equal step was. `false`: the code was already used
+/// (by this request's twin, perhaps, on another instance).
+pub async fn claim_totp_step(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    step: i64,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE users SET totp_last_step = $2 \
+         WHERE id = $1 AND totp_enabled_at IS NOT NULL \
+           AND (totp_last_step IS NULL OR totp_last_step < $2)",
+    )
+    .bind(user_id)
+    .bind(step)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Replaces the user's recovery codes with these.
+pub async fn replace_recovery_codes(
+    db: &mut PgConnection,
+    user_id: Uuid,
+    hashes: &[Vec<u8>],
+    now: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM recovery_codes WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *db)
+        .await?;
+    for hash in hashes {
+        sqlx::query(
+            "INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES ($1, $2, $3)",
+        )
+        .bind(user_id)
+        .bind(hash)
+        .bind(now)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Uses a recovery code. `false` when it is not one of the user's unused codes.
+pub async fn use_recovery_code(
+    db: impl PgExecutor<'_>,
+    user_id: Uuid,
+    hash: &[u8],
+    now: OffsetDateTime,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE recovery_codes SET used_at = $3 \
+         WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(hash)
+    .bind(now)
+    .execute(db)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+pub async fn unused_recovery_codes(db: impl PgExecutor<'_>, user_id: Uuid) -> sqlx::Result<i64> {
+    sqlx::query_scalar("SELECT count(*) FROM recovery_codes WHERE user_id = $1 AND used_at IS NULL")
+        .bind(user_id)
+        .fetch_one(db)
+        .await
+}
+
+pub async fn insert_login_challenge(
+    db: impl PgExecutor<'_>,
+    token_hash: &[u8],
+    user_id: Uuid,
+    now: OffsetDateTime,
+    expires_at: OffsetDateTime,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO login_challenges (token_hash, user_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(token_hash)
+    .bind(user_id)
+    .bind(now)
+    .bind(expires_at)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The user of a login challenge that is unexpired and has attempts left; locked.
+pub async fn lock_login_challenge(
+    db: impl PgExecutor<'_>,
+    token_hash: &[u8],
+    max_attempts: i32,
+    now: OffsetDateTime,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM login_challenges \
+         WHERE token_hash = $1 AND expires_at > $2 AND attempts < $3 FOR UPDATE",
+    )
+    .bind(token_hash)
+    .bind(now)
+    .bind(max_attempts)
+    .fetch_optional(db)
+    .await
+}
+
+pub async fn fail_login_challenge(db: impl PgExecutor<'_>, token_hash: &[u8]) -> sqlx::Result<()> {
+    sqlx::query("UPDATE login_challenges SET attempts = attempts + 1 WHERE token_hash = $1")
+        .bind(token_hash)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_login_challenge(
+    db: impl PgExecutor<'_>,
+    token_hash: &[u8],
+) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM login_challenges WHERE token_hash = $1")
+        .bind(token_hash)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 // ---- accounts: tokens sent by e-mail -----------------------------------------------------------
@@ -3750,6 +3941,11 @@ pub async fn purge_accounts(
         .execute(db)
         .await?
         .rows_affected();
+    let challenges = sqlx::query("DELETE FROM login_challenges WHERE expires_at <= $1")
+        .bind(now)
+        .execute(db)
+        .await?
+        .rows_affected();
     let tokens = sqlx::query("DELETE FROM email_tokens WHERE expires_at <= $1")
         .bind(tokens_before)
         .execute(db)
@@ -3761,7 +3957,7 @@ pub async fn purge_accounts(
             .execute(db)
             .await?
             .rows_affected();
-    Ok(sessions + tokens + emails)
+    Ok(sessions + challenges + tokens + emails)
 }
 
 // ---- audit log --------------------------------------------------------------------------------

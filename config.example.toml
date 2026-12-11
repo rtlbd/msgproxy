@@ -103,6 +103,7 @@ per_poll = 5
 # [email] is required too. docs/app-api.md, docs/operations.md "The dashboard".
 # [app]
 # enabled = true
+# name = "msgproxy"                      # the name people see, e.g. in authenticator apps
 # url = "https://app.example.com"        # where people open the dashboard (no path)
 # signup = true
 # workspace_plan = "default"             # the plan of new workspaces; it must exist
@@ -110,6 +111,8 @@ per_poll = 5
 # session_days = 30
 # cookie_secure = true                   # false only for local development over HTTP
 # attempts_per_minute = 20               # per client address: sign-up, login, password reset
+#
+# Two-factor login needs secret_key (MSGPROXY_SECRET_KEY), above.
 #
 # [email]
 # from = "msgproxy <no-reply@example.com>"
