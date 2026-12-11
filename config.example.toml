@@ -105,6 +105,7 @@ per_poll = 5
 # enabled = true
 # name = "msgproxy"                      # the name people see, e.g. in authenticator apps
 # url = "https://app.example.com"        # where people open the dashboard (no path)
+#                                        # (web/'s dev server: "http://localhost:5173")
 # signup = true
 # workspace_plan = "default"             # the plan of new workspaces; it must exist
 # max_owned_workspaces = 3

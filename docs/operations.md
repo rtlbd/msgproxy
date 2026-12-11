@@ -538,6 +538,58 @@ from = "msgproxy <no-reply@example.com>"
 A workspace is a tenant: it shows in `tenant list`, and the CLI manages its plan, keys and
 sessions as before.
 
+### The App (web/)
+
+The dashboard's pages are a single-page application in `web/` (TypeScript, React, Vite,
+Tailwind CSS, TanStack Query): sign-up, verification, login with two-factor, password reset,
+account settings, workspaces, members and invitations. It is built to static files; there is no
+Node server in production. It needs nothing but `/app/v1` on the same origin.
+
+**Develop.** Node 22 or later:
+
+```bash
+# msgproxy with the dashboard on, for local use over HTTP (dev.toml):
+#   [app]  enabled = true, url = "http://localhost:5173", cookie_secure = false
+#   [email] log_only = true            (the links are in the log at debug level)
+#   secret_key = "…"                   (openssl rand -hex 32; for two-factor login)
+cargo run -- --config dev.toml serve
+
+cd web
+npm ci
+npm run dev        # http://localhost:5173, sends /app/v1 to msgproxy on 127.0.0.1:8080
+```
+
+`MSGPROXY_URL` points the dev server elsewhere. `app.url` must be the address the browser
+opens (`http://localhost:5173`): msgproxy refuses changes from any other origin. With
+`email.log_only`, run msgproxy with `RUST_LOG=info,msgproxy=debug` to see the e-mails' links.
+
+**Check**, as CI does (the `web` job):
+
+```bash
+npm ci && npm run licenses && npm run typecheck && npm run lint && npm test && npm run build
+```
+
+`npm test` runs the unit and component tests (Vitest, jsdom); they fake `/app/v1` and need no
+server. One of them fails when [app-api.md](app-api.md) documents an error code the App has no
+message for. `npm run licenses` is the npm side of `deny.toml`: what the built App contains must
+be permissive (the fonts are OFL-1.1); build tools may also be MPL-2.0 (lightningcss, which Vite
+needs) since none of them reach `dist/`.
+
+**Deploy.** `npm run build` writes `web/dist`. Serve it with the API on one origin:
+[`nginx/app.conf`](../nginx/app.conf) serves the files on the App's host, sends `/app/v1/` to
+msgproxy, answers every other path with `index.html` (the e-mailed links are
+`/verify-email#token=…`, `/reset-password#token=…` and `/invitation#token=…`), caches the hashed
+files in `/assets/` for good and `index.html` never, and sets a strict Content-Security-Policy.
+With Compose:
+
+1. Set the App's host in `nginx/app.conf` (`server_name`), and `[app] url` in `config.toml` to
+   `https://` that host. The certificate in `./certs` must cover it.
+2. `cd web && npm ci && npm run build`
+3. Uncomment the two App lines of the `nginx` service in `compose.prod.yaml` and
+   `docker compose -f compose.prod.yaml up -d`.
+
+A new build of the App is a new `web/dist`; nginx serves it at once, without a restart.
+
 ## Metrics
 
 Set a token and point Prometheus at `/metrics`:

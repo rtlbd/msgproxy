@@ -39,7 +39,9 @@ Status: milestones 1 to 3 and 5 of [the plan](docs/plan.md).
 | Accountability | Audit log of API, CLI and system actions |
 | Providers | wa-gateway (linked devices) and Meta's official Cloud API (templates), chosen by pool |
 
-The SaaS layer (signup, billing, dashboard) comes next.
+The SaaS layer is under way: accounts, workspaces and their members, with the App's pages in
+[`web/`](web) ([docs/dashboard.md](docs/dashboard.md)); billing and the rest of the dashboard
+come next.
 
 ## Run it with Docker
 

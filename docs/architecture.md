@@ -746,3 +746,8 @@ the node's `webhook_secret`:
   [Tenant webhooks](#tenant-webhooks)).
 - A tenant only ever reads its own messages, sessions, events and audit records: every query
   for a client filters by the tenant of its API key.
+- The dashboard's App (`web/`) is static files on the same origin as `/app/v1`: it holds no
+  secret, keeps the login only in the `HttpOnly` cookie (never in storage), sends the login's
+  `X-CSRF-Token` with every change, reads e-mailed tokens from the URL fragment and removes them
+  from the address bar at once. nginx serves it with a Content-Security-Policy that allows
+  nothing from other origins ([operations.md](operations.md#the-app-web)).

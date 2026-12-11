@@ -1,7 +1,8 @@
 # msgproxy accounts API (`/app/v1`)
 
 The API the dashboard is built on ([dashboard.md](dashboard.md)): people sign up, log in, and
-create and share workspaces. A **workspace** is a tenant: the same row the CLI calls a tenant,
+create and share workspaces. The App in [`web/`](../web) is its front end
+([operations.md](operations.md#the-app-web)). A **workspace** is a tenant: the same row the CLI calls a tenant,
 with the same plan, keys and messages.
 
 Programs keep using [`/v1`](api.md) with API keys. `/app/v1` is for people in a browser and
@@ -205,7 +206,7 @@ A workspace the caller is not a member of answers `404`, whether it exists or no
 | `GET /app/v1/workspaces/{id}/members` | `{"members": [{"user_id", "email", "name", "role", "joined_at"}]}` |
 | `PATCH /app/v1/workspaces/{id}/members/{user_id}` | `{"role": "admin" \| "developer" \| "viewer"}`. Admin. The owner's role is changed only by a transfer (`403 owner`). `204`. |
 | `DELETE /app/v1/workspaces/{id}/members/{user_id}` | Removes a member (admin), or leaves (your own id, any role). The owner can do neither (`403 owner`): transfer first. `204`. |
-| `POST /app/v1/workspaces/{id}/owner` | `{"user_id": "…"}`: makes another member the owner. Owner only. The previous owner becomes an admin. `204`. |
+| `POST /app/v1/workspaces/{id}/owner` | `{"user_id": "…"}`: makes another member the owner. Owner only. The previous owner becomes an admin. `204`. Your own id: `422 invalid_member`. |
 
 A role below the one needed answers `403 role`.
 

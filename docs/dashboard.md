@@ -5,8 +5,9 @@ into a self-service product. A customer signs up, links a WhatsApp number, gets 
 pays, without the operator doing anything. The operator runs the whole service from a console
 instead of `docker compose exec … msgproxy …`.
 
-Status: phase 1's backend is built: accounts, logins with optional two-factor login,
-workspaces, members and invitations ([app-api.md](app-api.md)). The App's pages come next. Decisions still
+Status: phase 1 is built: accounts, logins with optional two-factor login, workspaces, members
+and invitations ([app-api.md](app-api.md)), and the App's pages for all of it in `web/`
+([operations.md](operations.md#the-app-web)). Phases 2 and 3 come next. Decisions still
 open are listed [at the end](#open-decisions).
 
 ## Two applications, one backend
@@ -236,9 +237,11 @@ with retries, like tenant webhooks.
 
 | | |
 |---|---|
-| Stack | TypeScript, React, Vite; a component library such as shadcn/ui on Tailwind; TanStack Query for the API |
-| Build | Static files, served by the existing nginx; no Node server in production |
-| Where it lives | `web/` in this repository (`web/app`, `web/console`, shared `web/ui`), built and checked in CI next to the Rust checks |
+| Stack | TypeScript, React, Vite, React Router; Tailwind CSS with the App's own small components (`web/src/ui`), no component library; TanStack Query for the API |
+| Build | Static files, served by the existing nginx ([`nginx/app.conf`](../nginx/app.conf)); no Node server in production |
+| Where it lives | `web/` in this repository, one package: `web/src/app` (the App), `web/src/ui` (shared components), `web/src/api` (the `/app/v1` client); the Console becomes a second entry of the same build. Built and checked in CI (`web` job) next to the Rust checks |
+| Look | Bottle green and paddy-field grey-green, jute yellow for focus and the one thing that matters on a page, brick for what breaks; Bricolage Grotesque for headings, Hind Siliguri for text (it has Bangla, for when the UI is translated). The sign-in pages show a message's statuses, `queued` to `read`. |
+| Accessibility | Every control reachable by keyboard with a visible focus ring; errors announced (`role="alert"`) and tied to their field; animations off with `prefers-reduced-motion`; works from 320 px wide |
 | Live data | Polling every few seconds where it matters (QR linking, a number's status, the overview); server-sent events later if polling proves too heavy |
 | Responsive | Works on a phone, since many customers will open it there |
 
@@ -246,7 +249,7 @@ with retries, like tenant webhooks.
 
 | Phase | Delivers | Depends on |
 |---|---|---|
-| **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell. **Built:** everything but the shell ([app-api.md](app-api.md)). | An SMTP provider |
+| **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell. **Built** ([app-api.md](app-api.md), `web/`). | An SMTP provider |
 | **2. App core** | Overview, numbers with QR linking, messages log and detail, test send, API keys, webhooks and replay, usage, audit | Phase 1 |
 | **3. Console** | Every CLI action as a page, overview, view as tenant | Phase 1 |
 | **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page | Phase 2; merchant accounts |
