@@ -1,0 +1,71 @@
+import { useState } from "react";
+import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
+import { Link, Outlet, RouterProvider, createBrowserRouter, type RouteObject } from "react-router";
+import { AuthLayout } from "./AuthLayout";
+import { RequireLogin } from "./Shell";
+import { AccountPage } from "./pages/account";
+import {
+  ForgotPasswordPage,
+  LoginPage,
+  ResetPasswordPage,
+  SignupPage,
+  VerifyEmailPage,
+} from "./pages/auth";
+import { InvitationPage } from "./pages/invitation";
+import {
+  HomePage,
+  InvitationsPage,
+  MembersPage,
+  NewWorkspacePage,
+  WorkspacePage,
+} from "./pages/workspaces";
+
+function NotFound() {
+  return (
+    <AuthLayout title="Page not found">
+      <p>
+        There is nothing at this address.{" "}
+        <Link className="font-semibold text-bottle underline underline-offset-4" to="/">
+          Go to the dashboard
+        </Link>
+      </p>
+    </AuthLayout>
+  );
+}
+
+// The paths of the e-mailed links are fixed by msgproxy: /verify-email, /reset-password and
+// /invitation, each with #token=… (docs/app-api.md).
+export const routes: RouteObject[] = [
+  {
+    element: <Outlet />,
+    children: [
+      { path: "/signup", element: <SignupPage /> },
+      { path: "/login", element: <LoginPage /> },
+      { path: "/verify-email", element: <VerifyEmailPage /> },
+      { path: "/forgot-password", element: <ForgotPasswordPage /> },
+      { path: "/reset-password", element: <ResetPasswordPage /> },
+      { path: "/invitation", element: <InvitationPage /> },
+      {
+        element: <RequireLogin />,
+        children: [
+          { path: "/", element: <HomePage /> },
+          { path: "/account", element: <AccountPage /> },
+          { path: "/workspaces/new", element: <NewWorkspacePage /> },
+          { path: "/w/:workspaceId", element: <WorkspacePage /> },
+          { path: "/w/:workspaceId/members", element: <MembersPage /> },
+          { path: "/w/:workspaceId/invitations", element: <InvitationsPage /> },
+        ],
+      },
+      { path: "*", element: <NotFound /> },
+    ],
+  },
+];
+
+export function App({ queryClient }: { queryClient: QueryClient }) {
+  const [router] = useState(() => createBrowserRouter(routes));
+  return (
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  );
+}

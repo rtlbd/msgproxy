@@ -1,0 +1,90 @@
+@import "tailwindcss";
+@import "@fontsource-variable/bricolage-grotesque/wght.css";
+@import "@fontsource/hind-siliguri/400.css";
+@import "@fontsource/hind-siliguri/500.css";
+@import "@fontsource/hind-siliguri/600.css";
+
+/* msgproxy's App. Colours of the delta's paddy fields and jute, not of any messenger's brand:
+   bottle green carries structure, jute marks the one thing in focus, brick is for what breaks. */
+@theme {
+  --color-paddy: #e6ece2;      /* page */
+  --color-leaf: #f7f9f4;       /* surfaces */
+  --color-line: #c7d2c1;       /* rules and borders */
+  --color-bottle: #0f3b2c;     /* structure, primary actions */
+  --color-bottle-2: #1a5a43;   /* hover on bottle */
+  --color-ink: #1f2e27;        /* text */
+  --color-moss: #56685e;       /* secondary text */
+  --color-jute: #d6a419;       /* focus, the active item, the read tick */
+  --color-jute-soft: #f6e7b8;
+  --color-brick: #a8321f;      /* errors, destructive actions */
+  --color-brick-soft: #f6ddd5;
+  --color-sky: #2d6a8e;        /* information */
+
+  --font-display: "Bricolage Grotesque Variable", "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
+  --radius-field: 6px;
+  --radius-panel: 14px;
+}
+
+@layer base {
+  html {
+    background: var(--color-paddy);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    min-height: 100dvh;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    color: var(--color-bottle);
+    line-height: 1.15;
+    letter-spacing: -0.01em;
+  }
+  /* Keyboard focus is always visible: a jute ring with a bottle edge, legible on both. */
+  :focus-visible {
+    outline: 3px solid var(--color-jute);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  ::selection {
+    background: var(--color-jute-soft);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0s !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The route on the sign-in pages: a message travelling its statuses, once. */
+@keyframes travel {
+  from {
+    offset-distance: 0%;
+  }
+  to {
+    offset-distance: 100%;
+  }
+}
+@keyframes arrive {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}

@@ -1,0 +1,293 @@
+// The frame of the logged-in pages: the workspace switcher and its pages on bottle green, the
+// page on paddy. On a phone the rail becomes a drawer behind a menu button.
+
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate, useParams } from "react-router";
+import { api } from "../api/client";
+import { errorMessage } from "../api/errors";
+import { keys, useMe } from "../api/queries";
+import type { Me, Workspace } from "../api/types";
+import { Mark } from "../ui/brand";
+import { Button, Notice, Spinner, cx } from "../ui";
+
+const LAST_WORKSPACE = "msgproxy.workspace";
+
+export function rememberWorkspace(id: string) {
+  try {
+    localStorage.setItem(LAST_WORKSPACE, id);
+  } catch {
+    // Not remembered: the first workspace opens next time.
+  }
+}
+
+export function lastWorkspace(workspaces: Workspace[]): Workspace | undefined {
+  let id: string | null = null;
+  try {
+    id = localStorage.getItem(LAST_WORKSPACE);
+  } catch {
+    id = null;
+  }
+  return workspaces.find((w) => w.id === id) ?? workspaces[0];
+}
+
+/** Renders its pages only for a logged-in person; everyone else goes to the login. */
+export function RequireLogin() {
+  const me = useMe();
+  const location = useLocation();
+  if (me.isPending) return <FullPageSpinner />;
+  if (me.isError) return <FullPageError error={me.error} retry={() => me.refetch()} />;
+  if (!me.data) {
+    const next = location.pathname + location.search;
+    return <Navigate to={`/login?next=${encodeURIComponent(next)}`} replace />;
+  }
+  return <Shell me={me.data} />;
+}
+
+function FullPageSpinner() {
+  return (
+    <div className="grid min-h-dvh place-items-center">
+      <Spinner label="Loading" />
+    </div>
+  );
+}
+
+function FullPageError({ error, retry }: { error: unknown; retry: () => void }) {
+  return (
+    <div className="grid min-h-dvh place-items-center p-6">
+      <div className="flex max-w-md flex-col gap-4">
+        <Notice tone="error">{errorMessage(error)}</Notice>
+        <Button variant="secondary" onClick={retry}>
+          Try again
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function Shell({ me }: { me: Me }) {
+  const [open, setOpen] = useState(false);
+  const location = useLocation();
+  // A page change closes the drawer on phones.
+  const [seenPath, setSeenPath] = useState(location.pathname);
+  if (seenPath !== location.pathname) {
+    setSeenPath(location.pathname);
+    setOpen(false);
+  }
+  return (
+    <div className="min-h-dvh lg:grid lg:grid-cols-[17rem_1fr]">
+      <a
+        href="#main"
+        className="sr-only z-50 rounded bg-jute px-3 py-2 font-semibold text-ink focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
+      >
+        Skip to the page
+      </a>
+      <div className="sticky top-0 z-30 flex items-center justify-between bg-bottle px-4 py-3 text-leaf lg:hidden">
+        <Link to="/" className="inline-flex items-center gap-2 rounded">
+          <Mark className="size-7" />
+          <span className="font-display text-lg font-bold">msgproxy</span>
+        </Link>
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls="rail"
+          onClick={() => setOpen(!open)}
+          className="min-h-11 rounded-field border border-leaf/30 px-3 font-semibold"
+        >
+          {open ? "Close" : "Menu"}
+        </button>
+      </div>
+      <Rail me={me} open={open} />
+      <main id="main" tabIndex={-1} className="min-w-0 px-5 py-8 sm:px-8 lg:px-12 lg:py-12">
+        {!me.user.email_verified && <VerifyBanner email={me.user.email} />}
+        <div className="max-w-[56rem]">
+          <Outlet />
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function VerifyBanner({ email }: { email: string }) {
+  const resend = useMutation({ mutationFn: () => api.resendVerification() });
+  return (
+    <div className="mb-8 max-w-[56rem] rounded-panel border border-jute/60 bg-jute-soft px-5 py-4">
+      <p className="font-semibold text-ink">Verify {email} to create or join a workspace.</p>
+      <p className="mt-1 text-[0.95rem] text-ink/80">
+        Open the link we e-mailed you.{" "}
+        {resend.isSuccess ? (
+          <span role="status">A new link is on its way.</span>
+        ) : (
+          <button
+            type="button"
+            className="font-semibold text-bottle underline underline-offset-4"
+            onClick={() => resend.mutate()}
+            disabled={resend.isPending}
+          >
+            Send a new link
+          </button>
+        )}
+      </p>
+      {resend.error && <p role="alert" className="mt-1 text-sm font-medium text-brick">{errorMessage(resend.error)}</p>}
+    </div>
+  );
+}
+
+function Rail({ me, open }: { me: Me; open: boolean }) {
+  const { workspaceId } = useParams();
+  // Outside a workspace's pages (the account, say), the last one opened stays in the rail.
+  const current = workspaceId
+    ? me.workspaces.find((w) => w.id === workspaceId)
+    : lastWorkspace(me.workspaces);
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const logout = useMutation({
+    mutationFn: () => api.logout(),
+    onSettled: () => {
+      qc.clear();
+      qc.setQueryData(keys.me, null);
+      navigate("/login", { replace: true });
+    },
+  });
+  return (
+    <nav
+      id="rail"
+      aria-label="Main"
+      className={cx(
+        "flex-col gap-6 bg-bottle px-4 py-5 text-leaf lg:sticky lg:top-0 lg:flex lg:h-dvh lg:py-7",
+        open ? "flex" : "hidden",
+      )}
+    >
+      <Link to="/" className="hidden items-center gap-2 self-start rounded px-2 lg:inline-flex">
+        <Mark />
+        <span className="font-display text-[1.35rem] font-bold tracking-tight">msgproxy</span>
+      </Link>
+      <WorkspaceSwitcher workspaces={me.workspaces} current={current} />
+      {current && (
+        <ul className="flex flex-col gap-0.5">
+          <RailLink to={`/w/${current.id}`} end>
+            Workspace
+          </RailLink>
+          <RailLink to={`/w/${current.id}/members`}>Members</RailLink>
+          <RailLink to={`/w/${current.id}/invitations`}>Invitations</RailLink>
+        </ul>
+      )}
+      <div className="mt-auto flex flex-col gap-1 border-t border-leaf/15 pt-4">
+        <NavLink
+          to="/account"
+          className={({ isActive }) =>
+            cx("rounded-field px-3 py-2 hover:bg-leaf/8", isActive && "bg-leaf/10")
+          }
+        >
+          <span className="block truncate font-semibold">{me.user.name || "Your account"}</span>
+          <span className="block truncate text-sm text-leaf/65">{me.user.email}</span>
+        </NavLink>
+        <button
+          type="button"
+          onClick={() => logout.mutate()}
+          className="min-h-10 rounded-field px-3 text-left text-[0.95rem] text-leaf/80 hover:bg-leaf/8 hover:text-leaf"
+        >
+          Log out
+        </button>
+      </div>
+    </nav>
+  );
+}
+
+function RailLink({ to, end, children }: { to: string; end?: boolean; children: ReactNode }) {
+  return (
+    <li>
+      <NavLink
+        to={to}
+        end={end}
+        className={({ isActive }) =>
+          cx(
+            "relative flex min-h-10 items-center rounded-field px-3 text-[0.98rem] hover:bg-leaf/8",
+            isActive
+              ? "bg-leaf/10 font-semibold text-leaf before:absolute before:top-2 before:bottom-2 before:left-0 before:w-1 before:rounded-full before:bg-jute"
+              : "text-leaf/80",
+          )
+        }
+      >
+        {children}
+      </NavLink>
+    </li>
+  );
+}
+
+function WorkspaceSwitcher({ workspaces, current }: { workspaces: Workspace[]; current?: Workspace }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  const listId = useId();
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        ref.current?.querySelector("button")?.focus();
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  return (
+    <div ref={ref} className="relative">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center justify-between gap-3 rounded-field border border-leaf/20 bg-leaf/6 px-3 py-2.5 text-left hover:bg-leaf/10"
+      >
+        <span className="min-w-0">
+          <span className="block text-[0.8rem] text-leaf/60">Workspace</span>
+          <span className="block truncate font-semibold">
+            {current ? current.display_name : workspaces.length ? "Choose a workspace" : "None yet"}
+          </span>
+        </span>
+        <svg viewBox="0 0 12 12" aria-hidden="true" className={cx("size-3 shrink-0 transition-transform", open && "rotate-180")}>
+          <path d="M2 4.5 L6 8 L10 4.5" fill="none" stroke="currentColor" strokeWidth="1.6" />
+        </svg>
+      </button>
+      {open && (
+        <div
+          id={listId}
+          className="absolute inset-x-0 top-full z-40 mt-2 overflow-hidden rounded-field border border-line bg-leaf text-ink shadow-[0_18px_40px_-18px_rgba(15,59,44,0.6)]"
+        >
+          <ul className="max-h-72 overflow-y-auto py-1">
+            {workspaces.map((w) => (
+              <li key={w.id}>
+                <Link
+                  to={`/w/${w.id}`}
+                  aria-current={w.id === current?.id ? "page" : undefined}
+                  onClick={() => setOpen(false)}
+                  className={cx(
+                    "flex items-center justify-between gap-3 px-3 py-2 hover:bg-paddy",
+                    w.id === current?.id && "bg-paddy font-semibold",
+                  )}
+                >
+                  <span className="min-w-0 truncate">{w.display_name}</span>
+                  <span className="shrink-0 text-sm text-moss capitalize">{w.role}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+          <Link
+            to="/workspaces/new"
+            onClick={() => setOpen(false)}
+            className="block border-t border-line px-3 py-2.5 font-semibold text-bottle hover:bg-paddy"
+          >
+            Create a workspace
+          </Link>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,118 @@
+// TanStack Query bindings of the client: one key per resource, and the invalidations each
+// change needs.
+
+import {
+  MutationCache,
+  QueryCache,
+  QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { api, isApiError } from "./client";
+import type { Me, Role } from "./types";
+
+export const keys = {
+  me: ["me"] as const,
+  workspace: (id: string) => ["workspace", id] as const,
+  members: (id: string) => ["workspace", id, "members"] as const,
+  invitations: (id: string) => ["workspace", id, "invitations"] as const,
+};
+
+export function makeQueryClient() {
+  // A login that ended elsewhere (log out everywhere, a password reset, expiry) shows up as
+  // not_logged_in on any request: forget the person, and the pages send them to the login.
+  const loggedOut = (error: unknown) => {
+    if (isApiError(error, "not_logged_in")) {
+      api.setCsrf(null);
+      client.setQueryData(keys.me, null);
+    }
+  };
+  const client: QueryClient = new QueryClient({
+    queryCache: new QueryCache({ onError: loggedOut }),
+    mutationCache: new MutationCache({ onError: loggedOut }),
+    defaultOptions: {
+      queries: {
+        staleTime: 15_000,
+        // An error answer is final; only failures to reach the server are worth retrying.
+        retry: (count, error) => count < 2 && isApiError(error) && error.status === 0,
+        refetchOnWindowFocus: true,
+      },
+      mutations: { retry: false },
+    },
+  });
+  return client;
+}
+
+/** The person, or `null` when nobody is logged in. */
+export function useMe() {
+  return useQuery<Me | null>({
+    queryKey: keys.me,
+    queryFn: async () => {
+      try {
+        return await api.me();
+      } catch (e) {
+        if (isApiError(e, "not_logged_in")) {
+          api.setCsrf(null);
+          return null;
+        }
+        throw e;
+      }
+    },
+  });
+}
+
+export function useWorkspace(id: string) {
+  return useQuery({ queryKey: keys.workspace(id), queryFn: () => api.workspace(id) });
+}
+
+export function useMembers(id: string) {
+  return useQuery({ queryKey: keys.members(id), queryFn: () => api.members(id) });
+}
+
+export function useInvitations(id: string, enabled: boolean) {
+  return useQuery({
+    queryKey: keys.invitations(id),
+    queryFn: () => api.invitations(id),
+    enabled,
+  });
+}
+
+/** A mutation that refreshes the person (and so their workspaces) once it succeeds. */
+export function useMeMutation<A, R>(fn: (args: A) => Promise<R>) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: fn,
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.me }),
+  });
+}
+
+export function useWorkspaceMutation<A, R>(workspaceId: string, fn: (args: A) => Promise<R>) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: fn,
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["workspace", workspaceId] }),
+        qc.invalidateQueries({ queryKey: keys.me }),
+      ]);
+    },
+  });
+}
+
+export const ROLES: Role[] = ["owner", "admin", "developer", "viewer"];
+export const ASSIGNABLE_ROLES = ["admin", "developer", "viewer"] as const;
+
+const RANK: Record<Role, number> = { owner: 3, admin: 2, developer: 1, viewer: 0 };
+
+/** Whether `role` is at least `needed` (owner > admin > developer > viewer). */
+export function atLeast(role: Role, needed: Role) {
+  return RANK[role] >= RANK[needed];
+}
+
+export const ROLE_TEXT: Record<Role, string> = {
+  owner: "Everything, including billing and deleting the workspace",
+  admin: "Everything except billing, ownership and deletion",
+  developer: "API keys, webhooks and test messages; reads everything",
+  viewer: "Reads numbers, messages and usage",
+};
