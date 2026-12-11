@@ -81,6 +81,13 @@ allow_private_addresses = false
 [audit]
 retention_days = 365
 
+# The dashboard's daily message counts (message_stats_daily): every interval_secs one instance
+# counts the last recount_days UTC days again from the messages. `msgproxy stats recount`
+# counts older days again by hand.
+[stats]
+interval_secs = 60
+recount_days = 3
+
 # On SIGTERM: /readyz answers 503 for drain_delay_secs, then the listener closes and in-flight
 # work gets grace_secs to finish. Give the container at least drain_delay_secs + grace_secs + 5
 # before it is killed (compose: stop_grace_period).
@@ -112,6 +119,8 @@ per_poll = 5
 # session_days = 30
 # cookie_secure = true                   # false only for local development over HTTP
 # attempts_per_minute = 20               # per client address: sign-up, login, password reset
+# api_url = "https://api.example.com"    # where programs reach /v1; shown in the App's examples
+# export_max_rows = 100000               # messages in one CSV export of the message log
 #
 # Two-factor login needs secret_key (MSGPROXY_SECRET_KEY), above.
 #

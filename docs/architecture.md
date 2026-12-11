@@ -24,7 +24,7 @@ are in the database. Only the request-rate buckets are per instance.
 | Table | Holds |
 |---|---|
 | `tenants` | Customers. Everything below belongs to one. |
-| `api_keys` | Client keys: prefix (shown) and SHA-256 of the full key. Revocable. |
+| `api_keys` | Client keys: prefix (shown) and SHA-256 of the full key. Revocable. `created_by`: the user who created it in the dashboard (`NULL` for the CLI; no foreign key, so the record outlives the account), `last_used_at`: written at most once a minute, after the request. |
 | `sessions` | One row per OpenWA session on a node: owner tenant (nullable: unassigned sessions are never used), pool, the health inputs synced from the node and the counters msgproxy keeps. Unique on `(node, remote_id)`. |
 | `contacts` | Sticky routing: `(tenant, recipient) → session`. |
 | `messages` | The queue and the record: request, status, chosen session, pin flag, attempts, lease, deadline, provider message id, last error. Unique on `(tenant, idempotency_key)`. |
@@ -36,7 +36,8 @@ are in the database. Only the request-rate buckets are per instance.
 | `nodes` | One row per configured node: failures in a row, when they began, and the circuit (`circuit_opened_at`, `circuit_open_until`, trips). Shared by every instance. |
 | `webhook_endpoints` | One per tenant: URL, signing secret, subscribed event types, enabled flag, and its health (failures in a row, pause). |
 | `tenant_events` | The outbox and the record of events for tenants: type, payload, delivery status, attempts, replays, lease. |
-| `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint. |
+| `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint: the tenant (for its delivery log), status, error, and the first 256 bytes of the answer (`response_excerpt`). |
+| `message_stats_daily` | Messages per `(tenant, UTC day, status)`, for the dashboard's chart. A periodic rollup of `messages` (`stats.interval_secs`), never written on the send path ([operations.md](operations.md#the-dashboards-daily-counts)). |
 | `audit_log` | Who did what: actor, action, target, detail, address, request id. Append-only. |
 
 | `users` | People with a dashboard login: e-mail (unique, lower case), when it was verified, Argon2id password hash, failed logins in a row and lock, disabled flag; the TOTP secret (sealed under `MSGPROXY_SECRET_KEY`), when it was turned on, one being set up, and the last step used. |
@@ -60,7 +61,11 @@ limits a tenant's sessions; `sessions.self_service` marks the ones a tenant crea
 `sessions` also carries `last_ready_at`, the recovery state (`recovery_started_at`,
 `recovery_attempts`, `recovery_next_at`) and the state of msgproxy's webhook on the node
 (`hook_id`, `hook_fingerprint`, `hook_checked_at`, `hook_next_at`, `hook_error`), and
-`delete_requested_at` for a session that still has to be deleted on its node. `nodes` carries
+`delete_requested_at` for a session that still has to be deleted on its node. The message log
+of the dashboard reads `messages` by `(tenant_id, created_at, id)` and
+`(tenant_id, recipient, created_at, id)`, newest first, a page at a time. A message's
+timeline (queued, each attempt, sent, receipts) is put together from the message, its
+`message_attempts` and its `tenant_events`; there is no separate history table. `nodes` carries
 `last_polled_at`, the instant of the last good poll.
 
 ## Nodes
@@ -198,6 +203,16 @@ message back even when the quota is used up or the queue is full, and counts not
 Webhook delivery has the same protections: at most four events of one tenant per claim, tenants
 taking turns, and an endpoint that fails is paused (`webhook_endpoints.paused_until`), so a dead
 endpoint does not occupy the delivery workers.
+
+The dashboard reaches the same logic as `/v1` through one type, `auth::Caller`: the tenant, its
+plan, the actor for the audit log, and either the API key or the person and the role the action
+needs. `/v1` builds it from the API key; `/app/v1/workspaces/{id}/…` builds it from the
+person's membership of `{id}`, so the tenant of every query comes from the membership check and
+never from the request. Sending a test message, setting the webhook, replaying events and
+changing numbers are the `/v1` functions (`api::accept`, `api::set_webhook`,
+`provisioning::create_for`, …) with a person as the caller. Each of them locks the membership
+again in its transaction (`Caller::recheck`): a person removed or demoted meanwhile changes
+nothing, and the audit record is written in that same transaction.
 
 ## Session health
 

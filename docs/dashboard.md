@@ -5,10 +5,13 @@ into a self-service product. A customer signs up, links a WhatsApp number, gets 
 pays, without the operator doing anything. The operator runs the whole service from a console
 instead of `docker compose exec … msgproxy …`.
 
-Status: phase 1 is built: accounts, logins with optional two-factor login, workspaces, members
-and invitations ([app-api.md](app-api.md)), and the App's pages for all of it in `web/`
-([operations.md](operations.md#the-app-web)). Phases 2 and 3 come next. Decisions still
-open are listed [at the end](#open-decisions).
+Status: phases 1 and 2 are built. Phase 1: accounts, logins with optional two-factor login,
+workspaces, members and invitations. Phase 2: each workspace's overview, numbers with QR and
+pairing-code linking, the message log with each message's page and CSV export, inbound
+messages, test messages, API keys, the webhook endpoint with its delivery log and replay, usage
+and the audit log ([app-api.md](app-api.md#workspace-pages)), with the App's pages for all of it
+in `web/` ([operations.md](operations.md#the-app-web)). Phase 3 (the Console) comes next. The
+decisions taken so far, as defaults an operator can change, are [at the end](#decisions).
 
 ## Two applications, one backend
 
@@ -83,8 +86,8 @@ production); one workspace has several users. This is the "projects" of the M4 l
   shown read-only, as the API already treats them.
 - Official API numbers (Cloud API) are shown with their quality rating; they are added by the
   operator in v1.
-- Pools: set which pool a number belongs to (see [open decisions](#open-decisions): today only
-  the CLI's `session assign` sets the pool).
+- Pools: shown read-only in v1 ([decisions](#decisions)); the CLI's `session assign` sets
+  them.
 
 ### Messages (the log)
 - Search and filter: recipient, status, number, date range, idempotency key, message id.
@@ -250,13 +253,29 @@ with retries, like tenant webhooks.
 | Phase | Delivers | Depends on |
 |---|---|---|
 | **1. Accounts** | Users, sign-up, e-mail verification, login, 2FA, workspaces and members, `/app/v1` authentication, the App's shell. **Built** ([app-api.md](app-api.md), `web/`). | An SMTP provider |
-| **2. App core** | Overview, numbers with QR linking, messages log and detail, test send, API keys, webhooks and replay, usage, audit | Phase 1 |
+| **2. App core** | Overview, numbers with QR linking, messages log and detail, test send, API keys, webhooks and replay, usage, audit. **Built**, with the daily stats rollup (moved here from phase 5: the overview's chart needs it). | Phase 1 |
 | **3. Console** | Every CLI action as a page, overview, view as tenant | Phase 1 |
 | **4. Billing** | Plans with prices, trial, SSLCommerz and Stripe, invoices, suspension, the public pricing page | Phase 2; merchant accounts |
-| **5. Data** | Retention, export, workspace deletion, daily stats rollup | Phase 2 |
+| **5. Data** | Retention, the workspace export, workspace deletion | Phase 2 |
 | **Launch** | Landing page, terms of service and acceptable-use policy (opt-in only, no spam), privacy policy, status page | All of the above |
 
 Phases 2 and 3 can run side by side once phase 1 is in.
+
+## Decisions
+
+Taken, each a default an operator changes without a new release:
+
+| Decision | Default | Where it is changed |
+|---|---|---|
+| Prices | None in the code: plans have limits, prices come with phase 4 as plan data | `plan set` |
+| Trial | 14 days on `app.workspace_plan` (phase 4 enforces the end) | `app.workspace_plan`, the plan's limits |
+| Renewal | Manual each period through SSLCommerz or Stripe (phase 4) | Configuration of phase 4 |
+| Sign in with Google | Not in v1 | — |
+| Pools in the App | Read-only: shown, set by the operator (`session assign`) | — |
+| Who may add numbers | Every plan, as many as its `max_sessions` (0: none) | `plan set --max-sessions` |
+| Message bodies | Kept for the plan's retention (phase 5); shown to admins and the owner only | Plan retention |
+| Daily counts | Recounted every minute for the last 3 days | `[stats]` |
+| Size of an export | 100 000 messages | `app.export_max_rows` |
 
 ## Open decisions
 

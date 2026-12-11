@@ -297,6 +297,9 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `allow_private_addresses` | `false` | Deliver to private, loopback and link-local addresses. **Leave off unless every tenant is trusted**: it lets a tenant make msgproxy call hosts inside your network. |
 | **`[audit]`** | | |
 | `retention_days` | `365` | Audit records older than this are deleted (0: never) |
+| **`[stats]`** | | the dashboard's daily counts ([below](#the-dashboards-daily-counts)) |
+| `interval_secs` | `60` | How often the recent days are counted again (10–3600) |
+| `recount_days` | `3` | How many UTC days, today included, each run counts again (1–90) |
 | **`[shutdown]`** | | |
 | `drain_delay_secs` | `0` | Seconds `/readyz` answers 503 before the listener closes (0–300). Set it to a little more than your load balancer's health-check interval. |
 | `grace_secs` | `40` | Seconds in-flight requests, sends and deliveries get to finish (1–3600). Keep it above every node's `timeout_secs` + 5. |
@@ -337,6 +340,8 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `session_days` | `30` | How long a login lasts (1–365) |
 | `cookie_secure` | `true` | Send the login cookie over HTTPS only. Turn off only for local development over HTTP. |
 | `attempts_per_minute` | `20` | Requests a minute per client address to sign-up, login and password reset, in each instance (2–100000) |
+| `api_url` | none | Where programs reach `/v1`, `http(s)://host[:port]`. Only shown: the App's examples (`curl`) use it. Not set: they use the App's own origin. |
+| `export_max_rows` | `100000` | Messages in one CSV export of the message log (1–10000000); the export is streamed a page at a time |
 | **`[email]`** | | required when `app.enabled` |
 | `from` | none | The sender, e.g. `msgproxy <no-reply@example.com>` |
 | `smtp_url` | none | `smtps://user:password@host:465` (TLS) or `smtp://user:password@host:587?tls=required` (STARTTLS). `MSGPROXY_SMTP_URL` overrides it. |
@@ -536,13 +541,39 @@ from = "msgproxy <no-reply@example.com>"
 - Expired logins and links, and e-mails older than 30 days, are deleted every 10 minutes.
 
 A workspace is a tenant: it shows in `tenant list`, and the CLI manages its plan, keys and
-sessions as before.
+sessions as before. Keys created in the dashboard show in `key list` too; who created them is
+in the audit log (`key.create`, actor `user`).
+
+### The dashboard's daily counts
+
+The overview's chart and its counts by status come from `message_stats_daily`: messages per
+workspace, UTC day (of `created_at`) and current status. It is a **periodic rollup**, not kept
+on the send path: every `stats.interval_secs` (60) one instance, under a PostgreSQL advisory
+lock, counts the last `stats.recount_days` (3) days again from `messages` in one transaction.
+Sending is never slowed by it, and a message's later status (delivered, read) is picked up on
+the next run. The numbers on the overview are therefore up to a minute old (the page says when
+they were counted); the day's and month's quota use come from `tenant_usage` and are exact.
+
+Days older than `recount_days` keep the counts of their last run. After a restore, after
+deleting messages by hand, or to fill the table the first time on a database with history:
+
+```bash
+$MP stats recount --days 30     # counts the last 30 days again (1–3660)
+```
+
+It is safe while msgproxy runs: a run that finds another one going does nothing.
+
+### Last use of API keys
+
+`api_keys.last_used_at` is written after a request has been answered, at most once a minute per
+key and instance, outside the request: it never holds up `/v1`. It can lag by a minute.
 
 ### The App (web/)
 
 The dashboard's pages are a single-page application in `web/` (TypeScript, React, Vite,
 Tailwind CSS, TanStack Query): sign-up, verification, login with two-factor, password reset,
-account settings, workspaces, members and invitations. It is built to static files; there is no
+account settings, workspaces, members and invitations, and each workspace's overview, numbers,
+messages, inbound messages, test sends, API keys, webhook, usage and audit log. It is built to static files; there is no
 Node server in production. It needs nothing but `/app/v1` on the same origin.
 
 **Develop.** Node 22 or later:
@@ -786,6 +817,21 @@ Upgrading to the release with providers (migration `0015`):
   `quality`, `template`).
 - Configure a `meta-cloud` node only **after every instance runs this release**: an instance of
   an earlier release does not know the provider, and could take a template for a text.
+
+Upgrading to the release with the App's workspace pages (migrations `0019`–`0024`):
+
+- `0019` and `0023` add columns to `api_keys` and `tenant_event_deliveries` (no rewrite, a
+  moment's lock); `0020` adds `message_stats_daily`.
+- `0021`, `0022` and `0024` build indexes `CONCURRENTLY` (no write lock): `messages
+  (tenant_id, created_at, id)`, `messages (tenant_id, recipient, created_at, id)` and
+  `tenant_event_deliveries (tenant_id, id)`. On a large `messages` table they take a while;
+  an interrupted build leaves an INVALID index that `REINDEX INDEX CONCURRENTLY` repairs.
+- The overview's chart starts from the last `stats.recount_days` days. To show the history:
+  `msgproxy stats recount --days 30` once after the upgrade.
+- Requests made to endpoints before the upgrade have no `tenant_id` in
+  `tenant_event_deliveries` and do not show in the App's delivery log; they still show in an
+  event's own log.
+- `/v1` is unchanged.
 
 If a start during an upgrade stops with `deadlock detected`, start again. A migration that
 changes more than one table (`0013` and `0015` do) takes its locks while the instances still running

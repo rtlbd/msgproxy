@@ -185,10 +185,11 @@ These routes need a login and are limited per address like the login itself.
 |---|---|
 | `owner` | Everything, and transfer ownership. Exactly one per workspace. |
 | `admin` | Rename the workspace, invite, change roles, remove members (not the owner) |
-| `developer`, `viewer` | Read the workspace and its members; leave it |
+| `developer` | Everything a viewer can; API keys, the webhook endpoint and its events, test messages, the audit log |
+| `viewer` | Read the workspace, its members, overview, numbers, message log (without texts), inbound messages (without texts) and usage; leave it |
 
-Phase 2 gives the roles their meaning for numbers, messages, keys and webhooks
-([dashboard.md](dashboard.md#what-the-app-has-v1)).
+Only admins and the owner see message texts (outbound and inbound, and the parameters of
+templates); the others see a text's length and its first 20 characters.
 
 A workspace the caller is not a member of answers `404`, whether it exists or not.
 
@@ -222,6 +223,131 @@ A role below the one needed answers `403 role`.
 Somebody invited without an account signs up with the invited address, verifies it, logs in and
 accepts.
 
+## Workspace pages
+
+Everything under `/app/v1/workspaces/{id}/` below needs a login, membership of `{id}`
+(`404` otherwise, whether it exists or not) and the role in the table (`403 role` below it).
+The tenant of every query is the one of the membership; an id of something in another
+workspace answers `404` as if it did not exist. Changes are recorded in the audit log in their
+own transaction, with the person as the actor (type `user`). Answers have the shapes of
+[`/v1`](api.md) where a `/v1` route exists, with a few fields added.
+
+| Route | Role | |
+|---|---|---|
+| `GET …/overview` | viewer | See [Overview](#overview) |
+| `GET …/usage` | viewer | As `GET /v1/usage` |
+| `GET …/sessions` | viewer | `{"sessions": [...], "pools": [...], "limit": {"used", "limit"}, "can_manage"}`. Each number as in `GET /v1/sessions`, with `explanations` (`[{"code", "text"}]`: each reason, and a low quality rating, in words) and `needs_attention` |
+| `POST …/sessions` | admin | As `POST /v1/sessions` (`{"pool"}`): `201` with the number. The plan's `max_sessions` decides how many (`429 session_limit`) |
+| `GET …/sessions/{session_id}` | viewer | One number |
+| `POST …/sessions/{session_id}/start` | admin | As `POST /v1/sessions/{id}/start` |
+| `GET …/sessions/{session_id}/qr` | admin | As `GET /v1/sessions/{id}/qr`: it links a phone, so it is as much a change as the pairing code |
+| `POST …/sessions/{session_id}/pairing-code` | admin | As `POST /v1/sessions/{id}/pairing-code` |
+| `DELETE …/sessions/{session_id}` | admin | As `DELETE /v1/sessions/{id}`: `204` |
+| `GET …/messages` | viewer | The message log, see [Messages](#messages) |
+| `POST …/messages` | developer | A test message: see [Test messages](#test-messages) |
+| `GET …/messages/export` | viewer | The log as CSV |
+| `GET …/messages/{message_id}` | viewer | A message's page |
+| `GET …/inbound` | viewer | Messages people wrote to the workspace's numbers |
+| `GET …/keys` | developer | `{"keys": [{"id", "name", "prefix", "created_at", "created_by": {"id", "email"} \| null, "last_used_at"}]}`: the keys not revoked |
+| `POST …/keys` | developer | `{"name": "Shop backend"}`: `201` with the key and, this once, `"key": "mpk_…"`. `422 invalid_name` when empty |
+| `DELETE …/keys/{key_id}` | developer | Revokes it at once: `204` |
+| `GET …/webhook` | developer | `{"endpoint": … \| null, "state", "event_types": [...]}`; `endpoint` as `GET /v1/webhook` |
+| `PUT …/webhook` | developer | As `PUT /v1/webhook`: `201` with the secret when it is new |
+| `DELETE …/webhook` | developer | As `DELETE /v1/webhook` |
+| `POST …/webhook/secret` | developer | As `POST /v1/webhook/secret`: the new secret, shown once |
+| `POST …/webhook/test` | developer | Sends a signed `webhook.test` event now: see [Webhook](#webhook) |
+| `GET …/webhook/deliveries` | developer | The delivery log: `?success=true\|false`, `?before={id}`, `?limit=` |
+| `GET …/events` | developer | As `GET /v1/events` |
+| `GET …/events/{event_id}` | developer | As `GET /v1/events/{id}`, with `log`: every request, with `duration_ms` and `response_excerpt` |
+| `POST …/events/{event_id}/replay` | developer | As `POST /v1/events/{id}/replay` |
+| `POST …/events/replay` | developer | As `POST /v1/events/replay`, e.g. `{"since": "2026-12-10T00:00:00Z"}`: all that failed since then |
+| `GET …/audit-logs` | developer | As `GET /v1/audit-logs`, people's actions included; `?action=`, `?actor_type=api_key\|user\|operator\|system`, `?actor_id=`, `?before=`, `?limit=` |
+
+States of an endpoint (`state`): `none`, `disabled`, `paused` (after failures, until
+`paused_until`), `failing` (the last request failed) and `healthy`.
+
+### Overview
+
+```json
+{
+  "today": { "accepted": 120, "by_status": { "queued": 0, "sending": 0, "sent": 3, "delivered": 90, "read": 25, "failed": 2, "unknown": 0 } },
+  "month": { "accepted": 3400, "by_status": { … } },
+  "usage": { … as GET /v1/usage … },
+  "numbers": { "total": 3, "ready": 2, "attention": [ { … a number, as GET …/sessions … } ] },
+  "webhook": { "state": "healthy", "url": "…", "consecutive_failures": 0, "paused_until": null, "last_error": null, "last_success_at": "…" },
+  "chart": { "from": "2026-11-12", "to": "2026-12-11", "days": [ { "day": "2026-11-12", "total": 130, "by_status": { … } } ] },
+  "stats_updated_at": "2026-12-11T09:00:12Z",
+  "stats_interval_secs": 60
+}
+```
+
+`accepted` is exact (`tenant_usage`). `by_status` and `chart` (30 UTC days, today last, every
+day present) come from the daily rollup and are as old as `stats_updated_at`, at most about
+`stats_interval_secs` ([operations.md](operations.md#the-dashboards-daily-counts)); they count
+messages by the day they were accepted and their status now. A number needs attention when it
+cannot send for a reason that does not pass on its own (not a cooldown or a used-up budget), or
+its quality rating is yellow or red.
+
+### Messages
+
+`GET …/messages` answers `{"messages": [...], "next_before": id | null}`, newest first. Each
+message is as `GET /v1/messages/{id}`, with `text_length` and `text_preview` (the first 20
+characters). Filters, all optional: `recipient` (a phone number, any format), `status`,
+`session` (the number of the latest attempt), `since` and `until` (RFC 3339, of the
+acceptance), `idempotency_key`, `id`; `before` (the `next_before` of the previous page) and
+`limit` (1–100, default 50). `422 invalid_query` for a filter that is not valid.
+
+`GET …/messages/export` takes the same filters and answers `text/csv` (`id, created_at,
+status, to, number, pool, attempts, idempotency_key, template, error, sent_at, text_length,
+text`), newest first, at most `app.export_max_rows` rows (header `X-Export-Limit`). It is
+streamed a page at a time. The `text` column is filled for admins and the owner only. A field a
+spreadsheet would take for a formula starts with `'`. Every export is recorded
+(`messages.export`, with its filters, never the texts).
+
+`GET …/messages/{message_id}` answers:
+
+| Field | |
+|---|---|
+| `message` | As `GET /v1/messages/{id}` |
+| `text` | The text, for admins and the owner (`text_visible`); otherwise `null` |
+| `text_length`, `text_preview` | For everyone |
+| `template` | `{"name", "language", "components"}`; `components` (its parameters) for admins only |
+| `requested_session`, `pinned`, `next_attempt_at` | How it is routed |
+| `queued_by` | `{"type": "api_key", "prefix"}` or `{"type": "dashboard"}` |
+| `attempts` | Every send to a node: `session`, `started_at`, `finished_at`, `duration_ms`, `outcome`, `http_status`, `detail` |
+| `timeline` | `[{"status", "at", "note"}]`: accepted (`queued`), each attempt (`sending`), `sent`, the receipts and the end, oldest first. Put together from the message, its attempts and its events; a status no event reports is dated by the message's last change |
+| `events` | Its webhook events, oldest first, each with its delivery `log` |
+
+### Test messages
+
+`POST …/messages` takes the body of `POST /v1/messages` and an optional `Idempotency-Key`,
+and goes the same way: the same checks, the plan's rate limit, quotas and queue cap, the same
+answers (`202`, or `200` with `Idempotent-Replayed: true`), and the same delivery. The
+message counts as any other. It is recorded as `message.create` with the person as the actor;
+the message has no API key (`queued_by` is `dashboard`).
+
+### Inbound messages
+
+msgproxy keeps no separate store of inbound messages: they are the `message.received` events
+of the webhook endpoint. `GET …/inbound` lists those (`{"messages": [...], "next_before",
+"receiving"}`, newest first, `?before={event_id}`, `?limit=`): `from`, `chat_id`,
+`sender_name`, `type`, `sent_at`, `media`, `session`, the event's `delivery` status, and
+`text` (admins and the owner), `text_length` and `text_preview`. So there are some only while
+the workspace has an endpoint that takes `message.received` (`receiving`), and for
+`webhooks.retention_days`.
+
+### Webhook
+
+`POST …/webhook/test` sends one request to the endpoint now, whether it is enabled or paused:
+a `webhook.test` event (`{"id", "type": "webhook.test", "created_at", "data": {"test": true}}`),
+signed like every event. It is not stored and never retried. The answer:
+`{"success", "http_status", "error", "response_excerpt", "duration_ms", "event_id"}`
+(`404` without an endpoint). Recorded as `webhook.test`.
+
+The delivery log (`GET …/webhook/deliveries`) lists every request to the endpoint, newest
+first: `id`, `event_id`, `type`, `message_id`, `attempt`, `replay`, `success`, `http_status`,
+`error`, `response_excerpt` (the first 256 bytes of the answer), `started_at`, `duration_ms`.
+
 ## Audit log
 
 Every change is recorded with the actor type `user` (the user's id and address): `user.signup`,
@@ -230,3 +356,9 @@ Every change is recorded with the actor type `user` (the user's id and address):
 `user.logout_everywhere`, `workspace.create`, `workspace.update`, `workspace.transfer`,
 `member.role`, `member.remove`, `member.leave`, `invitation.create`, `invitation.revoke`,
 `invitation.accept`. Those about a workspace appear in its `GET /v1/audit-logs`.
+
+What people do on the workspace pages is recorded under the same actions as through `/v1` or
+the CLI (`message.create`, `session.create`, `session.start`, `session.pairing_code`,
+`session.delete`, `key.create`, `key.revoke`, `webhook.set`, `webhook.rotate_secret`,
+`webhook.delete`, `event.replay`, `events.replay`), and two of their own: `webhook.test` and
+`messages.export`.
