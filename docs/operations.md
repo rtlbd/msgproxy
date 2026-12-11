@@ -667,7 +667,9 @@ the numbers it created are deleted on their nodes, those assigned to it are unas
 **Deploy.** The Console is built with the App (`web/dist/console.html`, see [The App](#the-app-web)).
 Serve it on its own host, behind Cloudflare Access or an IP allowlist on top of its own login:
 [`nginx/console.conf`](../nginx/console.conf) serves the Console's page for every path, sends
-`/console/v1/` to msgproxy, and nothing of the App's API. Its login cookie is sent to
+`/console/v1/` to msgproxy, and nothing of the App's API; `nginx/msgproxy.conf` answers
+`/console/` with `404` on the API's host, so the Console's API cannot be reached around that
+guard. Its login cookie is sent to
 `/console` on that host only. Set its host in `server_name` and `[console] url` (the
 certificate in `./certs` must cover it), and uncomment its line in `compose.prod.yaml` next to
 the App's. In development the Vite server serves both: the Console is at
