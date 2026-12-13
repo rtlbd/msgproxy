@@ -421,16 +421,28 @@ export function Table({
   children,
   caption,
   stack = true,
+  phoneRows,
 }: {
   children: ReactNode;
   caption?: string;
   stack?: boolean;
+  /** On a phone, show this many rows and a button for the rest (a page's preview of a list). */
+  phoneRows?: number;
 }) {
   const ref = useRef<HTMLTableElement>(null);
+  const [rowCount, setRowCount] = useState(0);
+  const [unfolded, setUnfolded] = useState(false);
+  const fold = stack && phoneRows !== undefined && !unfolded ? phoneRows : undefined;
   useEffect(() => {
     const table = ref.current;
     if (!table || !stack) return;
     const label = () => {
+      const rows = Array.from(table.querySelectorAll("tbody tr"));
+      setRowCount(rows.length);
+      rows.forEach((row, i) => {
+        const folded = fold !== undefined && i >= fold;
+        if (folded !== row.hasAttribute("data-folded")) row.toggleAttribute("data-folded", folded);
+      });
       // A heading only screen readers read (the actions column) labels nothing on the card.
       const heads = Array.from(table.querySelectorAll("thead th")).map((h) => {
         const copy = h.cloneNode(true) as HTMLElement;
@@ -452,13 +464,19 @@ export function Table({
     const watch = new MutationObserver(label);
     watch.observe(table, { childList: true, subtree: true });
     return () => watch.disconnect();
-  }, [stack]);
+  }, [stack, fold]);
+  const hidden = fold !== undefined ? Math.max(0, rowCount - fold) : 0;
   return (
     <div className={cx("-mx-1 px-1", stack ? "max-sm:mx-0 max-sm:px-0 sm:overflow-x-auto" : "overflow-x-auto")}>
       <table ref={ref} className={cx("w-full border-collapse text-left text-[0.95rem]", stack && "stack-table")}>
         {caption && <caption className="sr-only">{caption}</caption>}
         {children}
       </table>
+      {hidden > 0 && (
+        <Button variant="secondary" size="sm" className="mt-3 w-full sm:hidden" onClick={() => setUnfolded(true)}>
+          Show {hidden} more
+        </Button>
+      )}
     </div>
   );
 }

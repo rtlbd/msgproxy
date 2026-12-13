@@ -445,7 +445,7 @@ function DeliveryLog({ workspaceId }: { workspaceId: string }) {
       {log.isError && <Notice tone="error">{errorMessage(log.error)}</Notice>}
       {log.data && rows.length === 0 && <Empty title="No requests yet" />}
       {rows.length > 0 && (
-        <Table caption="Deliveries">
+        <Table caption="Deliveries" phoneRows={8}>
           <thead>
             <tr>
               <th className={th}>When</th>

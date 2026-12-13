@@ -33,12 +33,22 @@ export function OverviewBoard() {
 
 function Figure({ label, value, note, alarm }: { label: string; value: string; note?: string; alarm?: boolean }) {
   return (
-    <div className={cx("rounded-field border-l-4 bg-leaf px-4 py-3", alarm ? "border-brick" : "border-line")}>
-      <p className="text-[0.9rem] text-moss">{label}</p>
-      <p className={cx("font-display text-[1.9rem] leading-tight font-bold tabular-nums", alarm ? "text-brick" : "text-bottle")}>
+    <div
+      className={cx(
+        "rounded-field border-l-4 bg-leaf px-3 py-2.5 shadow-[0_1px_2px_rgba(15,59,44,0.05)] sm:px-4 sm:py-3",
+        alarm ? "border-brick" : "border-line",
+      )}
+    >
+      <p className="text-[0.8rem] leading-snug text-moss sm:text-[0.9rem]">{label}</p>
+      <p
+        className={cx(
+          "font-display text-[1.5rem] leading-tight font-bold tabular-nums sm:text-[1.9rem]",
+          alarm ? "text-brick" : "text-bottle",
+        )}
+      >
         {value}
       </p>
-      {note && <p className="text-sm text-moss">{note}</p>}
+      {note && <p className="text-[0.8rem] leading-snug text-moss sm:text-sm">{note}</p>}
     </div>
   );
 }
@@ -47,7 +57,7 @@ function Board({ o }: { o: Overview }) {
   const oldStuck = o.queue.oldest_due_secs >= 60;
   return (
     <div className="flex flex-col gap-6">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
         <Figure
           label="Waiting to be sent"
           value={formatCount(o.queue.due)}

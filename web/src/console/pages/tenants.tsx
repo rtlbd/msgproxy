@@ -364,7 +364,7 @@ export function TenantPage() {
           {messages.length === 0 ? (
             <p className="text-moss">No messages yet.</p>
           ) : (
-            <Table caption="Latest messages">
+            <Table caption="Latest messages" phoneRows={6}>
               <thead>
                 <tr>
                   <th className={th}>Accepted</th>
@@ -421,7 +421,7 @@ export function TenantPage() {
             </Link>
           }
         >
-          <AuditTable records={audit} />
+          <AuditTable records={audit} phoneRows={6} />
         </Panel>
 
         {deleting ? (

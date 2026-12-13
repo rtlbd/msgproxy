@@ -179,3 +179,9 @@
     }
   }
 }
+
+@media (width < 40rem) {
+  table.stack-table tr[data-folded] {
+    display: none;
+  }
+}

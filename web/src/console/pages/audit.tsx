@@ -27,10 +27,18 @@ function detailText(detail: unknown) {
 }
 
 /** Audit records as a table: when, who, what, on what. */
-export function AuditTable({ records, withTenant }: { records: (AuditRecord | ConsoleAuditRecord)[]; withTenant?: boolean }) {
+export function AuditTable({
+  records,
+  withTenant,
+  phoneRows,
+}: {
+  records: (AuditRecord | ConsoleAuditRecord)[];
+  withTenant?: boolean;
+  phoneRows?: number;
+}) {
   if (records.length === 0) return <Empty title="No records" />;
   return (
-    <Table caption="Audit records">
+    <Table caption="Audit records" phoneRows={phoneRows}>
       <thead>
         <tr>
           <th className={th}>When</th>
