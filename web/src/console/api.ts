@@ -192,7 +192,7 @@ export interface NodeInfo {
   sessions: number;
   assigned_sessions: number;
   max_sessions: number | null;
-  circuit: "closed" | "open" | "half_open";
+  circuit: "closed" | "open" | "probing";
   consecutive_failures: number;
   circuit_open_until: string | null;
   circuit_trips: number;

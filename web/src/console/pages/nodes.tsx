@@ -7,7 +7,8 @@ import { errorMessage } from "../../api/errors";
 import { Button, ConfirmDialog, CopyField, Field, Input, Notice, PageHeader, Panel, Select, Spinner, Table, cx, relativeTime, td, th } from "../../ui";
 import { consoleApi, type NodeAdd, type NodeInfo } from "../api";
 
-const CIRCUIT: Record<NodeInfo["circuit"], string> = { closed: "closed", open: "open", half_open: "probing" };
+// The words of `node list`. An unknown state (a newer server) is shown as it comes.
+const CIRCUIT: Record<NodeInfo["circuit"], string> = { closed: "closed", open: "open", probing: "probing" };
 
 export function NodesPage() {
   const nodes = useQuery({ queryKey: ["console", "nodes"], queryFn: consoleApi.nodes, refetchInterval: 15_000 });
@@ -87,9 +88,12 @@ export function NodesPage() {
                   {n.max_sessions !== null && <span className="block text-sm text-moss">room for {n.max_sessions}</span>}
                 </td>
                 <td className={td}>
-                  <span className={cx("font-semibold", n.circuit === "closed" ? "text-bottle" : "text-brick")}>{CIRCUIT[n.circuit]}</span>
+                  <span className={cx("font-semibold", n.circuit === "closed" ? "text-bottle" : "text-brick")}>{CIRCUIT[n.circuit] ?? n.circuit}</span>
                   {n.consecutive_failures > 0 && <span className="block text-sm text-moss">{n.consecutive_failures} failures in a row</span>}
-                  {n.last_error && <span className="block max-w-[22rem] text-sm break-words text-moss">{n.last_error}</span>}
+                  {/* The last error is kept after the node recovers; shown only while it still fails. */}
+                  {n.last_error && (n.consecutive_failures > 0 || n.circuit !== "closed") && (
+                    <span className="block max-w-[22rem] text-sm break-words text-moss">{n.last_error}</span>
+                  )}
                 </td>
                 <td className={cx(td, "whitespace-nowrap text-moss")}>{n.polled ? relativeTime(n.last_success_at) : "never"}</td>
                 <td className={cx(td, "whitespace-nowrap")}>

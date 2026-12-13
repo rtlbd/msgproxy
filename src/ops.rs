@@ -543,7 +543,8 @@ pub struct NodeInfo {
     pub sessions: i64,
     pub assigned_sessions: i64,
     pub max_sessions: Option<i64>,
-    /// `closed`, `open` or `half_open`.
+    /// `closed`, `open` or `probing` (the open period is over; the next call decides), as
+    /// `Circuit::as_str`.
     pub circuit: &'static str,
     pub consecutive_failures: i32,
     #[serde(with = "time::serde::rfc3339::option")]

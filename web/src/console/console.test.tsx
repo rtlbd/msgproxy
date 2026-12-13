@@ -266,6 +266,35 @@ describe("plans, nodes and numbers", () => {
     });
   });
 
+  it("names each circuit state the server sends, and hides an error the node got over", async () => {
+    const node = (name: string, circuit: string, failures: number, last_error: string | null) => ({
+      name, source: "database", in_use: "yes", provider: "openwa", sessions: 0, assigned_sessions: 0, max_sessions: null,
+      circuit, consecutive_failures: failures, circuit_open_until: null, circuit_trips: 0, circuit_opened_at: null,
+      failing_since: null, last_success_at: "2026-12-13T10:00:00Z", last_failure_at: null, last_error, polled: true,
+    });
+    fakeApi({
+      ...me,
+      "GET /nodes": {
+        body: {
+          nodes: [
+            node("well", "closed", 0, "timed out an hour ago"),
+            node("down", "open", 3, "connection refused"),
+            node("trying", "probing", 3, "connection refused"),
+          ],
+          can_add: true,
+        },
+      },
+    });
+    renderConsole("/nodes");
+    // The first match is the name in the row's first cell (the buttons repeat it for screen readers).
+    const row = async (name: string) => (await screen.findAllByText(name))[0]!.closest("tr")!;
+    expect(within(await row("trying")).getByText("probing")).toBeInTheDocument();
+    expect(within(await row("down")).getByText("open")).toBeInTheDocument();
+    expect(within(await row("down")).getByText("connection refused")).toBeInTheDocument();
+    expect(within(await row("well")).getByText("closed")).toBeInTheDocument();
+    expect(within(await row("well")).queryByText("timed out an hour ago")).toBeNull();
+  });
+
   it("assigns a waiting number to a tenant", async () => {
     const waiting = {
       id: "s1", node: "node-1", remote_id: "r1", tenant_id: null, pool: "default", name: null, phone: "8801700000001",
