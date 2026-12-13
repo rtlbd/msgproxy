@@ -76,7 +76,8 @@ impl Counter {
         match self {
             Counter::MessagesAccepted => "Messages accepted by POST /v1/messages (202).",
             Counter::ApiRefusals => {
-                "Requests refused with 429, by reason: rate_limited, quota_exceeded, queue_full."
+                "Requests refused, by reason: rate_limited, quota_exceeded, queue_full (429), \
+                 suspended (402)."
             }
             Counter::SendAttempts => {
                 "Calls to a node's send endpoint, by node and classified outcome: sent, \

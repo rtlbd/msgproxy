@@ -220,6 +220,7 @@ A plan is a named set of limits; every tenant is on one. `none` means "no limit"
 | Monthly quota | `--messages-per-month` | Messages accepted per UTC calendar month |
 | Queue cap | `--max-queued` | Messages of the tenant waiting (queued or sending) at once |
 | Sessions | `--max-sessions` | Sessions the tenant may have, its own and those assigned to it. **0 (the default for a new plan, and for every plan made before this existed): the tenant cannot create sessions itself.** |
+| Retention | `--retention-days` | Days message texts are kept (1–3650; `none`: as long as the tenant). **90 for a new plan; plans made before this existed keep texts until it is set** ([Data](#data)). |
 
 ```bash
 $MP plan set starter --requests-per-minute 300 --messages-per-day 1000 --messages-per-month 20000 --max-queued 2000
@@ -247,6 +248,19 @@ of instances.
 
 Refusals are not written to the audit log; they are logged at `info`
 (`message refused: quota used up`, `…: queue full`) and at `debug` (`rate limited`).
+
+Prices and the pricing page are part of a plan too ([Billing](#billing)):
+
+```bash
+$MP plan set starter --price BDT:month:1500 --price USD:month:15 --price BDT:year:15000 --public true
+$MP plan set starter --price USD:month:none     # removes one price; the others stay
+$MP plan list                                   # PUBLIC and PRICES columns
+```
+
+`--price CURRENCY:INTERVAL:AMOUNT` (repeatable) takes `BDT` or `USD`, `month` or `year`, and an
+amount in the currency's unit with at most two decimals; `none` removes it. `--public true`
+offers the plan on the pricing page and in the App's plan list; a plan without `--public` is
+still usable for tenants an operator puts on it.
 
 ## Configuration
 
@@ -297,6 +311,9 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `allow_private_addresses` | `false` | Deliver to private, loopback and link-local addresses. **Leave off unless every tenant is trusted**: it lets a tenant make msgproxy call hosts inside your network. |
 | **`[audit]`** | | |
 | `retention_days` | `365` | Audit records older than this are deleted (0: never) |
+| **`[stats]`** | | the dashboard's daily counts ([below](#the-dashboards-daily-counts)) |
+| `interval_secs` | `60` | How often the recent days are counted again (10–3600) |
+| `recount_days` | `3` | How many UTC days, today included, each run counts again (1–90) |
 | **`[shutdown]`** | | |
 | `drain_delay_secs` | `0` | Seconds `/readyz` answers 503 before the listener closes (0–300). Set it to a little more than your load balancer's health-check interval. |
 | `grace_secs` | `40` | Seconds in-flight requests, sends and deliveries get to finish (1–3600). Keep it above every node's `timeout_secs` + 5. |
@@ -327,6 +344,26 @@ rejected, and the whole file is validated at start. Template: [`config.example.t
 | `stale_after_secs` | `300` | A number not seen for this long is not used (> `poll_interval_secs`) |
 | `confirm_secs` | `120` | How long an attempt whose answer was lost waits for Meta's webhook before the message ends `unknown` (10–3600) |
 | `per_number_per_minute` | `600` | Sends through one number in any 60 s (1–10000). Meta's own limit is 80 per second by default |
+| **`[app]`** | | the dashboard's accounts API ([below](#the-dashboard)) |
+| `enabled` | `false` | `/app/v1` exists only when true |
+| `name` | `msgproxy` | The service's name as people see it, e.g. in their authenticator app (no `:`) |
+| `url` | none | Where people open the dashboard: `http(s)://host[:port]`, no path. Required when enabled. Links in e-mails point there; a browser request from another origin is refused. |
+| `signup` | `true` | Whether anyone may create an account |
+| `workspace_plan` | `default` | The plan of a workspace created in the dashboard. It must exist (`plan set`). |
+| `max_owned_workspaces` | `3` | Workspaces one person may own (1–100) |
+| `session_days` | `30` | How long a login lasts (1–365) |
+| `cookie_secure` | `true` | Send the login cookie over HTTPS only. Turn off only for local development over HTTP. |
+| `attempts_per_minute` | `20` | Requests a minute per client address to sign-up, login and password reset, in each instance (2–100000) |
+| `api_url` | none | Where programs reach `/v1`, `http(s)://host[:port]`. Only shown: the App's examples (`curl`) use it. Not set: they use the App's own origin. |
+| `export_max_rows` | `100000` | Messages in one CSV export of the message log (1–10000000); the export is streamed a page at a time |
+| **`[email]`** | | required when `app.enabled` |
+| `from` | none | The sender, e.g. `msgproxy <no-reply@example.com>` |
+| `smtp_url` | none | `smtps://user:password@host:465` (TLS) or `smtp://user:password@host:587?tls=required` (STARTTLS). `MSGPROXY_SMTP_URL` overrides it. |
+| `log_only` | `false` | Write e-mails to the log instead of sending them (development; bodies at `debug` level) |
+| **`[console]`** | | the operator Console ([below](#the-console)) |
+| `enabled` | `false` | `/console/v1` exists only when true; needs `app.enabled` |
+| `url` | `app.url` | Where operators open the Console, `http(s)://host[:port]`, no path. A change from another origin is refused. |
+| `session_hours` | `12` | How long a Console login lasts (1–720) |
 
 Logging: `MSGPROXY_LOG` (an `EnvFilter`, default `info`, e.g. `msgproxy=debug,info`) and
 `MSGPROXY_LOG_FORMAT=json` (the image's default). Logs go to stderr. Secrets are never logged
@@ -491,6 +528,335 @@ session whose creation was never finished was deleted on the node`), and a delet
 instance without access to the node is finished by one that has. Sessions named `mp-…` on a
 node are msgproxy's: do not create sessions with such names by hand.
 
+## The dashboard
+
+The accounts API of the dashboard ([app-api.md](app-api.md)) is off until it is configured:
+
+```toml
+[app]
+enabled = true
+url = "https://app.example.com"     # where people open the dashboard
+
+[email]
+from = "msgproxy <no-reply@example.com>"
+# smtp_url in MSGPROXY_SMTP_URL (it holds a password): smtps://user:password@smtp.example.com
+```
+
+- **One origin.** Serve the dashboard's pages and `/app/v1` from `app.url`: nginx sends
+  `/app/v1/` to msgproxy and everything else to the dashboard's files. The login cookie is
+  sent to `/app` on that host only.
+- **The plan.** Workspaces created in the dashboard start on `app.workspace_plan` (`default`):
+  set its limits before opening sign-up (`$MP plan set default …`).
+- **E-mail.** Sign-up, password resets and invitations send e-mail through an outbox in the
+  database, with retries for about an hour; a message's text (with its single-use link) is
+  deleted once it is sent or given up. Without a mail server, `email.log_only = true` writes them
+  to the log instead: for development only, since nobody can verify an address then.
+- **Two-factor login** needs `secret_key` (`MSGPROXY_SECRET_KEY`), the key that already seals
+  the secrets of nodes added at runtime: it seals every authenticator's secret too. Keep it
+  safe and unchanged: without it, or with another, nobody with two-factor login on can log in.
+- **Several instances** share everything except the per-address request limit, which each
+  instance keeps for itself.
+- Expired logins and links, and e-mails older than 30 days, are deleted every 10 minutes.
+
+A workspace is a tenant: it shows in `tenant list`, and the CLI manages its plan, keys and
+sessions as before. Keys created in the dashboard show in `key list` too; who created them is
+in the audit log (`key.create`, actor `user`).
+
+### The dashboard's daily counts
+
+The overview's chart and its counts by status come from `message_stats_daily`: messages per
+workspace, UTC day (of `created_at`) and current status. It is a **periodic rollup**, not kept
+on the send path: every `stats.interval_secs` (60) one instance, under a PostgreSQL advisory
+lock, counts the last `stats.recount_days` (3) days again from `messages` in one transaction.
+Sending is never slowed by it, and a message's later status (delivered, read) is picked up on
+the next run. The numbers on the overview are therefore up to a minute old (the page says when
+they were counted); the day's and month's quota use come from `tenant_usage` and are exact.
+
+Days older than `recount_days` keep the counts of their last run. After a restore, after
+deleting messages by hand, or to fill the table the first time on a database with history:
+
+```bash
+$MP stats recount --days 30     # counts the last 30 days again (1–3660)
+```
+
+It is safe while msgproxy runs: a run that finds another one going does nothing.
+
+### Last use of API keys
+
+`api_keys.last_used_at` is written after a request has been answered, at most once a minute per
+key and instance, outside the request: it never holds up `/v1`. It can lag by a minute.
+
+### The App (web/)
+
+The dashboard's pages are a single-page application in `web/` (TypeScript, React, Vite,
+Tailwind CSS, TanStack Query): sign-up, verification, login with two-factor, password reset,
+account settings, workspaces, members and invitations, and each workspace's overview, numbers,
+messages, inbound messages, test sends, API keys, webhook, usage and audit log. It is built to static files; there is no
+Node server in production. It needs nothing but `/app/v1` on the same origin.
+
+**Develop.** Node 22 or later:
+
+```bash
+# msgproxy with the dashboard on, for local use over HTTP (dev.toml):
+#   [app]  enabled = true, url = "http://localhost:5173", cookie_secure = false
+#   [email] log_only = true            (the links are in the log at debug level)
+#   secret_key = "…"                   (openssl rand -hex 32; for two-factor login)
+cargo run -- --config dev.toml serve
+
+cd web
+npm ci
+npm run dev        # http://localhost:5173, sends /app/v1 to msgproxy on 127.0.0.1:8080
+```
+
+`MSGPROXY_URL` points the dev server elsewhere. `app.url` must be the address the browser
+opens (`http://localhost:5173`): msgproxy refuses changes from any other origin. With
+`email.log_only`, run msgproxy with `RUST_LOG=info,msgproxy=debug` to see the e-mails' links.
+
+**Check**, as CI does (the `web` job):
+
+```bash
+npm ci && npm run licenses && npm run typecheck && npm run lint && npm test && npm run build
+```
+
+`npm test` runs the unit and component tests (Vitest, jsdom); they fake `/app/v1` and need no
+server. One of them fails when [app-api.md](app-api.md) documents an error code the App has no
+message for. `npm run licenses` is the npm side of `deny.toml`: what the built App contains must
+be permissive (the fonts are OFL-1.1); build tools may also be MPL-2.0 (lightningcss, which Vite
+needs) since none of them reach `dist/`.
+
+The build has a second page, the operator Console (`console.html`, at `/console/` in
+development): see [The Console](#the-console).
+
+**Deploy.** `npm run build` writes `web/dist`. Serve it with the API on one origin:
+[`nginx/app.conf`](../nginx/app.conf) serves the files on the App's host, sends `/app/v1/` to
+msgproxy, answers every other path with `index.html` (the e-mailed links are
+`/verify-email#token=…`, `/reset-password#token=…` and `/invitation#token=…`), caches the hashed
+files in `/assets/` for good and `index.html` never, and sets a strict Content-Security-Policy.
+With Compose:
+
+1. Set the App's host in `nginx/app.conf` (`server_name`), and `[app] url` in `config.toml` to
+   `https://` that host. The certificate in `./certs` must cover it.
+2. `cd web && npm ci && npm run build`
+3. Uncomment the two App lines of the `nginx` service in `compose.prod.yaml` and
+   `docker compose -f compose.prod.yaml up -d`.
+
+A new build of the App is a new `web/dist`; nginx serves it at once, without a restart.
+
+## The Console
+
+The operator Console ([console-api.md](console-api.md)) does from a browser what the CLI does:
+tenants (plan, suspend, reinstate, delete), plans, nodes, numbers, every tenant's messages,
+failing webhooks with replay, the whole audit log, and "view as tenant" (the App, read-only).
+It is off until configured:
+
+```toml
+[console]
+enabled = true                          # needs [app] enabled
+url = "https://console.example.com"     # default: app.url
+```
+
+**Operators** are App accounts with the operator flag, given at the CLI only:
+
+```bash
+$MP user list                              # every account: verified, two-factor, operator
+$MP user operator grant ops@example.com    # warns when their two-factor login is off
+$MP user operator revoke ops@example.com   # their Console logins end at once
+$MP user disable ops@example.com           # no login at all, every login ends; `enable` undoes it
+```
+
+An operator must turn on two-factor login in the App (Account, Two-factor login) before the
+Console lets them in, so `secret_key` is needed. Everything that is not a logged-in operator
+gets `404` from the Console's routes: it does not show that it is there. Every call is in the
+audit log as the operator (actor `operator`, with the user's id): changes under the CLI's
+actions, reads as `console.read`, a look at a tenant's pages as `tenant.view_as` and an opened
+message text as `message.text_viewed` in that tenant's own log.
+
+**Suspending a tenant** (`$MP tenant suspend acme --reason "…"`, or the Console) refuses its
+new messages with `402 payment_required` (a retry of a message accepted before, with its
+`Idempotency-Key`, still gets its first answer: that message is sent) until `$MP tenant reinstate acme`; reading, keys and
+webhooks keep working and queued messages are still sent. `$MP tenant delete acme --confirm
+acme` deletes a suspended tenant with its keys, messages, events, members and audit records:
+the numbers it created are deleted on their nodes, those assigned to it are unassigned.
+
+**Deploy.** The Console is built with the App (`web/dist/console.html`, see [The App](#the-app-web)).
+Serve it on its own host, behind Cloudflare Access or an IP allowlist on top of its own login:
+[`nginx/console.conf`](../nginx/console.conf) serves the Console's page for every path, sends
+`/console/v1/` to msgproxy, and nothing of the App's API; `nginx/msgproxy.conf` answers
+`/console/` with `404` on the API's host, so the Console's API cannot be reached around that
+guard. Its login cookie is sent to
+`/console` on that host only. Set its host in `server_name` and `[console] url` (the
+certificate in `./certs` must cover it), and uncomment its line in `compose.prod.yaml` next to
+the App's. In development the Vite server serves both: the Console is at
+`http://localhost:5173/console/` (with `console.url` left out, it shares `app.url`).
+
+
+## Billing
+
+Workspaces pay for their plan in the App ([app-api.md](app-api.md#billing)): a trial when the
+workspace is made, then one period at a time through a hosted checkout (SSLCommerz in BDT, Stripe
+in USD) or by bank transfer. Nothing renews by itself and no card is stored. Off until
+`[billing] enabled = true`, which needs the App (`[app]` with `url`). Tenants made with the CLI,
+or before billing was turned on, have no subscription and are never billed or suspended by it.
+
+### What an operator configures
+
+1. **Prices**: none are in the code. `plan set NAME --price BDT:month:1500 --price USD:month:15
+   --public true` for each plan to sell, or the Console's Plans page. The trial runs on
+   `app.workspace_plan`; give that plan prices too, or workspaces cannot pay to stay on it.
+2. **The invoice's seller** (`seller_name`, `seller_address`, `seller_tax_id`: your BIN) and
+   `vat_percent` (0 by default; 15 adds 15 % VAT to every invoice).
+3. **Bank transfer** (optional): `bank_transfer`, the account details shown in the App. The
+   owner asks for an invoice there and uses its number as the reference; an operator marks it
+   paid in the Console (Billing, Open invoices) when the money arrives.
+4. **SSLCommerz** (BDT): a store from SSLCommerz (a sandbox store from
+   developer.sslcommerz.com first). `[billing.sslcommerz]` with `store_id`, and the store
+   password in `MSGPROXY_SSLCOMMERZ_STORE_PASSWORD` (or `store_password`); `sandbox = true`
+   uses `sandbox.sslcommerz.com`, `false` the live `securepay.sslcommerz.com`. In the merchant
+   panel, set the IPN URL to `https://<app host>/billing/sslcommerz/ipn`. msgproxy sends the
+   success, fail and cancel addresses with each session.
+5. **Stripe** (USD): `[billing.stripe]` with the secret key in `MSGPROXY_STRIPE_SECRET_KEY`
+   (`sk_test_…` or a restricted `rk_test_…` with Checkout Sessions write; `sk_live_…` only with
+   `live = true`, and a test key is refused with `live = true`, so a mix-up does not start). In
+   the Stripe dashboard, add a webhook endpoint `https://<app host>/billing/stripe/webhook` with
+   the events `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+   `checkout.session.async_payment_failed` and `checkout.session.expired`; its signing secret
+   (`whsec_…`) goes in `MSGPROXY_STRIPE_WEBHOOK_SECRET`.
+6. **The callbacks' address**: `billing.callback_url` (default `app.url`) must reach msgproxy at
+   `/billing/`: `nginx/app.conf` passes `/billing/` on the App's host. The providers call it
+   from the internet, so it cannot sit behind Cloudflare Access.
+
+Secrets are never logged: the configuration's debug output shows `<redacted>`, and errors from
+SSLCommerz's API are logged without the address (which carries the store password). Keep them in
+`.env` (`MSGPROXY_…`), not in `config.toml`. A provider without its section is simply not
+offered.
+
+### How a payment counts
+
+- **SSLCommerz**: the IPN (`POST /billing/sslcommerz/ipn`) and the browser coming back
+  (`/billing/sslcommerz/return/{payment}/success|fail|cancel`, then a redirect to the App) are
+  never trusted as they are. msgproxy asks SSLCommerz's validation API about the `val_id`, and
+  applies the payment only if it is `VALID` (or `VALIDATED`), for this transaction, with the
+  invoice's amount and currency. A failure or cancellation is confirmed with SSLCommerz's
+  transaction query before the payment is marked so.
+- **Stripe**: only the webhook counts. Its `Stripe-Signature` is checked (HMAC-SHA256 with the
+  signing secret, at most `tolerance_secs` (300) old; `400` otherwise), the session must be the
+  one msgproxy opened for the payment, paid, with the invoice's amount and currency.
+- A callback seen before changes nothing (`payment_events`, written in the same transaction as
+  the payment). Applying a payment, the invoice and the subscription's new period (and lifting a
+  suspension that billing made, never an operator's) is one transaction. Billing's suspensions
+  carry a reason starting `billing: `; one an operator made (with their own reason) stays, even
+  on a tenant billing had suspended before and the operator had reinstated.
+- What does not match (amount, currency, a plan that no longer exists, an invoice voided
+  meanwhile, SSLCommerz's risk flag) is not applied: the payment waits in **review**. In the
+  Console, Billing, filter Payments by "Needs review": accept it (it then pays its invoice), or
+  refund it in the provider's dashboard and record the refund.
+
+### The billing job
+
+Every `interval_secs` (60) each instance takes due subscriptions with `FOR UPDATE SKIP LOCKED`,
+so several instances never handle one twice, and moves each one step, in one transaction with its
+audit record and e-mail:
+
+| When | Then |
+|---|---|
+| `reminder_days` (3) before a trial or paid period ends | E-mail the owner (and the billing address) once |
+| A trial or period ends unpaid | `past_due`; e-mail that a payment is due. Sending goes on. |
+| A paid period ends on a plan priced 0 | The next period starts by itself (`billing.renewed`) |
+| `grace_days` (7) after the end, still unpaid | `suspended`: the tenant's sends answer `402 payment_required`; reading, paying and exporting work. E-mail. |
+| A subscription cancelled for its period's end | `cancelled` at the end, and suspended the same way |
+
+A payment makes the subscription `active` at once and lifts the suspension it caused. Trials can
+be extended from the Console (the tenant's page) for a workspace that never paid.
+
+### Invoices and receipts
+
+Invoice numbers (`INV-000042`) come from one counter in the database, taken in the invoice's
+transaction: no gaps, no duplicates. An invoice keeps the seller, the buyer (the billing details
+at the time), the period, the VAT rate and amounts. The App and the Console print it as an HTML
+page (`…/invoices/{id}/print`); the browser's Print saves it as PDF, and once paid the same page
+is the receipt. Invoices, payments and refunds outlive their tenant: deleting a tenant keeps
+them under a stub tenant ([Data](#data)).
+
+### Testing without merchant accounts
+
+The integration tests (`tests/billing.rs`) run both providers against local mocks (wiremock):
+valid, forged, duplicate, wrong-amount and risky callbacks, the job's states, suspension and
+reinstatement. To try the flows by hand, use SSLCommerz's sandbox store and Stripe's test mode
+(`stripe listen --forward-to localhost:8080/billing/stripe/webhook` prints a `whsec_` for a
+local run); `base_url` and `api_base` point msgproxy at another address for both.
+## Data
+
+How long message texts are kept, workspace exports, and deleting workspaces and accounts
+([app-api.md](app-api.md#data) for what people see). One job runs it on every instance, every
+`data.interval_secs` (300); a second worker builds exports. Both share the work through row
+locks (`FOR UPDATE SKIP LOCKED`) and leases, so any number of instances can run them, and each
+run's work is bounded.
+
+```toml
+[data]
+interval_secs = 300          # how often the retention, purge and expiry job runs
+retention_batch = 1000       # rows cleared per statement
+retention_max_batches = 50   # statements per run, over all tenants (round robin)
+deletion_grace_days = 7      # between a workspace's deletion and the purge of its data
+purge_batch = 2000           # rows deleted per statement while purging
+purge_max_batches = 50       # statements per run
+export_dir = "/var/lib/msgproxy/exports"   # optional; without it exports are kept in the database
+export_link_hours = 24       # how long a ready export can be downloaded
+export_max_rows = 1000000    # messages, events and audit records, each, per export
+export_poll_secs = 5         # how often the export worker looks for work
+```
+
+**Retention.** A plan's `retention_days` (`plan set --retention-days 30`, or the Console's
+Plans; `none` keeps texts) is applied to its tenants' finished messages (`sent`, `delivered`,
+`read`, `failed`, `unknown`) and their `message.received` events once they are older than that
+many days: `messages.body` becomes empty, a template keeps only its name and language, an
+inbound event's `text` (and its quoted message's) becomes `null`, and `redacted_at` is set.
+Nothing else changes: statuses, attempts, `message_stats_daily`, usage and invoices stay. A
+message still queued or being sent is never touched, so the dispatcher always has its text, and
+an event is cleared only once its delivery to the webhook has ended. The job reads through the
+partial indexes `messages_retention` and `tenant_events_retention` (rows not yet cleared), so a
+run costs the rows it clears, whatever the table's size. A first run on a large database clears
+the backlog over several runs (`retention_max_batches` × `retention_batch` rows each); it logs
+`retention: texts cleared`.
+
+**Exports.** The owner asks in the App; the worker claims a queued export (5-minute lease,
+renewed while it writes, taken over if an instance dies; three tries), writes gzip JSON lines
+and e-mails the link. With `export_dir` the file is written there (`export-<id>.jsonl.gz`,
+through a `.part` file and a rename), and **every instance must see the same directory** (a
+shared volume), since any one serves the download; without it the file is a `bytea` in
+`exports` (fine for small workspaces; mind the database's size). After `export_link_hours`
+the job marks it `expired` and deletes the file or the data.
+
+**Deleting a workspace.** The owner deletes a workspace in the App (typed short name): at once
+it is `deleting`, sending answers `409 workspace_deleting`, its numbers are released (those it
+created are deleted on their nodes by the poller, as `session delete` does; the operator's are
+unassigned) and the owner is e-mailed. While it is `deleting` it gets no new number:
+`POST /v1/sessions` and `session assign` answer `409 workspace_deleting`, and a number a node
+was still creating for it is deleted again. `deletion_grace_days` later the job purges it in batches
+(`purge_batch` rows a statement, `purge_max_batches` a run over all due workspaces; a large
+workspace takes several runs), then removes the tenant: entirely when it has no invoices or
+payments, otherwise it leaves a stub (status `deleted`, name `deleted-<id>`) that keeps
+`invoices`, `payments` and `refunds`. Export files go with it. Until the purge starts, the
+owner (the Data page) or an operator (the Console's Deletions, or the tenant's page) can cancel:
+the workspace gets its standing back, not its numbers.
+
+`tenant delete` and the Console's delete still delete at once (a suspended tenant, or one in
+its grace period), and keep billing records the same way: the CLI says
+`billing records kept` when it leaves a stub.
+
+**Deleting an account.** A person who owns no workspace (nor one being deleted) deletes their
+account in the App; it is immediate. Operators' accounts are refused: revoke the role first
+(`user operator revoke`).
+
+The audit log records `export.request`, `export.ready`, `export.download`, `workspace.delete`,
+`workspace.delete_cancel`, `workspace.purge` (actor `system`, component `data`) and
+`user.delete`.
+
+**Rolling back** a release with this phase: the previous version ignores the new columns and
+tables, but treats a `deleting` tenant as able to send (cancel pending deletions first, or
+suspend those tenants), and it refuses a configuration file with a `[data]` section: remove the
+section before starting it.
+
 ## Metrics
 
 Set a token and point Prometheus at `/metrics`:
@@ -513,7 +879,7 @@ reports the same value: use `max` (or one instance).
 | Metric | Type | |
 |---|---|---|
 | `msgproxy_messages_accepted_total` | counter | Messages accepted (`202`) |
-| `msgproxy_api_refusals_total{reason}` | counter | `429`s: `rate_limited`, `quota_exceeded`, `queue_full` |
+| `msgproxy_api_refusals_total{reason}` | counter | `429`s: `rate_limited`, `quota_exceeded`, `queue_full`; `402`: `suspended` |
 | `msgproxy_send_attempts_total{node,outcome}` | counter | Sends to a node: `sent`, `not_sent`, `rejected`, `ambiguous`, `unknown` |
 | `msgproxy_send_duration_seconds{node}` | histogram | How long a node took to answer a send |
 | `msgproxy_messages_ended_total{status}` | counter | Messages that left the queue: `sent`, `failed`, `unknown` |
@@ -687,6 +1053,21 @@ Upgrading to the release with providers (migration `0015`):
   `quality`, `template`).
 - Configure a `meta-cloud` node only **after every instance runs this release**: an instance of
   an earlier release does not know the provider, and could take a template for a text.
+
+Upgrading to the release with the App's workspace pages (migrations `0019`–`0024`):
+
+- `0019` and `0023` add columns to `api_keys` and `tenant_event_deliveries` (no rewrite, a
+  moment's lock); `0020` adds `message_stats_daily`.
+- `0021`, `0022` and `0024` build indexes `CONCURRENTLY` (no write lock): `messages
+  (tenant_id, created_at, id)`, `messages (tenant_id, recipient, created_at, id)` and
+  `tenant_event_deliveries (tenant_id, id)`. On a large `messages` table they take a while;
+  an interrupted build leaves an INVALID index that `REINDEX INDEX CONCURRENTLY` repairs.
+- The overview's chart starts from the last `stats.recount_days` days. To show the history:
+  `msgproxy stats recount --days 30` once after the upgrade.
+- Requests made to endpoints before the upgrade have no `tenant_id` in
+  `tenant_event_deliveries` and do not show in the App's delivery log; they still show in an
+  event's own log.
+- `/v1` is unchanged.
 
 If a start during an upgrade stops with `deadlock detected`, start again. A migration that
 changes more than one table (`0013` and `0015` do) takes its locks while the instances still running

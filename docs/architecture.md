@@ -24,7 +24,7 @@ are in the database. Only the request-rate buckets are per instance.
 | Table | Holds |
 |---|---|
 | `tenants` | Customers. Everything below belongs to one. |
-| `api_keys` | Client keys: prefix (shown) and SHA-256 of the full key. Revocable. |
+| `api_keys` | Client keys: prefix (shown) and SHA-256 of the full key. Revocable. `created_by`: the user who created it in the dashboard (`NULL` for the CLI; no foreign key, so the record outlives the account), `last_used_at`: written at most once a minute, after the request. |
 | `sessions` | One row per OpenWA session on a node: owner tenant (nullable: unassigned sessions are never used), pool, the health inputs synced from the node and the counters msgproxy keeps. Unique on `(node, remote_id)`. |
 | `contacts` | Sticky routing: `(tenant, recipient) → session`. |
 | `messages` | The queue and the record: request, status, chosen session, pin flag, attempts, lease, deadline, provider message id, last error. Unique on `(tenant, idempotency_key)`. |
@@ -36,11 +36,56 @@ are in the database. Only the request-rate buckets are per instance.
 | `nodes` | One row per configured node: failures in a row, when they began, and the circuit (`circuit_opened_at`, `circuit_open_until`, trips). Shared by every instance. |
 | `webhook_endpoints` | One per tenant: URL, signing secret, subscribed event types, enabled flag, and its health (failures in a row, pause). |
 | `tenant_events` | The outbox and the record of events for tenants: type, payload, delivery status, attempts, replays, lease. |
-| `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint. |
+| `tenant_event_deliveries` | One row per HTTP request to a tenant's endpoint: the tenant (for its delivery log), status, error, and the first 256 bytes of the answer (`response_excerpt`). |
+| `message_stats_daily` | Messages per `(tenant, UTC day, status)`, for the dashboard's chart. A periodic rollup of `messages` (`stats.interval_secs`), never written on the send path ([operations.md](operations.md#the-dashboards-daily-counts)). |
 | `audit_log` | Who did what: actor, action, target, detail, address, request id. Append-only. |
 
+| `users` | People with a dashboard login: e-mail (unique, lower case), when it was verified, Argon2id password hash, failed logins in a row and lock, disabled flag; the TOTP secret (sealed under `MSGPROXY_SECRET_KEY`), when it was turned on, one being set up, and the last step used. |
+| `recovery_codes` | Single-use codes for two-factor login, by SHA-256. |
+| `login_challenges` | Logins whose password was right, waiting for the second factor: token by SHA-256, expiry, attempts. |
+| `user_sessions` | Logins: SHA-256 of the cookie's token, the CSRF token, expiry, last use, address and user agent. |
+| `email_tokens` | Single-use links sent by e-mail (verify the address, reset the password), by SHA-256, with the address they were sent to. |
+| `memberships` | `(tenant, user) → role` (`owner`, `admin`, `developer`, `viewer`); one owner per tenant. |
+| `invitations` | Invitations to a tenant by e-mail: role, SHA-256 of the token, expiry, accepted or revoked. At most one open per address and tenant. |
+| `outbound_emails` | The e-mail outbox: recipient, subject, body (deleted once sent or given up), attempts, lease. |
 | `inbound_seen` | `(session, WhatsApp message id)` of inbound messages already passed on, for de-duplication. |
 | `session_provisions` | One row per session creation in flight, written before the node is asked; `abandoned_at` marks one nobody will finish. |
+| `plan_prices` | A plan's price per currency (`BDT`, `USD`) and interval (`month`, `year`; the column is `cycle`), in the currency's minor unit (poisha, cents). No row: not sold that way. |
+| `subscriptions` | One per billed tenant (made in the App while billing is on): status (`trialing`, `active`, `past_due`, `suspended`, `cancelled`), currency, interval, trial end, the paid period, cancel at its end, the plan of the next period (and, when that period is paid for in advance, when it takes over: `next_plan_at`), since when past due, whether billing suspended the tenant, the last reminder, and the billing details printed on invoices. Its plan is `tenants.plan`. |
+| `invoice_numbers` | One row: the last invoice number, taken in the invoice's transaction, so numbers have no gaps. |
+| `invoices` | Renewal and upgrade invoices: number, plan, currency, interval, period, subtotal, VAT rate and amount, total (checked to be their sum), status (`open`, `paid`, `void`), seller and buyer as printed. At most one open of each kind per tenant. |
+| `payments` | One per checkout started (or bank transfer recorded): provider (`sslcommerz`, `stripe`, `bank`), the provider's session and payment ids, amount, currency, status (`pending`, `paid`, `failed`, `cancelled`, `review`), refunded so far (at most the amount). |
+| `refunds` | Refunds an operator recorded: payment, amount, reason. |
+| `payment_events` | `(provider, event id)` of callbacks already applied: SSLCommerz's `val_id`, Stripe's event id. Written in the transaction that applies the payment, so a duplicate changes nothing. |
+| `exports` | A workspace's export, a job: who asked (user id and address), status (`queued`, `running`, `ready`, `failed`, `expired`), the lease (`locked_until`, `lease_id`) and tries, the gzip file (`data`, or `path` under `data.export_dir`), its size and `counts`, when its link expires, downloads. At most one queued or running per tenant (`exports_one_waiting`). |
+| `workspace_deletions` | One per tenant being deleted: when and by whom (`requested_by_type`, `_id`, `_name`), the status and reason it had before (restored on cancel), `purge_at`, and `purge_started_at` once the purge began (no cancelling after that). |
+
+`users.operator_since` marks an operator (set by `user operator grant`, the Console's only way
+in); `user_sessions.console` tells a Console login from an App login, so neither opens the
+other. `tenants.status` is `active`, `suspended`, `deleting` or `deleted` (with
+`status_changed_at` and `status_reason`): a suspended tenant's new messages are refused
+(`402`), a deleting one's with `409 workspace_deleting`, both checked in the transaction that
+accepts a message; a `deleted` tenant is a stub (name `deleted-<id>`) that only holds the
+invoices, payments and refunds the law keeps after its purge. `message_attempts` is read by `started_at` for the
+Console's sends per minute. `plans.public` marks the plans offered on the pricing page and in
+the App.
+
+`plans.retention_days` is how long message texts are kept (`NULL`: as long as the tenant; new
+plans default to 90). The retention job clears them on finished messages and on
+`message.received` events and sets `messages.redacted_at` / `tenant_events.redacted_at`; it
+finds its rows through two partial indexes, `messages_retention (tenant_id, created_at) WHERE
+redacted_at IS NULL AND status IN (finished)` and `tenant_events_retention (tenant_id,
+created_at) WHERE type = 'message.received' AND redacted_at IS NULL`, and takes them with
+`FOR UPDATE SKIP LOCKED`, so instances share the work. A tenant's purge deletes its rows in
+batches, then the tenant (every table holding customer data cascades from `tenants`);
+`invoices`, `payments` and `refunds` keep it as a stub instead
+([operations.md](operations.md#data)).
+
+Billing changes lock, in this order, the subscription (with its tenant), the payment, then the
+invoice: applying a payment, its invoice and the subscription's new period (and lifting a
+suspension billing made, never an operator's) is one transaction, as is every step of the
+periodic job, which takes due subscriptions with `FOR UPDATE SKIP LOCKED` so several instances
+share the work. Timestamps are bound from Rust, never the database's clock.
 
 `nodes` also defines the nodes added at runtime (`managed`, `provider`, `base_url`, the sealed
 key and secret, `timeout_secs`, `max_sessions`, and for a Cloud API account `account_id`,
@@ -52,7 +97,11 @@ limits a tenant's sessions; `sessions.self_service` marks the ones a tenant crea
 `sessions` also carries `last_ready_at`, the recovery state (`recovery_started_at`,
 `recovery_attempts`, `recovery_next_at`) and the state of msgproxy's webhook on the node
 (`hook_id`, `hook_fingerprint`, `hook_checked_at`, `hook_next_at`, `hook_error`), and
-`delete_requested_at` for a session that still has to be deleted on its node. `nodes` carries
+`delete_requested_at` for a session that still has to be deleted on its node. The message log
+of the dashboard reads `messages` by `(tenant_id, created_at, id)` and
+`(tenant_id, recipient, created_at, id)`, newest first, a page at a time. A message's
+timeline (queued, each attempt, sent, receipts) is put together from the message, its
+`message_attempts` and its `tenant_events`; there is no separate history table. `nodes` carries
 `last_polled_at`, the instant of the last good poll.
 
 ## Nodes
@@ -190,6 +239,16 @@ message back even when the quota is used up or the queue is full, and counts not
 Webhook delivery has the same protections: at most four events of one tenant per claim, tenants
 taking turns, and an endpoint that fails is paused (`webhook_endpoints.paused_until`), so a dead
 endpoint does not occupy the delivery workers.
+
+The dashboard reaches the same logic as `/v1` through one type, `auth::Caller`: the tenant, its
+plan, the actor for the audit log, and either the API key or the person and the role the action
+needs. `/v1` builds it from the API key; `/app/v1/workspaces/{id}/…` builds it from the
+person's membership of `{id}`, so the tenant of every query comes from the membership check and
+never from the request. Sending a test message, setting the webhook, replaying events and
+changing numbers are the `/v1` functions (`api::accept`, `api::set_webhook`,
+`provisioning::create_for`, …) with a person as the caller. Each of them locks the membership
+again in its transaction (`Caller::recheck`): a person removed or demoted meanwhile changes
+nothing, and the audit record is written in that same transaction.
 
 ## Session health
 
@@ -642,12 +701,14 @@ addresses:
 | Actor | Recorded |
 |---|---|
 | `api_key` (a client) | Every request that changes something: `message.create`, `webhook.set`, `webhook.rotate_secret`, `webhook.delete`, `event.replay`, `events.replay`. With the key's id and prefix, the client address and the request id. |
-| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.circuit_reset`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
+| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `tenant.suspend`, `tenant.reinstate`, `tenant.delete`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.add`, `node.update`, `node.remove`, `node.enable`, `node.disable`, `node.circuit_reset`, `user.operator_grant`, `user.operator_revoke`, `user.disable`, `user.enable`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
+| `operator` (the Console) | The same actions as the CLI, through the same code (`src/ops.rs`), with the user's id and address; also `operator.login`, `console.read` (every read, with its path), `tenant.view_as` and `message.text_viewed` (in the tenant's log) ([console-api.md](console-api.md#audit)). |
 | `system` (msgproxy) | `node.circuit_opened`, `node.circuit_closed`, `session.recovery_*`, `session.recovered`. |
 
 An API or CLI record is written in the transaction that makes the change: there is no change
 without its record, and no record of a change that was rolled back. Refused requests and reads
-are not recorded (they are in the logs). Message text, API keys and secrets are never written;
+are not recorded (they are in the logs), except the Console's: an operator's reads are recorded
+before they are answered. Message text, API keys and secrets are never written;
 the recipient number is. Of a webhook URL only the origin is kept (a path or query may carry a
 token), and a node's address never appears in a record a tenant can read: failures are
 summarised (`could not connect to the node`).
@@ -657,7 +718,8 @@ entry that many places from the right of `X-Forwarded-For`. Anything further lef
 by the client and is not believed.
 
 Tenants read their own records (`GET /v1/audit-logs`); records that belong to no tenant
-(plans, nodes) are for operators (`msgproxy audit list`). Records older than
+(plans, nodes) are for operators (`msgproxy audit list`, the Console's audit page). Deleting a
+tenant deletes its records; the `tenant.delete` record itself belongs to no tenant. Records older than
 `audit.retention_days` are deleted.
 
 ## Graceful shutdown
@@ -738,3 +800,8 @@ the node's `webhook_secret`:
   [Tenant webhooks](#tenant-webhooks)).
 - A tenant only ever reads its own messages, sessions, events and audit records: every query
   for a client filters by the tenant of its API key.
+- The dashboard's App (`web/`) is static files on the same origin as `/app/v1`: it holds no
+  secret, keeps the login only in the `HttpOnly` cookie (never in storage), sends the login's
+  `X-CSRF-Token` with every change, reads e-mailed tokens from the URL fragment and removes them
+  from the address bar at once. nginx serves it with a Content-Security-Policy that allows
+  nothing from other origins ([operations.md](operations.md#the-app-web)).

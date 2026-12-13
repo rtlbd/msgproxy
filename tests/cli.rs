@@ -1181,3 +1181,117 @@ async fn the_cli_adds_a_business_account_of_the_cloud_api(db: PgPool) {
     );
     assert!(!audited.contains(TOKEN) && !audited.contains(APP_SECRET) && !audited.contains(&token));
 }
+
+#[sqlx::test]
+async fn the_cli_makes_operators_disables_users_and_suspends_and_deletes_tenants(db: PgPool) {
+    let cli = Cli::new(&db);
+    cli.ok(&["migrate"]);
+    sqlx::query(
+        "INSERT INTO users (id, email, password_hash, name, created_at, password_changed_at) \
+         VALUES (gen_random_uuid(), 'ops@example.com', 'x', 'Ops', now(), now())",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // Operators are made here only; the Console wants two-factor login, and says so.
+    let out = cli.run(&["user", "operator", "grant", "OPS@example.com"]);
+    assert!(out.ok, "{}", out.stderr);
+    assert!(
+        out.stdout.contains("ops@example.com is an operator"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stderr.contains("two-factor login off"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        cli.ok(&["user", "operator", "grant", "ops@example.com"])
+            .contains("already is an operator")
+    );
+    assert!(
+        cli.fails(&["user", "operator", "grant", "nobody@example.com"])
+            .contains("no user with the address")
+    );
+    let operators = cli.ok(&["user", "list", "--operators"]);
+    assert_eq!(operators.lines().count(), 2, "{operators}");
+    assert!(
+        operators.contains("ops@example.com\tOps\tfalse\toff"),
+        "{operators}"
+    );
+    assert!(
+        cli.ok(&["user", "operator", "revoke", "ops@example.com"])
+            .contains("no longer an operator")
+    );
+    assert_eq!(cli.ok(&["user", "list", "--operators"]).lines().count(), 1);
+    assert_eq!(cli.ok(&["user", "list"]).lines().count(), 2);
+
+    assert!(
+        cli.ok(&["user", "disable", "ops@example.com"])
+            .contains("disabled")
+    );
+    assert!(
+        cli.ok(&["user", "disable", "ops@example.com"])
+            .contains("already disabled")
+    );
+    assert!(
+        cli.ok(&["user", "enable", "ops@example.com"])
+            .contains("enabled")
+    );
+
+    // Tenants are suspended, reinstated, and deleted once suspended and named again.
+    cli.ok(&["tenant", "create", "acme"]);
+    assert!(
+        cli.ok(&["tenant", "suspend", "acme", "--reason", "unpaid"])
+            .contains("acme suspended")
+    );
+    assert!(
+        cli.ok(&["tenant", "list"])
+            .contains("acme\tdefault\tsuspended")
+    );
+    assert!(
+        cli.ok(&["tenant", "suspend", "acme"])
+            .contains("already suspended")
+    );
+    assert!(
+        cli.ok(&["tenant", "reinstate", "acme"])
+            .contains("acme reinstated")
+    );
+    assert!(
+        cli.fails(&["tenant", "delete", "acme", "--confirm", "acme"])
+            .contains("suspend")
+    );
+    cli.ok(&["tenant", "suspend", "acme"]);
+    // The tenant's own records go with it; these are read before.
+    let before: Vec<String> = actions(&db).await.into_iter().map(|(a, _, _)| a).collect();
+    for action in ["tenant.suspend", "tenant.reinstate"] {
+        assert!(before.iter().any(|a| a == action), "{action}: {before:?}");
+    }
+    assert!(
+        cli.fails(&["tenant", "delete", "acme", "--confirm", "acme-ltd"])
+            .contains("acme")
+    );
+    assert!(
+        cli.ok(&["tenant", "delete", "acme", "--confirm", "acme"])
+            .contains("deleted tenant acme")
+    );
+    assert!(!cli.ok(&["tenant", "list"]).contains("acme"));
+
+    let audited: Vec<String> = actions(&db)
+        .await
+        .into_iter()
+        .filter(|(_, actor, name)| actor == "operator" && name.as_deref() == Some("alice"))
+        .map(|(action, _, _)| action)
+        .collect();
+    for action in [
+        "user.operator_grant",
+        "user.operator_revoke",
+        "user.disable",
+        "user.enable",
+        "tenant.delete",
+    ] {
+        assert!(audited.iter().any(|a| a == action), "{action}: {audited:?}");
+    }
+}

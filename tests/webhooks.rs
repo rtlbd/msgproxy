@@ -859,6 +859,7 @@ async fn a_delivery_and_a_change_of_the_endpoint_lock_in_the_same_order(db: PgPo
                 finished_at: now,
                 http_status: Some(200),
                 error: None,
+                response_excerpt: None,
                 after: msgproxy::store::AfterDelivery::Delivered,
                 pause_base_secs: 10.0,
                 pause_max_secs: 300.0,

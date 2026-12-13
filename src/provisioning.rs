@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::api::{DEFAULT_POOL, SessionResponse, bad_body};
 use crate::audit::{self, Record};
-use crate::auth::{RequestContext, Tenant};
+use crate::auth::{Caller, RequestContext, Tenant};
 use crate::breaker::{self, Circuit};
 use crate::config::Provider;
 use crate::error::ApiError;
@@ -121,6 +121,17 @@ pub async fn create_session(
     body: Result<Json<CreateSession>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
     let Json(req) = body.map_err(bad_body)?;
+    let session = create_for(state, tenant.caller(), ctx, req).await?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+/// Creates a session for the caller (`POST /v1/sessions`, and the dashboard's "Add a number").
+pub async fn create_for(
+    state: AppState,
+    caller: Caller,
+    ctx: RequestContext,
+    req: CreateSession,
+) -> Result<SessionResponse, ApiError> {
     let pool = req.pool.unwrap_or_else(|| DEFAULT_POOL.to_owned());
     if !config::is_slug(&pool) {
         return Err(ApiError::invalid(
@@ -128,12 +139,12 @@ pub async fn create_session(
             "`pool` must match [a-z0-9][a-z0-9-]{0,62}",
         ));
     }
-    if tenant.plan.max_sessions == Some(0) {
+    if caller.plan.max_sessions == Some(0) {
         return Err(ApiError::SessionLimit { limit: 0 });
     }
     // In a task of its own: dropping this handler (the client hung up, the request timed out)
     // must not stop a creation between the node's answer and its record.
-    let work = tokio::spawn(async move { create(&state, &tenant, &ctx, &pool).await });
+    let work = tokio::spawn(async move { create(&state, &caller, &ctx, &pool).await });
     match work.await {
         Ok(result) => result,
         Err(e) => Err(anyhow::anyhow!("creating a session did not finish: {e}").into()),
@@ -150,11 +161,24 @@ fn gateway(node: &Node) -> Result<&NodeClient, ApiError> {
     })
 }
 
+/// A tenant being deleted (or gone) gets no new session, whichever door it asks by: its
+/// numbers were given up so that it sends nothing more.
+fn refuse_deleting(status: Option<String>) -> Result<(), ApiError> {
+    match status.as_deref() {
+        None | Some("deleted") => Err(ApiError::NotFound("no such workspace")),
+        Some("deleting") => Err(ApiError::conflict(
+            "workspace_deleting",
+            "this workspace is being deleted: it cannot add numbers",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 /// Chooses a node and records the creation, with the tenant's limit and the node's capacity
 /// checked under locks. Nothing is held once this returns: the node is asked afterwards.
 async fn reserve(
     state: &AppState,
-    tenant: &Tenant,
+    tenant: &Caller,
     pool: &str,
 ) -> Result<(Arc<Node>, Provision), ApiError> {
     let now = OffsetDateTime::now_utc();
@@ -167,8 +191,10 @@ async fn reserve(
             return Err(no_node());
         };
         let mut tx = state.db.begin().await?;
+        // A person's role is checked again, with the membership locked.
+        tenant.recheck(&mut tx).await?;
         // The tenant's creations take turns from here, so the plan's limit holds exactly.
-        store::lock_tenant(&mut tx, tenant.tenant_id).await?;
+        refuse_deleting(store::lock_tenant(&mut tx, tenant.tenant_id).await?)?;
         if let Some(limit) = tenant.plan.max_sessions {
             let used = store::tenant_session_count(&mut tx, tenant.tenant_id).await?;
             if used >= i64::from(limit) {
@@ -243,7 +269,7 @@ async fn discard(
 /// in one transaction. `None` when the creation was given up meanwhile.
 async fn record(
     state: &AppState,
-    tenant: &Tenant,
+    tenant: &Caller,
     ctx: &RequestContext,
     provision: &Provision,
     remote: &RemoteSession,
@@ -252,6 +278,10 @@ async fn record(
     // not find the new row older than itself and mark it gone.
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
+    // The workspace may have been deleted while the node was creating the session: its
+    // numbers were given up then, and this one must not become a way to send again. The
+    // caller deletes it on the node.
+    refuse_deleting(store::lock_tenant(&mut tx, tenant.tenant_id).await?)?;
     if !store::take_provision(&mut tx, provision.id).await? {
         return Ok(None);
     }
@@ -267,7 +297,7 @@ async fn record(
     .await?
     .ok_or_else(|| anyhow::anyhow!("the node's new session already belongs to a tenant"))?;
     Record {
-        actor: &tenant.actor(),
+        actor: &tenant.actor,
         tenant_id: Some(tenant.tenant_id),
         action: "session.create",
         target: Some(("session", &id.to_string())),
@@ -284,10 +314,10 @@ async fn record(
 
 async fn create(
     state: &AppState,
-    tenant: &Tenant,
+    tenant: &Caller,
     ctx: &RequestContext,
     pool: &str,
-) -> Result<(StatusCode, Json<SessionResponse>), ApiError> {
+) -> Result<SessionResponse, ApiError> {
     let (node, provision) = reserve(state, tenant, pool).await?;
     // `reserve` only chooses gateways.
     let client = gateway(&node)?;
@@ -348,10 +378,7 @@ async fn create(
     let row = store::tenant_session(&state.db, OffsetDateTime::now_utc(), tenant.tenant_id, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("session {id} vanished after insert"))?;
-    Ok((
-        StatusCode::CREATED,
-        Json(SessionResponse::new(state, row, OffsetDateTime::now_utc())),
-    ))
+    Ok(SessionResponse::new(state, row, OffsetDateTime::now_utc()))
 }
 
 /// Stores what the node says about one session now, instead of waiting for the next poll.
@@ -370,16 +397,15 @@ async fn refresh(state: &AppState, node: &Node, client: &NodeClient, remote_id: 
     }
 }
 
+/// The session id of a path; a malformed one is a session that does not exist.
+fn session_path(id: Result<Path<Uuid>, PathRejection>) -> Result<Uuid, ApiError> {
+    id.map(|Path(id)| id)
+        .map_err(|_| ApiError::NotFound("no such session"))
+}
+
 /// The tenant's session with this id.
-async fn find(
-    state: &AppState,
-    tenant: &Tenant,
-    id: Result<Path<Uuid>, PathRejection>,
-) -> Result<SessionRow, ApiError> {
-    let Ok(Path(id)) = id else {
-        return Err(ApiError::NotFound("no such session"));
-    };
-    store::tenant_session(&state.db, OffsetDateTime::now_utc(), tenant.tenant_id, id)
+async fn find(state: &AppState, tenant_id: Uuid, id: Uuid) -> Result<SessionRow, ApiError> {
+    store::tenant_session(&state.db, OffsetDateTime::now_utc(), tenant_id, id)
         .await?
         .ok_or(ApiError::NotFound("no such session"))
 }
@@ -387,10 +413,10 @@ async fn find(
 /// The tenant's session with this id, if the tenant may manage it, and its node.
 async fn manageable(
     state: &AppState,
-    tenant: &Tenant,
-    id: Result<Path<Uuid>, PathRejection>,
+    tenant_id: Uuid,
+    id: Uuid,
 ) -> Result<(SessionRow, Arc<Node>), ApiError> {
-    let row = find(state, tenant, id).await?;
+    let row = find(state, tenant_id, id).await?;
     if !row.self_service {
         return Err(ApiError::Forbidden {
             code: "not_self_service",
@@ -412,12 +438,19 @@ pub async fn get_session(
     tenant: Tenant,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    let row = find(&state, &tenant, id).await?;
-    Ok(Json(SessionResponse::new(
-        &state,
-        row,
-        OffsetDateTime::now_utc(),
-    )))
+    Ok(Json(
+        get_for(&state, tenant.tenant_id, session_path(id)?).await?,
+    ))
+}
+
+/// One of the tenant's sessions, with its health as of now.
+pub async fn get_for(
+    state: &AppState,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> Result<SessionResponse, ApiError> {
+    let row = find(state, tenant_id, id).await?;
+    Ok(SessionResponse::new(state, row, OffsetDateTime::now_utc()))
 }
 
 /// `POST /v1/sessions/{id}/start`: starts the session's engine (again), for a new QR code or
@@ -428,7 +461,19 @@ pub async fn start_session(
     ctx: RequestContext,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Result<Json<SessionResponse>, ApiError> {
-    let (row, node) = manageable(&state, &tenant, id).await?;
+    Ok(Json(
+        start_for(&state, &tenant.caller(), &ctx, session_path(id)?).await?,
+    ))
+}
+
+/// Starts one of the caller's sessions (again).
+pub async fn start_for(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+    id: Uuid,
+) -> Result<SessionResponse, ApiError> {
+    let (row, node) = manageable(state, caller.tenant_id, id).await?;
     let client = gateway(&node)?;
     match client.start_session(&row.remote_id).await {
         Ok(()) => {}
@@ -438,11 +483,11 @@ pub async fn start_session(
                 "the session is already started or starting, or its node is at capacity",
             ));
         }
-        Err(e) => return Err(node_failed(&state, &node, &e).await),
+        Err(e) => return Err(node_failed(state, &node, &e).await),
     }
     Record {
-        actor: &tenant.actor(),
-        tenant_id: Some(tenant.tenant_id),
+        actor: &caller.actor,
+        tenant_id: Some(caller.tenant_id),
         action: "session.start",
         target: Some(("session", &row.id.to_string())),
         detail: json!({ "node": node.name }),
@@ -452,12 +497,12 @@ pub async fn start_session(
     }
     .write(&state.db)
     .await?;
-    refresh(&state, &node, client, &row.remote_id).await;
+    refresh(state, &node, client, &row.remote_id).await;
     let now = OffsetDateTime::now_utc();
-    let row = store::tenant_session(&state.db, now, tenant.tenant_id, row.id)
+    let row = store::tenant_session(&state.db, now, caller.tenant_id, row.id)
         .await?
         .ok_or(ApiError::NotFound("no such session"))?;
-    Ok(Json(SessionResponse::new(&state, row, now)))
+    Ok(SessionResponse::new(state, row, now))
 }
 
 /// `GET /v1/sessions/{id}/qr`: the QR code to scan with the phone, as the node shows it now.
@@ -466,15 +511,26 @@ pub async fn session_qr(
     tenant: Tenant,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (row, node) = manageable(&state, &tenant, id).await?;
+    Ok(Json(
+        qr_for(&state, tenant.tenant_id, session_path(id)?).await?,
+    ))
+}
+
+/// The QR code of one of the tenant's sessions, as its node shows it now.
+pub async fn qr_for(
+    state: &AppState,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> Result<serde_json::Value, ApiError> {
+    let (row, node) = manageable(state, tenant_id, id).await?;
     match gateway(&node)?.qr_code(&row.remote_id).await {
-        Ok(qr) => Ok(Json(json!({ "qr_code": qr.qr_code, "status": qr.status }))),
+        Ok(qr) => Ok(json!({ "qr_code": qr.qr_code, "status": qr.status })),
         Err(e) if e.status() == Some(400) => Err(ApiError::conflict(
             "qr_not_available",
             "there is no QR code right now: the session is not started, not ready for one yet, \
              or already linked",
         )),
-        Err(e) => Err(node_failed(&state, &node, &e).await),
+        Err(e) => Err(node_failed(state, &node, &e).await),
     }
 }
 
@@ -495,19 +551,33 @@ pub async fn pairing_code(
     body: Result<Json<PairingRequest>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Json(req) = body.map_err(bad_body)?;
+    let id = session_path(id)?;
+    Ok(Json(
+        pairing_for(&state, &tenant.caller(), &ctx, id, req).await?,
+    ))
+}
+
+/// A pairing code for one of the caller's sessions.
+pub async fn pairing_for(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+    id: Uuid,
+    req: PairingRequest,
+) -> Result<serde_json::Value, ApiError> {
     let Some(number) = phone::normalize(&req.phone) else {
         return Err(ApiError::invalid(
             "invalid_phone",
             "`phone` must be a phone number in international format, e.g. 8801712345678",
         ));
     };
-    let (row, node) = manageable(&state, &tenant, id).await?;
+    let (row, node) = manageable(state, caller.tenant_id, id).await?;
     match gateway(&node)?.pairing_code(&row.remote_id, &number).await {
         Ok(pairing) => {
             // Who asked to link which number is worth keeping; the code itself is not.
             Record {
-                actor: &tenant.actor(),
-                tenant_id: Some(tenant.tenant_id),
+                actor: &caller.actor,
+                tenant_id: Some(caller.tenant_id),
                 action: "session.pairing_code",
                 target: Some(("session", &row.id.to_string())),
                 detail: json!({ "phone": number }),
@@ -517,17 +587,17 @@ pub async fn pairing_code(
             }
             .write(&state.db)
             .await?;
-            Ok(Json(json!({
+            Ok(json!({
                 "pairing_code": pairing.pairing_code,
                 "status": pairing.status,
-            })))
+            }))
         }
         Err(e) if matches!(e.status(), Some(400 | 409)) => Err(ApiError::conflict(
             "pairing_not_available",
             "no pairing code right now: the session is not started or already linked, or the \
              number belongs to another session",
         )),
-        Err(e) => Err(node_failed(&state, &node, &e).await),
+        Err(e) => Err(node_failed(state, &node, &e).await),
     }
 }
 
@@ -539,7 +609,17 @@ pub async fn delete_session(
     ctx: RequestContext,
     id: Result<Path<Uuid>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
-    let row = find(&state, &tenant, id).await?;
+    delete_for(&state, &tenant.caller(), &ctx, session_path(id)?).await
+}
+
+/// Deletes one of the caller's sessions on its node and gives it up (`204`).
+pub async fn delete_for(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+    id: Uuid,
+) -> Result<StatusCode, ApiError> {
+    let row = find(state, caller.tenant_id, id).await?;
     if !row.self_service {
         return Err(ApiError::Forbidden {
             code: "not_self_service",
@@ -557,7 +637,7 @@ pub async fn delete_session(
                         "the session is being started or stopped right now; try again in a moment",
                     ));
                 }
-                Err(e) => return Err(node_failed(&state, &node, &e).await),
+                Err(e) => return Err(node_failed(state, &node, &e).await),
             }
             true
         }
@@ -568,12 +648,12 @@ pub async fn delete_session(
     };
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
-    if !store::retire_session(&mut tx, tenant.tenant_id, row.id, now, !deleted_on_node).await? {
+    if !store::retire_session(&mut tx, caller.tenant_id, row.id, now, !deleted_on_node).await? {
         return Err(ApiError::NotFound("no such session"));
     }
     Record {
-        actor: &tenant.actor(),
-        tenant_id: Some(tenant.tenant_id),
+        actor: &caller.actor,
+        tenant_id: Some(caller.tenant_id),
         action: "session.delete",
         target: Some(("session", &row.id.to_string())),
         detail: json!({

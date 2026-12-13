@@ -18,7 +18,7 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::audit::Record;
-use crate::auth::{self, RequestContext, Tenant};
+use crate::auth::{self, Caller, RequestContext, Tenant};
 use crate::config::{self, MAX_MESSAGE_TTL_SECS, MIN_MESSAGE_TTL_SECS};
 use crate::dispatcher::assess_session;
 use crate::error::ApiError;
@@ -82,6 +82,24 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             auth::authenticate,
         ));
+    // The dashboard's accounts API, only when it is enabled.
+    let app_routes = if state.config.app.enabled {
+        crate::app_api::router(&state)
+    } else {
+        Router::new()
+    };
+    // The operator Console, only when it is enabled (it needs the App: operators are its users).
+    let console_routes = if state.config.console.enabled && state.config.app.enabled {
+        crate::console::router(&state)
+    } else {
+        Router::new()
+    };
+    // The payment providers' callbacks, only with billing on.
+    let billing_routes = if state.config.billing.enabled {
+        crate::payments::router()
+    } else {
+        Router::new()
+    };
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -98,6 +116,9 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(META_HOOK_BODY_LIMIT)),
         )
         .merge(tenant_routes)
+        .merge(app_routes)
+        .merge(console_routes)
+        .merge(billing_routes)
         .fallback(|| async { ApiError::NotFound("no such route") })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(TimeoutLayer::with_status_code(
@@ -284,7 +305,7 @@ impl From<MessageView> for MessageResponse {
 }
 
 /// An `Idempotency-Key`: 1–255 printable ASCII characters, as OpenWA accepts.
-fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let Some(value) = headers.get("idempotency-key") else {
         return Ok(None);
     };
@@ -323,7 +344,33 @@ async fn send_message(
 ) -> Result<Response, ApiError> {
     let Json(req) = body.map_err(bad_body)?;
     let key = idempotency_key(&headers)?;
+    let (status, view) = accept(&state, &tenant.caller(), &ctx, key, req).await?;
+    Ok(message_answer(status, MessageResponse::from(view)))
+}
 
+/// The answer to a send: `202` for a new message, `200` with `Idempotent-Replayed: true` for
+/// an existing one.
+pub fn message_answer<T: Serialize>(status: StatusCode, message: T) -> Response {
+    let mut response = (status, Json(message)).into_response();
+    if status == StatusCode::OK {
+        response
+            .headers_mut()
+            .insert(REPLAYED, HeaderValue::from_static("true"));
+    }
+    response
+}
+
+/// Checks and queues a message for the caller: the one path of `POST /v1/messages` and of the
+/// dashboard's test message. Quotas, the queue cap, idempotency and the audit record are
+/// applied here, in one transaction. Answers `202` (new) or `200` (an existing message) with
+/// the message.
+pub async fn accept(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+    key: Option<String>,
+    req: SendRequest,
+) -> Result<(StatusCode, MessageView), ApiError> {
     let recipient = phone::normalize(&req.to).ok_or_else(|| {
         ApiError::invalid(
             "invalid_recipient",
@@ -383,7 +430,7 @@ async fn send_message(
     let now = OffsetDateTime::now_utc();
     let requested = match req.session {
         Some(session) => Some(
-            store::tenant_session(&state.db, now, tenant.tenant_id, session)
+            store::tenant_session(&state.db, now, caller.tenant_id, session)
                 .await?
                 .ok_or_else(|| {
                     ApiError::invalid("unknown_session", "no such session for this tenant")
@@ -396,7 +443,7 @@ async fn send_message(
     if template.is_some() {
         let rows = match requested {
             Some(row) => vec![row],
-            None => store::pool_sessions(&state.db, now, tenant.tenant_id, pool).await?,
+            None => store::pool_sessions(&state.db, now, caller.tenant_id, pool).await?,
         };
         let sendable = rows.iter().any(|row| {
             state
@@ -444,13 +491,14 @@ async fn send_message(
     let message_id = id.to_string();
     let ip = ctx.ip_text();
     let dedupe_window = state.config.limits.dedupe_window_secs;
+    let (actor_type, actor_id, actor_name) = caller.actor.columns();
     let accepted = store::accept_message(
         &state.db,
         &Acceptance {
             message: &NewMessage {
                 id,
-                tenant_id: tenant.tenant_id,
-                api_key_id: tenant.api_key_id,
+                tenant_id: caller.tenant_id,
+                api_key_id: caller.api_key_id,
                 idempotency_key: key.as_deref(),
                 request_hash: &request_hash,
                 recipient: &recipient,
@@ -462,19 +510,19 @@ async fn send_message(
                 expires_at: now + secs(ttl),
             },
             limits: AcceptLimits {
-                messages_per_day: tenant.plan.messages_per_day,
-                messages_per_month: tenant.plan.messages_per_month,
-                max_queued: tenant.plan.max_queued,
+                messages_per_day: caller.plan.messages_per_day,
+                messages_per_month: caller.plan.messages_per_month,
+                max_queued: caller.plan.max_queued,
             },
             day: quota::day_start(now),
             month: quota::month_start(now),
             dedupe_after: (dedupe_window > 0).then(|| now - secs(dedupe_window)),
             audit: &store::AuditEntry {
                 at: now,
-                tenant_id: Some(tenant.tenant_id),
-                actor_type: "api_key",
-                actor_id: Some(&tenant.api_key_id.to_string()),
-                actor_name: Some(&tenant.key_prefix),
+                tenant_id: Some(caller.tenant_id),
+                actor_type,
+                actor_id: actor_id.as_deref(),
+                actor_name,
                 action: "message.create",
                 target_type: Some("message"),
                 target_id: Some(&message_id),
@@ -510,7 +558,7 @@ async fn send_message(
         Accepted::Duplicate(id) => (id, StatusCode::OK),
         Accepted::QuotaExceeded { period, limit } => {
             let left = quota::resets_at(period, now) - now;
-            tracing::info!(tenant_id = %tenant.tenant_id, period = period.as_str(), limit,
+            tracing::info!(tenant_id = %caller.tenant_id, period = period.as_str(), limit,
                 "message refused: quota used up");
             state
                 .metrics
@@ -521,24 +569,37 @@ async fn send_message(
                 retry_after: u64::try_from(left.whole_seconds()).unwrap_or(0) + 1,
             });
         }
+        Accepted::Suspended => {
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "suspended")]);
+            return Err(ApiError::PaymentRequired(
+                "this workspace is suspended: it cannot send messages until it is reinstated \
+                 (reading still works)"
+                    .into(),
+            ));
+        }
+        Accepted::Deleting => {
+            state
+                .metrics
+                .inc(Counter::ApiRefusals, &[("reason", "deleting")]);
+            return Err(ApiError::conflict(
+                "workspace_deleting",
+                "this workspace is being deleted: it cannot send messages (reading still works)",
+            ));
+        }
         Accepted::QueueFull { limit } => {
-            tracing::info!(tenant_id = %tenant.tenant_id, limit, "message refused: queue full");
+            tracing::info!(tenant_id = %caller.tenant_id, limit, "message refused: queue full");
             state
                 .metrics
                 .inc(Counter::ApiRefusals, &[("reason", "queue_full")]);
             return Err(ApiError::QueueFull { limit });
         }
     };
-    let view = store::message_view(&state.db, tenant.tenant_id, id)
+    let view = store::message_view(&state.db, caller.tenant_id, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("message {id} vanished after insert"))?;
-    let mut response = (status, Json(MessageResponse::from(view))).into_response();
-    if status == StatusCode::OK {
-        response
-            .headers_mut()
-            .insert(REPLAYED, HeaderValue::from_static("true"));
-    }
-    Ok(response)
+    Ok((status, view))
 }
 
 async fn get_message(
@@ -631,13 +692,21 @@ async fn list_sessions(
     State(state): State<AppState>,
     tenant: Tenant,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let now = OffsetDateTime::now_utc();
-    let rows = store::tenant_sessions(&state.db, now, tenant.tenant_id).await?;
-    let sessions: Vec<SessionResponse> = rows
-        .into_iter()
-        .map(|row| SessionResponse::new(&state, row, now))
-        .collect();
+    let sessions = sessions_of(&state, tenant.tenant_id).await?;
     Ok(Json(json!({ "sessions": sessions })))
+}
+
+/// The tenant's sessions with their health as of now.
+pub async fn sessions_of(
+    state: &AppState,
+    tenant_id: Uuid,
+) -> Result<Vec<SessionResponse>, ApiError> {
+    let now = OffsetDateTime::now_utc();
+    let rows = store::tenant_sessions(&state.db, now, tenant_id).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| SessionResponse::new(state, row, now))
+        .collect())
 }
 
 // ---- usage and limits --------------------------------------------------------------------------
@@ -655,23 +724,28 @@ async fn get_usage(
     State(state): State<AppState>,
     tenant: Tenant,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(usage(&state, &tenant.caller()).await?))
+}
+
+/// The tenant's plan and where it stands against it (`GET /v1/usage`).
+pub async fn usage(state: &AppState, caller: &Caller) -> Result<serde_json::Value, ApiError> {
     let now = OffsetDateTime::now_utc();
     let (day, month) = store::usage_counts(
         &state.db,
-        tenant.tenant_id,
+        caller.tenant_id,
         quota::day_start(now),
         quota::month_start(now),
     )
     .await?;
-    let waiting = store::waiting_count(&state.db, tenant.tenant_id).await?;
+    let waiting = store::waiting_count(&state.db, caller.tenant_id).await?;
     let sessions = {
         let mut conn = state.db.acquire().await?;
-        store::tenant_session_count(&mut conn, tenant.tenant_id).await?
+        store::tenant_session_count(&mut conn, caller.tenant_id).await?
     };
-    let plan = &tenant.plan;
-    Ok(Json(json!({
+    let plan = &caller.plan;
+    Ok(json!({
         "plan": plan.name,
-        "rate_limit": tenant.rate().map(|r| json!({
+        "rate_limit": auth::plan_rate(plan).map(|r| json!({
             "requests_per_minute": r.per_minute,
             "burst": r.burst,
         })),
@@ -689,7 +763,7 @@ async fn get_usage(
         },
         "queue": { "waiting": waiting, "limit": plan.max_queued },
         "sessions": { "used": sessions, "limit": plan.max_sessions },
-    })))
+    }))
 }
 
 // ---- webhook endpoint --------------------------------------------------------------------------
@@ -718,7 +792,7 @@ pub struct WebhookResponse {
 }
 
 impl WebhookResponse {
-    fn new(row: EndpointRow, now: OffsetDateTime, secret: Option<String>) -> Self {
+    pub fn new(row: EndpointRow, now: OffsetDateTime, secret: Option<String>) -> Self {
         Self {
             url: row.url,
             events: row.events,
@@ -739,14 +813,15 @@ async fn get_webhook(
     State(state): State<AppState>,
     tenant: Tenant,
 ) -> Result<Json<WebhookResponse>, ApiError> {
-    let row = store::endpoint(&state.db, tenant.tenant_id)
+    Ok(Json(webhook_of(&state, tenant.tenant_id).await?))
+}
+
+/// The tenant's endpoint, without its secret. `404` when there is none.
+pub async fn webhook_of(state: &AppState, tenant_id: Uuid) -> Result<WebhookResponse, ApiError> {
+    let row = store::endpoint(&state.db, tenant_id)
         .await?
         .ok_or(ApiError::NotFound("no webhook endpoint is configured"))?;
-    Ok(Json(WebhookResponse::new(
-        row,
-        OffsetDateTime::now_utc(),
-        None,
-    )))
+    Ok(WebhookResponse::new(row, OffsetDateTime::now_utc(), None))
 }
 
 #[derive(Debug, Deserialize)]
@@ -783,6 +858,17 @@ async fn put_webhook(
     body: Result<Json<WebhookRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<WebhookResponse>), ApiError> {
     let Json(req) = body.map_err(bad_body)?;
+    let (status, endpoint) = set_webhook(&state, &tenant.caller(), &ctx, req).await?;
+    Ok((status, Json(endpoint)))
+}
+
+/// Creates (`201`, with the new secret) or changes (`200`) the caller's endpoint.
+pub async fn set_webhook(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+    req: WebhookRequest,
+) -> Result<(StatusCode, WebhookResponse), ApiError> {
     let url = webhooks::validate_url(&req.url, &state.config.webhooks)
         .map_err(|reason| ApiError::invalid("invalid_url", reason))?;
     let types = checked_event_types(req.events)?;
@@ -791,9 +877,10 @@ async fn put_webhook(
     let now = OffsetDateTime::now_utc();
     let secret = webhooks::generate_secret();
     let mut tx = state.db.begin().await?;
+    caller.recheck(&mut tx).await?;
     let (row, created) = store::put_endpoint(
         &mut tx,
-        tenant.tenant_id,
+        caller.tenant_id,
         url.as_str(),
         &types,
         enabled,
@@ -802,8 +889,8 @@ async fn put_webhook(
     )
     .await?;
     Record {
-        actor: &tenant.actor(),
-        tenant_id: Some(tenant.tenant_id),
+        actor: &caller.actor,
+        tenant_id: Some(caller.tenant_id),
         action: "webhook.set",
         // The origin only: a path or query may carry a token, and the record is kept.
         target: Some(("webhook", &webhooks::origin_of(url.as_str()))),
@@ -823,7 +910,7 @@ async fn put_webhook(
     };
     Ok((
         status,
-        Json(WebhookResponse::new(row, now, created.then_some(secret))),
+        WebhookResponse::new(row, now, created.then_some(secret)),
     ))
 }
 
@@ -832,18 +919,28 @@ async fn rotate_webhook_secret(
     tenant: Tenant,
     ctx: RequestContext,
 ) -> Result<Json<WebhookResponse>, ApiError> {
+    Ok(Json(rotate_secret(&state, &tenant.caller(), &ctx).await?))
+}
+
+/// Replaces the caller's signing secret; the answer carries the new one.
+pub async fn rotate_secret(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+) -> Result<WebhookResponse, ApiError> {
     let now = OffsetDateTime::now_utc();
     let secret = webhooks::generate_secret();
     let mut tx = state.db.begin().await?;
-    if !store::rotate_endpoint_secret(&mut *tx, tenant.tenant_id, &secret, now).await? {
+    caller.recheck(&mut tx).await?;
+    if !store::rotate_endpoint_secret(&mut *tx, caller.tenant_id, &secret, now).await? {
         return Err(ApiError::NotFound("no webhook endpoint is configured"));
     }
-    let row = store::endpoint(&mut *tx, tenant.tenant_id)
+    let row = store::endpoint(&mut *tx, caller.tenant_id)
         .await?
         .ok_or(ApiError::NotFound("no webhook endpoint is configured"))?;
     Record {
-        actor: &tenant.actor(),
-        tenant_id: Some(tenant.tenant_id),
+        actor: &caller.actor,
+        tenant_id: Some(caller.tenant_id),
         action: "webhook.rotate_secret",
         target: Some(("webhook", &webhooks::origin_of(&row.url))),
         detail: json!({}),
@@ -854,7 +951,7 @@ async fn rotate_webhook_secret(
     .write(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(WebhookResponse::new(row, now, Some(secret))))
+    Ok(WebhookResponse::new(row, now, Some(secret)))
 }
 
 async fn delete_webhook(
@@ -862,14 +959,24 @@ async fn delete_webhook(
     tenant: Tenant,
     ctx: RequestContext,
 ) -> Result<StatusCode, ApiError> {
+    remove_webhook(&state, &tenant.caller(), &ctx).await
+}
+
+/// Removes the caller's endpoint (`204`); its waiting events become `skipped`.
+pub async fn remove_webhook(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+) -> Result<StatusCode, ApiError> {
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
-    if !store::delete_endpoint(&mut tx, tenant.tenant_id, now).await? {
+    caller.recheck(&mut tx).await?;
+    if !store::delete_endpoint(&mut tx, caller.tenant_id, now).await? {
         return Err(ApiError::NotFound("no webhook endpoint is configured"));
     }
     Record {
-        actor: &tenant.actor(),
-        tenant_id: Some(tenant.tenant_id),
+        actor: &caller.actor,
+        tenant_id: Some(caller.tenant_id),
         action: "webhook.delete",
         target: None,
         detail: json!({}),
@@ -943,7 +1050,7 @@ impl From<DeliveryRow> for DeliveryResponse {
 }
 
 impl EventResponse {
-    fn new(row: EventRow, full: Option<Vec<DeliveryRow>>) -> Self {
+    pub fn new(row: EventRow, full: Option<Vec<DeliveryRow>>) -> Self {
         let pending = row.status == "pending";
         let (payload, deliveries) = match full {
             Some(log) => (
@@ -973,7 +1080,7 @@ impl EventResponse {
 
 const EVENT_STATUSES: [&str; 5] = ["pending", "delivering", "delivered", "failed", "skipped"];
 
-fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
+pub fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
     match limit {
         None => Ok(PAGE_DEFAULT),
         Some(n) if (1..=PAGE_MAX).contains(&n) => Ok(n),
@@ -984,7 +1091,7 @@ fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
     }
 }
 
-fn bad_query(e: &QueryRejection) -> ApiError {
+pub fn bad_query(e: &QueryRejection) -> ApiError {
     ApiError::invalid("invalid_query", e.body_text())
 }
 
@@ -1010,6 +1117,15 @@ async fn list_events(
     query: Result<Query<EventsQuery>, QueryRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Query(q) = query.map_err(|e| bad_query(&e))?;
+    Ok(Json(events_page(&state, tenant.tenant_id, q).await?))
+}
+
+/// A page of the tenant's events, newest first (`GET /v1/events`).
+pub async fn events_page(
+    state: &AppState,
+    tenant_id: Uuid,
+    q: EventsQuery,
+) -> Result<serde_json::Value, ApiError> {
     let limit = page_limit(q.limit)?;
     if let Some(status) = &q.status
         && !EVENT_STATUSES.contains(&status.as_str())
@@ -1030,7 +1146,7 @@ async fn list_events(
     let before = match q.before {
         None => None,
         Some(id) => {
-            let cursor = store::event(&state.db, tenant.tenant_id, id)
+            let cursor = store::event(&state.db, tenant_id, id)
                 .await?
                 .ok_or_else(|| ApiError::invalid("invalid_query", "`before` is not an event"))?;
             Some((cursor.created_at, cursor.id))
@@ -1038,7 +1154,7 @@ async fn list_events(
     };
     let rows = store::list_events(
         &state.db,
-        tenant.tenant_id,
+        tenant_id,
         &EventFilter {
             status: q.status,
             kind: q.kind,
@@ -1056,9 +1172,7 @@ async fn list_events(
         .into_iter()
         .map(|row| EventResponse::new(row, None))
         .collect();
-    Ok(Json(
-        json!({ "events": events, "next_before": next_before }),
-    ))
+    Ok(json!({ "events": events, "next_before": next_before }))
 }
 
 async fn get_event(
@@ -1069,11 +1183,20 @@ async fn get_event(
     let Ok(Path(id)) = id else {
         return Err(ApiError::NotFound("no such event"));
     };
-    let row = store::event(&state.db, tenant.tenant_id, id)
+    Ok(Json(event_of(&state, tenant.tenant_id, id).await?))
+}
+
+/// One of the tenant's events, with its payload and delivery log.
+pub async fn event_of(
+    state: &AppState,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> Result<EventResponse, ApiError> {
+    let row = store::event(&state.db, tenant_id, id)
         .await?
         .ok_or(ApiError::NotFound("no such event"))?;
     let log = store::event_deliveries(&state.db, row.id).await?;
-    Ok(Json(EventResponse::new(row, Some(log))))
+    Ok(EventResponse::new(row, Some(log)))
 }
 
 /// A replay needs somewhere to send to. The endpoint row stays locked for the transaction:
@@ -1108,11 +1231,22 @@ async fn replay_event(
     let Ok(Path(id)) = id else {
         return Err(ApiError::NotFound("no such event"));
     };
+    Ok(Json(replay_one(&state, &tenant.caller(), &ctx, id).await?))
+}
+
+/// Sends one of the caller's events again (`POST /v1/events/{id}/replay`).
+pub async fn replay_one(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+    id: Uuid,
+) -> Result<EventResponse, ApiError> {
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
-    endpoint_for_replay(&mut tx, tenant.tenant_id).await?;
-    let Some(row) = store::replay_event(&mut tx, tenant.tenant_id, id, now).await? else {
-        return Err(match store::event(&mut *tx, tenant.tenant_id, id).await? {
+    caller.recheck(&mut tx).await?;
+    endpoint_for_replay(&mut tx, caller.tenant_id).await?;
+    let Some(row) = store::replay_event(&mut tx, caller.tenant_id, id, now).await? else {
+        return Err(match store::event(&mut *tx, caller.tenant_id, id).await? {
             None => ApiError::NotFound("no such event"),
             Some(_) => ApiError::conflict(
                 "event_in_delivery",
@@ -1121,10 +1255,10 @@ async fn replay_event(
         });
     };
     // The tenant asks for a delivery now: do not make it wait out an earlier failure's pause.
-    store::unpause_endpoint(&mut *tx, tenant.tenant_id, now).await?;
+    store::unpause_endpoint(&mut *tx, caller.tenant_id, now).await?;
     Record {
-        actor: &tenant.actor(),
-        tenant_id: Some(tenant.tenant_id),
+        actor: &caller.actor,
+        tenant_id: Some(caller.tenant_id),
         action: "event.replay",
         target: Some(("event", &id.to_string())),
         detail: json!({ "type": row.kind, "replays": row.replays }),
@@ -1135,7 +1269,7 @@ async fn replay_event(
     .write(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(EventResponse::new(row, None)))
+    Ok(EventResponse::new(row, None))
 }
 
 /// Statuses a bulk replay may select. `delivering` events are with a worker and are left alone.
@@ -1243,19 +1377,32 @@ async fn replay_events(
     body: Result<Json<ReplayRequest>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Json(req) = body.map_err(bad_body)?;
+    Ok(Json(
+        replay_many(&state, &tenant.caller(), &ctx, req).await?,
+    ))
+}
+
+/// Sends many of the caller's events again (`POST /v1/events/replay`).
+pub async fn replay_many(
+    state: &AppState,
+    caller: &Caller,
+    ctx: &RequestContext,
+    req: ReplayRequest,
+) -> Result<serde_json::Value, ApiError> {
     let now = OffsetDateTime::now_utc();
     let mut tx = state.db.begin().await?;
-    let after = replay_position(&mut tx, tenant.tenant_id, req.after).await?;
+    caller.recheck(&mut tx).await?;
+    let after = replay_position(&mut tx, caller.tenant_id, req.after).await?;
     let (filter, limit) = checked_replay(req, after)?;
-    endpoint_for_replay(&mut tx, tenant.tenant_id).await?;
-    let done = store::replay_events(&mut tx, tenant.tenant_id, &filter, limit, now).await?;
+    endpoint_for_replay(&mut tx, caller.tenant_id).await?;
+    let done = store::replay_events(&mut tx, caller.tenant_id, &filter, limit, now).await?;
     let replayed = done.count;
     if replayed > 0 {
-        store::unpause_endpoint(&mut *tx, tenant.tenant_id, now).await?;
+        store::unpause_endpoint(&mut *tx, caller.tenant_id, now).await?;
     }
     Record {
-        actor: &tenant.actor(),
-        tenant_id: Some(tenant.tenant_id),
+        actor: &caller.actor,
+        tenant_id: Some(caller.tenant_id),
         action: "events.replay",
         target: None,
         detail: json!({
@@ -1274,11 +1421,11 @@ async fn replay_events(
     .write(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(json!({
+    Ok(json!({
         "replayed": replayed,
         "more": done.next_after.is_some(),
         "next_after": done.next_after,
-    })))
+    }))
 }
 
 // ---- audit log ---------------------------------------------------------------------------------
@@ -1352,24 +1499,28 @@ async fn list_audit_logs(
     query: Result<Query<AuditQuery>, QueryRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let Query(q) = query.map_err(|e| bad_query(&e))?;
-    let limit = page_limit(q.limit)?;
-    let rows = store::list_audit(
-        &state.db,
-        &AuditFilter {
-            // Always the caller's tenant: a client never sees another tenant's records, nor
-            // those that belong to no tenant.
-            tenant_id: Some(tenant.tenant_id),
-            action: q.action,
-            before: q.before,
-        },
-        limit,
-    )
-    .await?;
+    let filter = AuditFilter {
+        // Always the caller's tenant: a client never sees another tenant's records, nor
+        // those that belong to no tenant.
+        tenant_id: Some(tenant.tenant_id),
+        action: q.action,
+        before: q.before,
+        ..AuditFilter::default()
+    };
+    Ok(Json(audit_page(&state, filter, q.limit).await?))
+}
+
+/// A page of audit records, newest first. `filter.tenant_id` must be the caller's tenant.
+pub async fn audit_page(
+    state: &AppState,
+    filter: AuditFilter,
+    limit: Option<i64>,
+) -> Result<serde_json::Value, ApiError> {
+    let limit = page_limit(limit)?;
+    let rows = store::list_audit(&state.db, &filter, limit).await?;
     let next_before = (i64::try_from(rows.len()).ok() == Some(limit))
         .then(|| rows.last().map(|r| r.id))
         .flatten();
     let records: Vec<AuditResponse> = rows.into_iter().map(Into::into).collect();
-    Ok(Json(
-        json!({ "records": records, "next_before": next_before }),
-    ))
+    Ok(json!({ "records": records, "next_before": next_before }))
 }

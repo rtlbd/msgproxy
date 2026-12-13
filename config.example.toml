@@ -81,6 +81,32 @@ allow_private_addresses = false
 [audit]
 retention_days = 365
 
+# The dashboard's daily message counts (message_stats_daily): every interval_secs one instance
+# counts the last recount_days UTC days again from the messages. `msgproxy stats recount`
+# counts older days again by hand.
+[stats]
+interval_secs = 60
+recount_days = 3
+
+# Data (docs/operations.md#data). Message texts are kept for their plan's retention_days
+# (`plan set --retention-days`, 90 for a new plan, none: forever), then cleared by a job that
+# runs every interval_secs on every instance, in bounded batches: at most
+# retention_batch * retention_max_batches messages each time. A deleted workspace stops
+# sending at once and its data goes deletion_grace_days later (cancellable until then);
+# invoices and payments stay. Exports are built in the background, kept export_link_hours,
+# in the database or, with export_dir, in a directory every instance shares.
+[data]
+interval_secs = 300
+retention_batch = 1000
+retention_max_batches = 50
+deletion_grace_days = 7
+purge_batch = 2000
+purge_max_batches = 50
+# export_dir = "/var/lib/msgproxy/exports"
+export_link_hours = 24
+export_max_rows = 1000000
+export_poll_secs = 5
+
 # On SIGTERM: /readyz answers 503 for drain_delay_secs, then the listener closes and in-flight
 # work gets grace_secs to finish. Give the container at least drain_delay_secs + grace_secs + 5
 # before it is killed (compose: stop_grace_period).
@@ -98,6 +124,66 @@ per_poll = 5
 # "Authorization: Bearer <token>". At least 16 characters.
 # [metrics]
 # token = "change-me-to-a-long-random-string"
+
+# The dashboard's accounts API (/app/v1): sign-up, login, workspaces. Off until enabled; then
+# [email] is required too. docs/app-api.md, docs/operations.md "The dashboard".
+# [app]
+# enabled = true
+# name = "msgproxy"                      # the name people see, e.g. in authenticator apps
+# url = "https://app.example.com"        # where people open the dashboard (no path)
+#                                        # (web/'s dev server: "http://localhost:5173")
+# signup = true
+# workspace_plan = "default"             # the plan of new workspaces; it must exist
+# max_owned_workspaces = 3
+# session_days = 30
+# cookie_secure = true                   # false only for local development over HTTP
+# attempts_per_minute = 20               # per client address: sign-up, login, password reset
+# api_url = "https://api.example.com"    # where programs reach /v1; shown in the App's examples
+# export_max_rows = 100000               # messages in one CSV export of the message log
+#
+# Two-factor login needs secret_key (MSGPROXY_SECRET_KEY), above.
+#
+# [email]
+# from = "msgproxy <no-reply@example.com>"
+# smtp_url = "smtps://user:password@smtp.example.com"   # or MSGPROXY_SMTP_URL
+# log_only = false                       # true: log e-mails instead of sending (development)
+
+# The operator Console (/console/v1): every tenant, node, number and message, for operators.
+# Needs [app]. Operators are made with `msgproxy user operator grant EMAIL` and must have
+# two-factor login on. docs/console-api.md, docs/operations.md "The Console".
+# [console]
+# enabled = true
+# url = "https://console.example.com"    # where operators open it (no path); default: app.url
+# session_hours = 12                     # how long a Console login lasts (1–720)
+
+# Billing (docs/operations.md "Billing"): a trial for every workspace made in the App, invoices,
+# and manual renewal per period through hosted checkouts: SSLCommerz (BDT) and Stripe (USD). No
+# card is stored and nothing renews by itself. Needs [app]. Prices are not set here: set them
+# with `msgproxy plan set NAME --price BDT:month:1500 --public true` or in the Console.
+# [billing]
+# enabled = true
+# trial_days = 14                        # on app.workspace_plan; 0: pay at once
+# grace_days = 7                         # late this long: suspended (sends refused with 402)
+# reminder_days = 3                      # e-mail this long before a trial or period ends
+# interval_secs = 60                     # how often subscriptions are checked
+# currency = "BDT"                       # of new workspaces (BDT or USD); the owner can change it
+# vat_percent = 0                        # added to every invoice, e.g. 15
+# seller_name = "Example Ltd"            # printed on invoices
+# seller_address = "House 1, Road 2, Dhaka"
+# seller_tax_id = "000000000-0000"       # your BIN
+# bank_transfer = "Example Ltd, A/C 0000000, Example Bank; reference: the invoice number"
+# callback_url = "https://app.example.com"   # where providers call back; default: app.url
+#
+# [billing.sslcommerz]
+# store_id = "examplestore"
+# store_password = "…"                   # or MSGPROXY_SSLCOMMERZ_STORE_PASSWORD
+# sandbox = true                         # false: the live gateway
+#
+# [billing.stripe]
+# secret_key = "sk_test_…"               # or MSGPROXY_STRIPE_SECRET_KEY; sk_live_ needs live
+# webhook_secret = "whsec_…"             # or MSGPROXY_STRIPE_WEBHOOK_SECRET
+# live = false
+# tolerance_secs = 300                   # how old a webhook's signature may be
 
 # One block per wa-gateway node. REQUIRED to send anything.
 [[nodes]]

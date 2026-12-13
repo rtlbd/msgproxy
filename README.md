@@ -39,7 +39,9 @@ Status: milestones 1 to 3 and 5 of [the plan](docs/plan.md).
 | Accountability | Audit log of API, CLI and system actions |
 | Providers | wa-gateway (linked devices) and Meta's official Cloud API (templates), chosen by pool |
 
-The SaaS layer (signup, billing, dashboard) comes next.
+The SaaS layer is under way: accounts, workspaces and their members, with the App's pages in
+[`web/`](web) ([docs/dashboard.md](docs/dashboard.md)); billing and the rest of the dashboard
+come next.
 
 ## Run it with Docker
 
@@ -65,8 +67,10 @@ upgrades and every setting: [docs/operations.md](docs/operations.md#behind-cloud
 | | |
 |---|---|
 | [docs/plan.md](docs/plan.md) | Goals, decisions, milestones, risks |
+| [docs/dashboard.md](docs/dashboard.md) | The SaaS dashboard plan: App, Console, billing, what is not in v1 |
 | [docs/architecture.md](docs/architecture.md) | Data model, health score, routing, **delivery semantics** |
 | [docs/api.md](docs/api.md) | HTTP API reference |
+| [docs/app-api.md](docs/app-api.md) | The dashboard's accounts API: sign-up, login, workspaces, members |
 | [docs/operations.md](docs/operations.md) | Deploy, configure, CLI, sizing, development |
 | [docs/networking.md](docs/networking.md) | Private networking (WireGuard) between msgproxy and its nodes |
 

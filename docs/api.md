@@ -280,7 +280,9 @@ Only sessions the tenant created can be linked, restarted or deleted by it
 Creates a session on the gateway node with the fewest sessions that is in use, answering and
 below its capacity, and starts it. **`201 Created`** with the session; `429 session_limit` when
 the plan allows no more (sessions the operator assigned, and sessions being created right now,
-count too); `503 no_node_available` when no node can take one.
+count too); `503 no_node_available` when no node can take one; `409 workspace_deleting` while
+the workspace is being deleted (a session the node was still creating when the deletion began
+is deleted on the node again, with the same answer).
 
 A creation runs to its end once the node has been asked, whatever happens to the request. If
 the request is cut off or times out, look at `GET /v1/sessions` before asking again: the
@@ -616,13 +618,16 @@ What was done with the tenant's account, newest first: who (`actor`), what (`act
 | `api_key` | A client | The key's prefix (`mpk_` + 8 characters), never the key |
 | `operator` | Someone at the msgproxy CLI | Their user name |
 | `system` | msgproxy itself | The component (`recovery`, `circuit-breaker`) |
+| `user` | A person in the dashboard | Their e-mail address |
 
 Actions a tenant sees: `message.create`, `webhook.set`, `webhook.rotate_secret`,
 `webhook.delete`, `event.replay`, `events.replay` (clients and operators); `tenant.create`,
 `session.create`, `session.start`, `session.pairing_code`, `session.delete` (clients);
 `tenant.set_plan`, `key.create`, `key.revoke`, `session.assign`, `session.unassign` (operators);
 `session.recovery_started`, `session.recovery_start`, `session.recovered`,
-`session.recovery_abandoned`, `session.webhook_registered` (system). Only requests that changed something are recorded: a
+`session.recovery_abandoned`, `session.webhook_registered` (system); and what people do in the
+dashboard ([app-api.md](app-api.md#audit-log)), under the same actions and `webhook.test`,
+`messages.export`. Only requests that changed something are recorded: a
 refused request, a read, or a retry that returned an existing message leaves no record. Message
 text, API keys and webhook secrets are never written to the log; of a webhook URL only the
 origin (`https://host`) is, because a path or query may carry a token.

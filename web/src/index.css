@@ -1,0 +1,187 @@
+@import "tailwindcss";
+@import "@fontsource-variable/bricolage-grotesque/wght.css";
+@import "@fontsource/hind-siliguri/400.css";
+@import "@fontsource/hind-siliguri/500.css";
+@import "@fontsource/hind-siliguri/600.css";
+
+/* msgproxy's App. Colours of the delta's paddy fields and jute, not of any messenger's brand:
+   bottle green carries structure, jute marks the one thing in focus, brick is for what breaks. */
+@theme {
+  --color-paddy: #e6ece2;      /* page */
+  --color-leaf: #f7f9f4;       /* surfaces */
+  --color-line: #c7d2c1;       /* rules and borders */
+  --color-bottle: #0f3b2c;     /* structure, primary actions */
+  --color-bottle-2: #1a5a43;   /* hover on bottle */
+  --color-ink: #1f2e27;        /* text */
+  --color-moss: #56685e;       /* secondary text */
+  --color-jute: #d6a419;       /* focus, the active item, the read tick */
+  --color-jute-soft: #f6e7b8;
+  --color-brick: #a8321f;      /* errors, destructive actions */
+  --color-brick-soft: #f6ddd5;
+  --color-sky: #2d6a8e;        /* information */
+  --color-night: #14211b;      /* the Console's frame: the operator's room, after dark */
+
+  --font-display: "Bricolage Grotesque Variable", "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+
+  --radius-field: 6px;
+  --radius-panel: 16px;
+}
+
+@layer base {
+  html {
+    background: var(--color-paddy);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-text-size-adjust: 100%;
+  }
+  body {
+    min-height: 100dvh;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    color: var(--color-bottle);
+    line-height: 1.15;
+    letter-spacing: -0.01em;
+  }
+  /* Keyboard focus is always visible: a jute ring with a bottle edge, legible on both. */
+  :focus-visible {
+    outline: 3px solid var(--color-jute);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  ::selection {
+    background: var(--color-jute-soft);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0s !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The route on the sign-in pages: a message travelling its statuses, once. */
+@keyframes travel {
+  from {
+    offset-distance: 0%;
+  }
+  to {
+    offset-distance: 100%;
+  }
+}
+@keyframes arrive {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Tables on a phone: each row a card, each cell labelled with its column (see Table). Unlayered,
+   so it wins over the cells' utility classes on narrow screens only. */
+@media (width < 40rem) {
+  table.stack-table,
+  table.stack-table tbody,
+  table.stack-table tr,
+  table.stack-table td {
+    display: block;
+    width: 100%;
+  }
+  table.stack-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  table.stack-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 0.625rem;
+  }
+  table.stack-table tr {
+    border: 1px solid var(--color-line);
+    border-radius: 12px;
+    padding: 0.75rem 0.875rem;
+    box-shadow: 0 1px 2px rgb(15 59 44 / 0.05);
+  }
+  /* The label sits in the left column; the cell's own content flows in the right one, as it
+     would in the table (several elements, text and links side by side). */
+  table.stack-table td {
+    position: relative;
+    border: 0;
+    padding: 0.3rem 0 0.3rem calc(min(38%, 9.5rem) + 0.75rem);
+    min-height: 1.9rem;
+    max-width: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
+  }
+  table.stack-table td::before {
+    content: attr(data-label);
+    position: absolute;
+    left: 0;
+    top: 0.42rem;
+    width: min(38%, 9.5rem);
+    font-size: 0.8rem;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--color-moss);
+  }
+  /* The first cell is the card's title; a cell without a heading (actions, an empty row)
+     takes the whole width. */
+  table.stack-table td:first-child,
+  table.stack-table td[data-label=""] {
+    padding-left: 0;
+  }
+  table.stack-table td:first-child::before,
+  table.stack-table td[data-label=""]::before {
+    content: none;
+  }
+  table.stack-table td:first-child {
+    font-weight: 600;
+    padding-bottom: 0.45rem;
+    margin-bottom: 0.2rem;
+    border-bottom: 1px solid color-mix(in oklab, var(--color-line) 60%, transparent);
+  }
+  table.stack-table td:first-child:last-child {
+    border-bottom: 0;
+    margin-bottom: 0;
+    padding-bottom: 0.3rem;
+  }
+  table.stack-table td[data-label=""]:not(:first-child) {
+    padding-top: 0.5rem;
+  }
+  table.stack-table td:empty {
+    display: none;
+  }
+}
+
+/* A row's card is white unless the row has its own background (the current plan, say). */
+@layer base {
+  @media (width < 40rem) {
+    table.stack-table tr {
+      background: white;
+    }
+  }
+}
+
+@media (width < 40rem) {
+  table.stack-table tr[data-folded] {
+    display: none;
+  }
+}

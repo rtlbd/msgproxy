@@ -17,6 +17,11 @@ pub enum Actor {
     Operator { user: String },
     /// msgproxy itself, by component.
     System { component: &'static str },
+    /// A person logged in to the dashboard, by user id and e-mail address.
+    User { id: Uuid, email: String },
+    /// An operator logged in to the Console, by user id and e-mail address. Recorded as
+    /// `operator`, like the CLI, with the user's id.
+    Console { id: Uuid, email: String },
 }
 
 /// One thing that was done. Borrowed pieces are assembled into a [`store::AuditEntry`].
@@ -33,24 +38,29 @@ pub struct Record<'a> {
     pub at: OffsetDateTime,
 }
 
+impl Actor {
+    /// `(actor_type, actor_id, actor_name)` of an audit record.
+    pub fn columns(&self) -> (&'static str, Option<String>, Option<&str>) {
+        match self {
+            Actor::ApiKey { id, prefix } => ("api_key", Some(id.to_string()), Some(prefix)),
+            Actor::Operator { user } => ("operator", None, Some(user)),
+            Actor::System { component } => ("system", None, Some(component)),
+            Actor::User { id, email } => ("user", Some(id.to_string()), Some(email)),
+            Actor::Console { id, email } => ("operator", Some(id.to_string()), Some(email)),
+        }
+    }
+}
+
 impl Record<'_> {
     pub async fn write(&self, db: impl sqlx::PgExecutor<'_>) -> sqlx::Result<()> {
-        let id;
-        let (actor_type, actor_id, actor_name) = match self.actor {
-            Actor::ApiKey { id: key, prefix } => {
-                id = key.to_string();
-                ("api_key", Some(id.as_str()), Some(prefix.as_str()))
-            }
-            Actor::Operator { user } => ("operator", None, Some(user.as_str())),
-            Actor::System { component } => ("system", None, Some(*component)),
-        };
+        let (actor_type, actor_id, actor_name) = self.actor.columns();
         store::insert_audit(
             db,
             &AuditEntry {
                 at: self.at,
                 tenant_id: self.tenant_id,
                 actor_type,
-                actor_id,
+                actor_id: actor_id.as_deref(),
                 actor_name,
                 action: self.action,
                 target_type: self.target.map(|(kind, _)| kind),

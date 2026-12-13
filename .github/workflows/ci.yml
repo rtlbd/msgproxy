@@ -1,8 +1,9 @@
 # CI for msgproxy.
 #
 #   lint (fmt, clippy -D warnings) ─┐
-#   deny (advisories, licenses)   ─┼─> image (Docker build, hadolint)
-#   test (unit + integration on PostgreSQL 17) ─┘
+#   deny (advisories, licenses)   ─┤
+#   test (unit + integration on PostgreSQL 17) ─┼─> image (Docker build, hadolint)
+#   web (the App: licenses, typecheck, lint, tests, build) ─┘
 #
 # Runners: the repository variable RUNS_ON (e.g. ["self-hosted","docker-runner"]) moves the jobs
 # to self-hosted runners; unset uses GitHub-hosted ones. The test job needs a PostgreSQL service
@@ -104,9 +105,43 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --all-targets --locked
 
+  web:
+    name: Web (the App)
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install (from the lockfile)
+        run: npm ci
+
+      - name: Licenses
+        run: npm run licenses
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
   image:
     name: Docker image
-    needs: [lint, deny, test]
+    needs: [lint, deny, test, web]
     runs-on: ${{ fromJSON(vars.RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     steps:

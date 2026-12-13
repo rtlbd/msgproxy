@@ -5,21 +5,35 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accounts;
 pub mod api;
+pub mod app_api;
+pub mod app_billing;
+pub mod app_core;
+pub mod app_data;
 pub mod audit;
 pub mod auth;
+pub mod billing;
 pub mod breaker;
 pub mod config;
+pub mod console;
+pub mod console_billing;
+pub mod data;
+pub mod deletion;
 pub mod dispatcher;
 pub mod error;
 pub mod events;
+pub mod exports;
 pub mod health;
 pub mod hooks;
+pub mod mail;
 pub mod meta;
 pub mod meta_hooks;
 pub mod metrics;
 pub mod nodes;
 pub mod openwa;
+pub mod ops;
+pub mod payments;
 pub mod phone;
 pub mod placement;
 pub mod poller;
@@ -32,7 +46,9 @@ pub mod router;
 pub mod secrets;
 pub mod server;
 pub mod state;
+pub mod stats;
 pub mod store;
+pub mod totp;
 pub mod webhooks;
 
 /// Embedded database migrations (`migrations/`).
