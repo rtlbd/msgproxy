@@ -224,7 +224,7 @@ export function TenantPage() {
               Tenants
             </Link>
           </p>
-          <h1 className="mt-1 flex flex-wrap items-center gap-3 text-[2rem] font-bold">
+          <h1 className="mt-1 flex flex-wrap items-center gap-3 text-[1.6rem] font-bold sm:text-[2rem]">
             {tenant.display_name} <TenantStatusBadge status={tenant.status} />
           </h1>
           <p className="font-mono text-moss">{tenant.name}</p>

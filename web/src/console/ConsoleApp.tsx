@@ -2,7 +2,7 @@
 // mistakes it for a customer's App), and "view as tenant", which shows the App's own pages,
 // read-only, under a banner.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useState, type FormEvent, type ReactNode } from "react";
 import {
   MutationCache,
   QueryCache,
@@ -34,6 +34,7 @@ import { MembersPage } from "../app/pages/workspaces";
 import { safeNext } from "../lib/fragment";
 import { Mark } from "../ui/brand";
 import { Button, Field, Input, Notice, Spinner, cx } from "../ui";
+import { Backdrop, Icon, TabBar, TopBar, drawerClass, useDrawer, type Tab } from "../ui/mobile";
 import { consoleApi, type ConsoleMe } from "./api";
 import { AuditLogPage } from "./pages/audit";
 import { BillingOverviewPage } from "./pages/billing";
@@ -240,15 +241,24 @@ const SECTIONS: { to: string; label: string; end?: boolean }[] = [
   { to: "/operators", label: "Operators" },
 ];
 
+const CONSOLE_TABS: Tab[] = [
+  { to: "/", label: "Overview", icon: "home", end: true },
+  { to: "/tenants", label: "Tenants", icon: "tenants" },
+  { to: "/nodes", label: "Nodes", icon: "nodes" },
+  { to: "/messages", label: "Messages", icon: "messages" },
+];
+
 export function ConsoleShell({ children }: { children?: ReactNode }) {
   const me = useConsoleMe();
   const [open, setOpen] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
   const location = useLocation();
   const [seenPath, setSeenPath] = useState(location.pathname);
   if (seenPath !== location.pathname) {
     setSeenPath(location.pathname);
     setOpen(false);
   }
+  useDrawer(open, close);
   const qc = useQueryClient();
   const navigate = useNavigate();
   const logout = useMutation({
@@ -267,37 +277,45 @@ export function ConsoleShell({ children }: { children?: ReactNode }) {
       >
         Skip to the page
       </a>
-      <div className="sticky top-0 z-30 flex items-center justify-between bg-night px-4 py-3 text-leaf lg:hidden">
-        <Link to="/" className="inline-flex items-center gap-2 rounded">
-          <Mark className="size-7" />
-          <span className="font-display text-lg font-bold">Console</span>
-        </Link>
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls="console-rail"
-          onClick={() => setOpen(!open)}
-          className="min-h-11 rounded-field border border-leaf/30 px-3 font-semibold"
-        >
-          {open ? "Close" : "Menu"}
-        </button>
-      </div>
+      <TopBar
+        tone="night"
+        open={open}
+        onToggle={() => setOpen(!open)}
+        controls="console-rail"
+        brand={
+          <Link to="/" className="inline-flex items-center gap-2 rounded">
+            <Mark className="size-7 text-jute" />
+            <span className="font-display text-lg font-bold">Console</span>
+          </Link>
+        }
+      />
+      <Backdrop open={open} onClose={close} />
       <nav
         id="console-rail"
         aria-label="Console"
         className={cx(
-          "flex-col gap-6 bg-night px-4 py-5 text-leaf lg:sticky lg:top-0 lg:flex lg:h-[calc(100dvh-4px)] lg:py-7",
-          open ? "flex" : "hidden",
+          "flex flex-col gap-6 bg-night px-4 py-5 text-leaf lg:sticky lg:top-0 lg:h-[calc(100dvh-4px)] lg:py-7",
+          drawerClass(open),
         )}
       >
-        <Link to="/" className="hidden items-center gap-2.5 self-start rounded px-2 lg:inline-flex">
-          <Mark className="text-jute" />
-          <span className="leading-tight">
-            <span className="block font-display text-[1.3rem] font-bold tracking-tight">Console</span>
-            <span className="block text-[0.8rem] text-leaf/55">msgproxy, for operators</span>
-          </span>
-        </Link>
-        <ul className="flex flex-col gap-0.5 overflow-y-auto">
+        <div className="flex items-center justify-between">
+          <Link to="/" className="inline-flex items-center gap-2.5 self-start rounded px-2">
+            <Mark className="text-jute" />
+            <span className="leading-tight">
+              <span className="block font-display text-[1.3rem] font-bold tracking-tight">Console</span>
+              <span className="block text-[0.8rem] text-leaf/55">msgproxy, for operators</span>
+            </span>
+          </Link>
+          <button
+            type="button"
+            onClick={close}
+            aria-label="Close the menu"
+            className="grid size-11 place-items-center rounded-full hover:bg-leaf/10 lg:hidden"
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+        <ul className="flex flex-col gap-0.5 lg:overflow-y-auto">
           {SECTIONS.map((s) => (
             <li key={s.to}>
               <NavLink
@@ -334,9 +352,10 @@ export function ConsoleShell({ children }: { children?: ReactNode }) {
           </button>
         </div>
       </nav>
-      <main id="main" tabIndex={-1} className="min-w-0 px-5 py-8 sm:px-8 lg:px-12 lg:py-10">
+      <main id="main" tabIndex={-1} className="min-w-0 px-4 py-6 max-lg:pb-28 sm:px-8 sm:py-8 lg:px-12 lg:py-10">
         <div className="max-w-[72rem]">{children ?? <Outlet />}</div>
       </main>
+      <TabBar label="Console pages" tabs={CONSOLE_TABS} onMore={() => setOpen(true)} moreOpen={open} controls="console-rail" />
     </div>
   );
 }

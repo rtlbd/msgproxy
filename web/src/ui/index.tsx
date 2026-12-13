@@ -162,15 +162,15 @@ export function Panel({
   return (
     <section
       className={cx(
-        "rounded-panel border bg-leaf p-5 sm:p-6",
-        tone === "danger" ? "border-brick/35" : "border-line",
+        "rounded-panel border bg-leaf p-4 shadow-[0_1px_2px_rgba(15,59,44,0.04),0_14px_32px_-22px_rgba(15,59,44,0.28)] sm:p-6",
+        tone === "danger" ? "border-brick/35" : "border-line/80",
         className,
       )}
     >
       {(title || actions) && (
         <header className="mb-4 flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            {title && <h2 className="text-xl font-semibold">{title}</h2>}
+            {title && <h2 className="text-[1.15rem] font-semibold sm:text-xl">{title}</h2>}
             {description && <p className="mt-1 max-w-[62ch] text-[0.95rem] text-moss">{description}</p>}
           </div>
           {actions}
@@ -270,9 +270,9 @@ export function ConfirmDialog({
 
 export function PageHeader({ title, children }: { title: string; children?: ReactNode }) {
   return (
-    <header className="mb-6">
-      <h1 className="text-[2rem] font-bold sm:text-[2.4rem]">{title}</h1>
-      {children && <p className="mt-2 max-w-[60ch] text-moss">{children}</p>}
+    <header className="mb-5 sm:mb-7">
+      <h1 className="text-[1.75rem] font-bold tracking-tight sm:text-[2.4rem]">{title}</h1>
+      {children && <p className="mt-1.5 max-w-[60ch] text-[0.95rem] text-moss sm:mt-2 sm:text-base">{children}</p>}
     </header>
   );
 }
@@ -411,11 +411,51 @@ export function Meter({
   );
 }
 
-/** A table that scrolls sideways on a phone rather than squeezing its columns. */
-export function Table({ children, caption }: { children: ReactNode; caption?: string }) {
+/**
+ * A table. On a phone (narrower than 40rem) every row becomes a card: each cell shows its
+ * column's heading beside it, the first cell is the card's title, and a cell under an empty
+ * heading (actions) takes the full width. `stack={false}` keeps the columns and scrolls sideways
+ * instead, for tables of numbers that read across.
+ */
+export function Table({
+  children,
+  caption,
+  stack = true,
+}: {
+  children: ReactNode;
+  caption?: string;
+  stack?: boolean;
+}) {
+  const ref = useRef<HTMLTableElement>(null);
+  useEffect(() => {
+    const table = ref.current;
+    if (!table || !stack) return;
+    const label = () => {
+      // A heading only screen readers read (the actions column) labels nothing on the card.
+      const heads = Array.from(table.querySelectorAll("thead th")).map((h) => {
+        const copy = h.cloneNode(true) as HTMLElement;
+        copy.querySelectorAll(".sr-only").forEach((e) => e.remove());
+        return (copy.textContent ?? "").trim();
+      });
+      for (const row of Array.from(table.querySelectorAll("tbody tr"))) {
+        let col = 0;
+        for (const cell of Array.from((row as HTMLTableRowElement).cells)) {
+          const span = cell.colSpan || 1;
+          const text = span === 1 ? (heads[col] ?? "") : "";
+          if (cell.getAttribute("data-label") !== text) cell.setAttribute("data-label", text);
+          col += span;
+        }
+      }
+    };
+    label();
+    // Rows come and go with the data; headings change rarely, but cheaply checked.
+    const watch = new MutationObserver(label);
+    watch.observe(table, { childList: true, subtree: true });
+    return () => watch.disconnect();
+  }, [stack]);
   return (
-    <div className="-mx-1 overflow-x-auto px-1">
-      <table className="w-full border-collapse text-left text-[0.95rem]">
+    <div className={cx("-mx-1 px-1", stack ? "max-sm:mx-0 max-sm:px-0 sm:overflow-x-auto" : "overflow-x-auto")}>
+      <table ref={ref} className={cx("w-full border-collapse text-left text-[0.95rem]", stack && "stack-table")}>
         {caption && <caption className="sr-only">{caption}</caption>}
         {children}
       </table>

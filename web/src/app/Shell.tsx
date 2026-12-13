@@ -2,7 +2,7 @@
 // page on paddy. On a phone the rail becomes a drawer behind a menu button.
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate, useParams } from "react-router";
 import { api } from "../api/client";
 import { errorMessage } from "../api/errors";
@@ -11,6 +11,7 @@ import type { Me, Workspace } from "../api/types";
 import { Mark } from "../ui/brand";
 import { BillingBanner } from "./pages/billing";
 import { Button, Notice, Spinner, cx, formatDate } from "../ui";
+import { Backdrop, Icon, TabBar, TopBar, drawerClass, useDrawer, type Tab } from "../ui/mobile";
 
 const LAST_WORKSPACE = "msgproxy.workspace";
 
@@ -68,6 +69,7 @@ function FullPageError({ error, retry }: { error: unknown; retry: () => void }) 
 
 function Shell({ me }: { me: Me }) {
   const [open, setOpen] = useState(false);
+  const close = useCallback(() => setOpen(false), []);
   const location = useLocation();
   // A page change closes the drawer on phones.
   const [seenPath, setSeenPath] = useState(location.pathname);
@@ -75,6 +77,8 @@ function Shell({ me }: { me: Me }) {
     setSeenPath(location.pathname);
     setOpen(false);
   }
+  useDrawer(open, close);
+  const tabs = useTabs(me);
   return (
     <div className="min-h-dvh lg:grid lg:grid-cols-[17rem_1fr]">
       <a
@@ -83,31 +87,50 @@ function Shell({ me }: { me: Me }) {
       >
         Skip to the page
       </a>
-      <div className="sticky top-0 z-30 flex items-center justify-between bg-bottle px-4 py-3 text-leaf lg:hidden">
-        <Link to="/" className="inline-flex items-center gap-2 rounded">
-          <Mark className="size-7" />
-          <span className="font-display text-lg font-bold">msgproxy</span>
-        </Link>
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls="rail"
-          onClick={() => setOpen(!open)}
-          className="min-h-11 rounded-field border border-leaf/30 px-3 font-semibold"
-        >
-          {open ? "Close" : "Menu"}
-        </button>
-      </div>
-      <Rail me={me} open={open} />
-      <main id="main" tabIndex={-1} className="min-w-0 px-5 py-8 sm:px-8 lg:px-12 lg:py-12">
+      <TopBar
+        tone="bottle"
+        open={open}
+        onToggle={() => setOpen(!open)}
+        controls="rail"
+        brand={
+          <Link to="/" className="inline-flex items-center gap-2 rounded">
+            <Mark className="size-7" />
+            <span className="font-display text-lg font-bold">msgproxy</span>
+          </Link>
+        }
+      />
+      <Backdrop open={open} onClose={close} />
+      <Rail me={me} open={open} onClose={close} />
+      <main
+        id="main"
+        tabIndex={-1}
+        className={cx("min-w-0 px-4 py-6 sm:px-8 sm:py-8 lg:px-12 lg:py-12", tabs && "max-lg:pb-28")}
+      >
         {!me.user.email_verified && <VerifyBanner email={me.user.email} />}
         <CurrentBillingBanner me={me} />
         <div className="max-w-[56rem]">
           <Outlet />
         </div>
       </main>
+      {tabs && <TabBar label="Pages" tabs={tabs} onMore={() => setOpen(true)} moreOpen={open} controls="rail" />}
     </div>
   );
+}
+
+/** The phone's tab bar: the workspace's pages used most. Outside a workspace there is none. */
+function useTabs(me: Me): Tab[] | null {
+  const { workspaceId } = useParams();
+  const current = workspaceId ? me.workspaces.find((w) => w.id === workspaceId) : undefined;
+  if (!current) return null;
+  const base = `/w/${current.id}`;
+  return [
+    { to: base, label: "Overview", icon: "home", end: true },
+    { to: `${base}/messages`, label: "Messages", icon: "messages" },
+    { to: `${base}/numbers`, label: "Numbers", icon: "numbers" },
+    atLeast(current.role, "developer")
+      ? { to: `${base}/send`, label: "Send", icon: "send" }
+      : { to: `${base}/usage`, label: "Usage", icon: "usage" },
+  ];
 }
 
 function CurrentBillingBanner({ me }: { me: Me }) {
@@ -165,7 +188,7 @@ function VerifyBanner({ email }: { email: string }) {
   );
 }
 
-function Rail({ me, open }: { me: Me; open: boolean }) {
+function Rail({ me, open, onClose }: { me: Me; open: boolean; onClose: () => void }) {
   const { workspaceId } = useParams();
   // Outside a workspace's pages (the account, say), the last one opened stays in the rail.
   const current = workspaceId
@@ -186,17 +209,27 @@ function Rail({ me, open }: { me: Me; open: boolean }) {
       id="rail"
       aria-label="Main"
       className={cx(
-        "flex-col gap-6 bg-bottle px-4 py-5 text-leaf lg:sticky lg:top-0 lg:flex lg:h-dvh lg:py-7",
-        open ? "flex" : "hidden",
+        "flex flex-col gap-6 bg-bottle px-4 py-5 text-leaf lg:sticky lg:top-0 lg:h-dvh lg:gap-5 lg:py-6",
+        drawerClass(open),
       )}
     >
-      <Link to="/" className="hidden items-center gap-2 self-start rounded px-2 lg:inline-flex">
-        <Mark />
-        <span className="font-display text-[1.35rem] font-bold tracking-tight">msgproxy</span>
-      </Link>
+      <div className="flex items-center justify-between">
+        <Link to="/" className="inline-flex items-center gap-2 self-start rounded px-2">
+          <Mark />
+          <span className="font-display text-[1.35rem] font-bold tracking-tight">msgproxy</span>
+        </Link>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close the menu"
+          className="grid size-11 place-items-center rounded-full hover:bg-leaf/10 lg:hidden"
+        >
+          <Icon name="close" />
+        </button>
+      </div>
       <WorkspaceSwitcher workspaces={me.workspaces} current={current} />
       {current && (
-        <div className="flex flex-col gap-4 overflow-y-auto">
+        <div className="flex flex-col gap-3 lg:overflow-y-auto">
           <ul className="flex flex-col gap-0.5" aria-label="Messages">
             <RailLink to={`/w/${current.id}`} end>
               Overview
@@ -206,7 +239,7 @@ function Rail({ me, open }: { me: Me; open: boolean }) {
             <RailLink to={`/w/${current.id}/inbound`}>Inbound</RailLink>
             {atLeast(current.role, "developer") && <RailLink to={`/w/${current.id}/send`}>Send a test</RailLink>}
           </ul>
-          <ul className="flex flex-col gap-0.5 border-t border-leaf/15 pt-4" aria-label="Integration">
+          <ul className="flex flex-col gap-0.5 border-t border-leaf/15 pt-3" aria-label="Integration">
             {atLeast(current.role, "developer") && (
               <>
                 <RailLink to={`/w/${current.id}/keys`}>API keys</RailLink>
@@ -216,7 +249,7 @@ function Rail({ me, open }: { me: Me; open: boolean }) {
             <RailLink to={`/w/${current.id}/usage`}>Usage</RailLink>
             {atLeast(current.role, "developer") && <RailLink to={`/w/${current.id}/audit`}>Audit log</RailLink>}
           </ul>
-          <ul className="flex flex-col gap-0.5 border-t border-leaf/15 pt-4" aria-label="Workspace">
+          <ul className="flex flex-col gap-0.5 border-t border-leaf/15 pt-3" aria-label="Workspace">
             <RailLink to={`/w/${current.id}/members`}>Members</RailLink>
             {atLeast(current.role, "admin") && <RailLink to={`/w/${current.id}/invitations`}>Invitations</RailLink>}
             {current.role === "owner" && current.billing && <RailLink to={`/w/${current.id}/billing`}>Billing</RailLink>}
@@ -255,7 +288,7 @@ function RailLink({ to, end, children }: { to: string; end?: boolean; children: 
         end={end}
         className={({ isActive }) =>
           cx(
-            "relative flex min-h-10 items-center rounded-field px-3 text-[0.98rem] hover:bg-leaf/8",
+            "relative flex min-h-10 items-center rounded-field px-3 text-[0.98rem] hover:bg-leaf/8 lg:min-h-9",
             isActive
               ? "bg-leaf/10 font-semibold text-leaf before:absolute before:top-2 before:bottom-2 before:left-0 before:w-1 before:rounded-full before:bg-jute"
               : "text-leaf/80",

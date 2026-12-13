@@ -82,6 +82,12 @@ function MessagesView({ workspace }: { workspace: Workspace }) {
   };
   const rows = messages.data?.pages.flatMap((p) => p.messages) ?? [];
   const filtered = Object.keys(filters).length > 0;
+  // On a phone only the recipient and the status show until "More filters" is pressed (or one
+  // of the others is in use).
+  const [more, setMore] = useState(
+    () => !!(filters.session || filters.since || filters.until || filters.idempotency_key || filters.id),
+  );
+  const extra = more ? "" : "max-sm:hidden";
   return (
     <>
       <PageHeader title="Messages">
@@ -107,6 +113,7 @@ function MessagesView({ workspace }: { workspace: Workspace }) {
               </Select>
             )}
           </Field>
+          <div className={extra}>
           <Field label="Number">
             {(p) => (
               <Select {...p} value={draft.session ?? ""} onChange={(e) => setDraft({ ...draft, session: e.target.value })}>
@@ -119,24 +126,36 @@ function MessagesView({ workspace }: { workspace: Workspace }) {
               </Select>
             )}
           </Field>
+          </div>
+          <div className={extra}>
           <Field label="From">
             {(p) => (
               <Input {...p} type="datetime-local" value={rfc3339ToLocal(draft.since)} onChange={(e) => setDraft({ ...draft, since: localToRfc3339(e.target.value) })} />
             )}
           </Field>
+          </div>
+          <div className={extra}>
           <Field label="Until">
             {(p) => (
               <Input {...p} type="datetime-local" value={rfc3339ToLocal(draft.until)} onChange={(e) => setDraft({ ...draft, until: localToRfc3339(e.target.value) })} />
             )}
           </Field>
+          </div>
+          <div className={extra}>
           <Field label="Idempotency key">
             {(p) => <Input {...p} value={draft.idempotency_key ?? ""} onChange={(e) => setDraft({ ...draft, idempotency_key: e.target.value })} />}
           </Field>
+          </div>
+          <div className={extra}>
           <Field label="Message id">
             {(p) => <Input {...p} className="font-mono" value={draft.id ?? ""} onChange={(e) => setDraft({ ...draft, id: e.target.value })} />}
           </Field>
+          </div>
           <div className="flex flex-wrap items-end gap-2 sm:col-span-2 lg:col-span-2">
             <Button type="submit">Show messages</Button>
+            <Button variant="secondary" className="sm:hidden" aria-expanded={more} onClick={() => setMore(!more)}>
+              {more ? "Fewer filters" : "More filters"}
+            </Button>
             {filtered && (
               <Button
                 variant="secondary"
@@ -262,7 +281,7 @@ function MessageBody({ workspace, d }: { workspace: Workspace; d: MessageDetail 
   return (
     <>
       <header className="mb-6 flex flex-wrap items-center gap-3">
-        <h1 className="text-[2rem] font-bold">To +{m.to}</h1>
+        <h1 className="text-[1.6rem] font-bold sm:text-[2rem]">To +{m.to}</h1>
         <StatusPill status={m.status} />
       </header>
       <div className="flex flex-col gap-6">

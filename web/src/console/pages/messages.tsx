@@ -185,7 +185,7 @@ export function ConsoleMessagePage() {
           {d.tenant.name}
         </Link>
       </p>
-      <h1 className="mt-1 mb-6 flex flex-wrap items-center gap-3 text-[2rem] font-bold">
+      <h1 className="mt-1 mb-6 flex flex-wrap items-center gap-3 text-[1.6rem] font-bold sm:text-[2rem]">
         Message to <span className="font-mono">{m.to}</span> <StatusPill status={m.status} />
       </h1>
       <div className="flex flex-col gap-6">
