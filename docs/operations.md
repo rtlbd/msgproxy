@@ -1029,6 +1029,14 @@ restores, and every 5 minutes a check of the archiver). Without `BACKUP_S3_PREFI
    For R2: a bucket, then an API token with "Object Read & Write" on it; the endpoint is
    `https://<account id>.r2.cloudflarestorage.com`. Turn on the bucket's versioning or object
    lock if the provider has it, so that a stolen key cannot erase the backups.
+
+   **The endpoint must not be behind Cloudflare's proxy** (an orange-cloud DNS record in front
+   of a self-hosted Garage or MinIO, say). WAL-G's S3 client signs the `Accept-Encoding`
+   header, Cloudflare rewrites it, and the service answers every request `403 Invalid
+   signature`. Give the S3 API a DNS-only hostname (grey cloud) instead; that also avoids
+   Cloudflare's upload size and time limits. R2's own endpoint is not affected.
+   `ops/backup/test/e2e.sh` can run against such a bucket before you rely on it (its header
+   says how); it uses a folder of its own and deletes it at the end.
 2. **An OpenPGP key pair**, made on your own computer, not on the server:
 
    ```bash

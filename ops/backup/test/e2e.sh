@@ -10,6 +10,12 @@
 #
 # Needs Docker with compose, gpg and moto_server. Uses the compose project msgproxy-e2e and
 # the port S3_PORT (9000) on the host; removes both when it ends.
+#
+# Against a real S3-compatible service instead of moto (an existing bucket; the run uses a
+# folder of its own under E2E_S3_PREFIX, e2e-<time>, and deletes it at the end):
+#   E2E_S3_PREFIX=s3://<bucket>/<folder> E2E_S3_ENDPOINT=https://<host> E2E_S3_REGION=<region> \
+#   E2E_S3_ACCESS_KEY_ID=... E2E_S3_SECRET_ACCESS_KEY=... ops/backup/test/e2e.sh
+# E2E_COMPOSE_FILE adds a compose file of your own (a proxy, a CA certificate).
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -18,8 +24,17 @@ work="$(mktemp -d)"
 export COMPOSE_PROJECT_NAME=msgproxy-e2e
 export WALG_PGP_KEY_PASSPHRASE=e2e-passphrase
 export USER=e2e
-C=(docker compose -f "$work/compose.prod.yaml" -f "$work/compose.test.yaml")
 F=(-f "$work/compose.prod.yaml" -f "$work/compose.test.yaml")
+[ -z "${E2E_COMPOSE_FILE:-}" ] || F+=(-f "$E2E_COMPOSE_FILE")
+C=(docker compose "${F[@]}")
+if [ -n "${E2E_S3_PREFIX:-}" ]; then
+	prefix="${E2E_S3_PREFIX%/}/e2e-$(date -u +%Y%m%dT%H%M%SZ)"
+	endpoint="${E2E_S3_ENDPOINT:?E2E_S3_ENDPOINT}"
+	: "${E2E_S3_ACCESS_KEY_ID:?E2E_S3_ACCESS_KEY_ID}" "${E2E_S3_SECRET_ACCESS_KEY:?E2E_S3_SECRET_ACCESS_KEY}"
+else
+	prefix=s3://msgproxy-backups/e2e
+	endpoint="http://objstore:$port"
+fi
 
 step() { printf '\n### %s\n' "$*"; }
 fail() {
@@ -49,6 +64,10 @@ cleanup() {
 	fi
 	set +e
 	[ -z "${moto:-}" ] || kill "$moto" 2>/dev/null
+	if [ -n "${E2E_S3_PREFIX:-}" ] && [ -e "$work/.env" ]; then
+		"${C[@]}" run --rm --no-deps -T backup sh -c 'for d in clusters/ dumps/; do wal-g st rm "$d"; done' \
+			>/dev/null 2>&1 || echo "could not delete everything in $prefix" >&2
+	fi
 	"${C[@]}" down -v >/dev/null 2>&1
 	docker volume ls -q | grep "^${COMPOSE_PROJECT_NAME}_pgdata_before_restore_" | xargs -r docker volume rm >/dev/null
 	rm -rf "$work"
@@ -73,18 +92,21 @@ gpg --batch --pinentry-mode loopback --passphrase "$WALG_PGP_KEY_PASSPHRASE" --a
 chmod 644 "$work/backup-public.asc" "$work/backup-private.asc"
 cat >"$work/.env" <<ENV
 POSTGRES_PASSWORD=e2e$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
-BACKUP_S3_PREFIX=s3://msgproxy-backups/e2e
-BACKUP_S3_ENDPOINT=http://objstore:$port
-BACKUP_S3_REGION=us-east-1
-BACKUP_S3_ACCESS_KEY_ID=e2e
-BACKUP_S3_SECRET_ACCESS_KEY=e2e
+BACKUP_S3_PREFIX=$prefix
+BACKUP_S3_ENDPOINT=$endpoint
+BACKUP_S3_REGION=${E2E_S3_REGION:-us-east-1}
+BACKUP_S3_ACCESS_KEY_ID=${E2E_S3_ACCESS_KEY_ID:-e2e}
+BACKUP_S3_SECRET_ACCESS_KEY=${E2E_S3_SECRET_ACCESS_KEY:-e2e}
 BACKUP_PGP_PUBLIC_KEY_FILE=./backup-public.asc
 BACKUP_ARCHIVE_TIMEOUT=5
 ENV
-moto_server -H 0.0.0.0 -p "$port" >"$work/moto.log" 2>&1 &
-moto=$!
-for _ in $(seq 50); do curl -sf "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.2; done
-curl -sf -X PUT "http://127.0.0.1:$port/msgproxy-backups" >/dev/null || fail "cannot create the bucket"
+if [ -z "${E2E_S3_PREFIX:-}" ]; then
+	moto_server -H 0.0.0.0 -p "$port" >"$work/moto.log" 2>&1 &
+	moto=$!
+	for _ in $(seq 50); do curl -sf "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.2; done
+	curl -sf -X PUT "http://127.0.0.1:$port/msgproxy-backups" >/dev/null || fail "cannot create the bucket"
+fi
+echo "bucket: $prefix at $endpoint"
 
 step "start: the first base backup and dump are taken at once"
 "${C[@]}" up -d --wait >/dev/null
@@ -95,7 +117,7 @@ echo "cluster $c1"
 grep -q base_ <<<"$(in_bucket "clusters/$c1/basebackups_005/")" || fail "no base backup in clusters/$c1"
 grep -q 'msgproxy-.*\.dump' <<<"$(in_bucket dumps/)" || fail "no dump"
 [ "$(psql_ "SELECT bucket || ' ' || keep_days || ' ' || verify_possible FROM backup_service")" = \
-	"s3://msgproxy-backups/e2e 7 false" ] || fail "the backup service did not record its setup"
+	"$prefix 7 false" ] || fail "the backup service did not record its setup"
 [ "$(psql_ "SELECT count(*) FROM backup_runs WHERE kind = 'backup' AND ok AND cluster = '$c1'
             AND base_name LIKE 'base_%' AND dump_name LIKE 'msgproxy-%.dump' AND dump_bytes > 0
             AND detail IS NULL")" = 1 ] || fail "the first backup is not recorded: $(psql_ 'TABLE backup_runs')"
