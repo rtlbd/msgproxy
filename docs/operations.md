@@ -610,7 +610,7 @@ npm run dev        # http://localhost:5173, sends /app/v1 to msgproxy on 127.0.0
 
 `MSGPROXY_URL` points the dev server elsewhere. `app.url` must be the address the browser
 opens (`http://localhost:5173`): msgproxy refuses changes from any other origin. With
-`email.log_only`, run msgproxy with `RUST_LOG=info,msgproxy=debug` to see the e-mails' links.
+`email.log_only`, run msgproxy with `MSGPROXY_LOG=info,msgproxy=debug` to see the e-mails' links.
 
 **Check**, as CI does (the `web` job):
 
