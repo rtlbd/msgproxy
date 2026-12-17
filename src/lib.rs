@@ -13,6 +13,7 @@ pub mod app_core;
 pub mod app_data;
 pub mod audit;
 pub mod auth;
+pub mod backups;
 pub mod billing;
 pub mod breaker;
 pub mod config;

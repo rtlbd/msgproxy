@@ -2,7 +2,7 @@
 # Backups and restores, end to end, with compose.prod.yaml and a local S3 server (moto):
 #   the first backup; a restore up to a time T (later data gone, a message queued at T ends
 #   unknown); a restore from the newest dump (a new cluster, in its own folder); the weekly
-#   test restore; the retention.
+#   test restore; the retention; and what the backup service records for the Console.
 #
 #   pipx install 'moto[server]'                   # moto_server on PATH
 #   MSGPROXY_IMAGE=msgproxy:dev ops/backup/test/e2e.sh
@@ -46,9 +46,10 @@ cleanup() {
 			tail -n 40 "$log" >&2
 		done
 	fi
-	"${C[@]}" down -v >/dev/null 2>&1 || true
+	set +e
+	[ -z "${moto:-}" ] || kill "$moto" 2>/dev/null
+	"${C[@]}" down -v >/dev/null 2>&1
 	docker volume ls -q | grep "^${COMPOSE_PROJECT_NAME}_pgdata_before_restore_" | xargs -r docker volume rm >/dev/null
-	[ -z "${moto:-}" ] || kill "$moto" 2>/dev/null || true
 	rm -rf "$work"
 	exit $status
 }
@@ -92,6 +93,11 @@ c1="$(cluster)"
 echo "cluster $c1"
 grep -q base_ <<<"$(in_bucket "clusters/$c1/basebackups_005/")" || fail "no base backup in clusters/$c1"
 grep -q 'msgproxy-.*\.dump' <<<"$(in_bucket dumps/)" || fail "no dump"
+[ "$(psql_ "SELECT bucket || ' ' || keep_days || ' ' || verify_possible FROM backup_service")" = \
+	"s3://msgproxy-backups/e2e 7 false" ] || fail "the backup service did not record its setup"
+[ "$(psql_ "SELECT count(*) FROM backup_runs WHERE kind = 'backup' AND ok AND cluster = '$c1'
+            AND base_name LIKE 'base_%' AND dump_name LIKE 'msgproxy-%.dump' AND dump_bytes > 0
+            AND detail IS NULL")" = 1 ] || fail "the first backup is not recorded: $(psql_ 'TABLE backup_runs')"
 
 step "data before T; T; data after T"
 "${C[@]}" exec -T msgproxy msgproxy tenant create before-t >/dev/null
@@ -121,6 +127,9 @@ step "restore up to T"
 grep -q "^${COMPOSE_PROJECT_NAME}_pgdata_before_restore_" <<<"$(docker volume ls -q)" ||
 	fail "no copy of the data directory as it was"
 backup check
+# The backup after the restore is recorded in the restored database.
+[ "$(psql_ "SELECT ok FROM backup_runs ORDER BY id DESC LIMIT 1")" = t ] ||
+	fail "the backup after the restore is not recorded: $(psql_ 'TABLE backup_runs')"
 echo "tenants: $(tenants); the message queued at T: unknown"
 
 step "restore from the newest dump: a new cluster in its own folder"
@@ -142,6 +151,15 @@ step "the weekly test restore"
 with_private_key verify >"$work/verify.log" 2>&1 || fail "verify"
 grep -q 'restored: migration .*, 2 tenant(s)' "$work/verify.log" || fail "verify restored something else"
 grep 'msgproxy-backup: \(restored\|test restore passed\)' "$work/verify.log"
+[ "$(psql_ "SELECT ok FROM backup_runs WHERE kind = 'verify' AND detail LIKE 'restored: %, 2 tenant(s)%'
+            AND dump_name IS NOT NULL")" = t ] || fail "the test restore is not recorded: $(psql_ 'TABLE backup_runs')"
+
+step "a backup that fails is recorded with what failed"
+"${C[@]}" exec -T -e AWS_ENDPOINT=http://objstore:1 -e WALG_S3_MAX_RETRIES=0 backup msgproxy-backup now >"$work/failed.log" 2>&1 &&
+	fail "a backup to an unreachable bucket succeeded"
+[ "$(psql_ "SELECT ok::text || ': ' || detail FROM backup_runs ORDER BY id DESC LIMIT 1")" = \
+	"false: the base backup failed" ] || fail "the failed backup is recorded as: $(psql_ 'TABLE backup_runs')"
+grep 'backup FAILED' "$work/failed.log"
 
 step "the retention (everything before now is past it)"
 before="$(in_bucket dumps/ | grep -o 'msgproxy-[0-9TZ]*\.dump' | sort -u)"

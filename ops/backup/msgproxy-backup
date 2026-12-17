@@ -21,6 +21,10 @@
 #                       private key)
 #   wal-push PATH       PostgreSQL's archive_command
 #
+# The service, `now` and `verify` record in msgproxy's database (tables backup_service and
+# backup_runs) how each job went, for the Console's Backups page and /metrics. Best effort: a
+# backup never fails because the database could not be written.
+#
 # The bucket, under BACKUP_S3_PREFIX:
 #   clusters/<id>/      a cluster's base backups and WAL; <id> is PostgreSQL's system
 #                       identifier, so a new cluster (a dump loaded, a major upgrade) never
@@ -42,10 +46,32 @@ BASE="${WALG_S3_PREFIX:-}"
 BASE="${BASE%/}"
 DUMPS=dumps
 
-log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) msgproxy-backup: $*" >&2; }
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+log() { echo "$(stamp) msgproxy-backup: $*" >&2; }
 die() {
 	log "error: $*"
+	note detail "$*"
 	exit 1
+}
+
+# Notes a fact about the running job (cluster, base, dump, bytes, detail) for its record. Only
+# inside `job`; the last value of each wins.
+note() {
+	[ -n "${JOB_NOTES:-}" ] || return 0
+	printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n' ' ')" >>"$JOB_NOTES"
+}
+noted() { sed -n "s/^$1=//p" "$2" | tail -n 1; }
+
+# Runs SQL from stdin on msgproxy's database (PGHOST, PGDATABASE, ...), with psql variables
+# (-v name=value, read as :'name'). Never fails: sets recorded=1 when it worked.
+record() {
+	if psql -XAtq -v ON_ERROR_STOP=1 "$@" >/dev/null 2>&1; then
+		recorded=1
+	else
+		recorded=0
+		log "could not record this in msgproxy's database (not reachable, or msgproxy not yet" \
+			"migrated to a version with backup_runs)"
+	fi
 }
 
 configured() {
@@ -117,9 +143,12 @@ wal_push() {
 
 base_backup() {
 	id="$(cluster_of "$PGDATA")"
+	note cluster "$id"
 	at_cluster "$id"
 	log "base backup of $PGDATA to clusters/$id"
 	wal-g backup-push "$PGDATA"
+	note base "$(wal-g backup-list --detail | awk 'NR > 1 { print $6, $1 }' | sort | tail -n 1 |
+		cut -d' ' -f2)"
 }
 
 dump() {
@@ -130,7 +159,9 @@ dump() {
 	# The exports' files are a day's copies of data that is in the dump anyway.
 	pg_dump --format=custom --no-owner --exclude-table-data=exports --file="$tmp/$name"
 	pg_restore --list "$tmp/$name" >/dev/null
+	note bytes "$(wc -c <"$tmp/$name" | tr -d ' ')"
 	wal-g st put "$tmp/$name" "$DUMPS/$name"
+	note dump "$name"
 	rm -rf "$tmp"
 }
 
@@ -172,40 +203,121 @@ prune() {
 	done
 }
 
+# A base backup, a dump and the retention. Run it through `job`: every failing command ends it.
 now() {
 	configured
-	if base_backup && dump && prune; then
-		log "backup done"
-		heartbeat ok
-	else
-		log "backup FAILED"
-		heartbeat fail
-		return 1
+	note detail "the base backup failed"
+	base_backup
+	note detail "the dump failed"
+	dump
+	note detail "the retention failed (the backup itself was written)"
+	prune
+	note detail ""
+	log "backup done"
+}
+
+# Runs a job (`backup` now, `verify` verify) in a subshell with errexit on, so that a failing
+# command ends the job and not the service; then records it (backup_runs) and tells
+# BACKUP_HEARTBEAT_URL. Its status is left in job_status. Never call it in a condition (if,
+# ||, &&): the shell would then ignore errexit inside the job too.
+job() {
+	kind="$1"
+	shift
+	# One job at a time in this container: the service's and one run by hand (`exec backup
+	# msgproxy-backup now`, as restore.sh does) would otherwise race, and their dumps can have
+	# the same name.
+	exec 9>"${TMPDIR:-/tmp}/msgproxy-backup.lock"
+	if ! flock -n 9; then
+		log "waiting for the job already running"
+		flock 9
+	fi
+	started="$(stamp)"
+	notes="$(mktemp)"
+	set +e
+	(
+		set -e
+		JOB_NOTES="$notes"
+		"$@"
+	)
+	status=$?
+	set -e
+	ok=true
+	[ "$status" = 0 ] || ok=false
+	[ "$ok" = true ] || log "$kind FAILED: $(noted detail "$notes")"
+	if [ "$ok" = true ]; then heartbeat ok; else heartbeat fail; fi
+	record -v kind="$kind" -v started="$started" -v finished="$(stamp)" -v ok="$ok" \
+		-v cluster="$(noted cluster "$notes")" -v base="$(noted base "$notes")" \
+		-v dump="$(noted dump "$notes")" -v bytes="$(noted bytes "$notes")" \
+		-v detail="$(noted detail "$notes")" <<'SQL'
+INSERT INTO backup_runs (kind, started_at, finished_at, ok, cluster, base_name, dump_name,
+                         dump_bytes, detail)
+VALUES (:'kind', :'started', :'finished', :'ok', nullif(:'cluster', ''), nullif(:'base', ''),
+        nullif(:'dump', ''), nullif(:'bytes', '')::bigint, nullif(:'detail', ''));
+DELETE FROM backup_runs WHERE finished_at < :'finished'::timestamptz - interval '90 days';
+SQL
+	rm -f "$notes"
+	exec 9>&-
+	job_status="$status"
+}
+
+# What is wrong with the backups, in one line; nothing when all is well.
+problem() {
+	failing="$(psql -XAtq -c "SELECT last_failed_time > coalesce(last_archived_time, 'epoch') \
+	                               FROM pg_stat_archiver")"
+	if [ "$failing" = t ]; then
+		echo "WAL archiving fails: $(psql -XAtq -c "SELECT last_failed_wal || ' at ' || \
+		     last_failed_time FROM pg_stat_archiver") (the PostgreSQL log says why)"
+		return 0
+	fi
+	at_cluster "$(cluster_of "$PGDATA")"
+	finish="$(newest_base_finish)"
+	if [ -z "$finish" ]; then
+		echo "there is no base backup of this cluster in the bucket"
+		return 0
+	fi
+	# A day and two hours: one missed daily backup is reported the same day.
+	limit="$(iso $(($(date -u +%s) - 26 * 3600)))"
+	if [ "$(digits "$finish")" -lt "$(digits "$limit")" ]; then
+		echo "the newest base backup is from $finish: older than 26 hours"
 	fi
 }
 
 check() {
 	configured
-	failing="$(psql -XAtq -c "SELECT last_failed_time > coalesce(last_archived_time, 'epoch') \
-	                               FROM pg_stat_archiver")"
-	if [ "$failing" = t ]; then
-		log "WAL archiving FAILS: $(psql -XAtq -c "SELECT last_failed_wal || ' at ' || \
-		     last_failed_time FROM pg_stat_archiver") (the PostgreSQL log says why)"
+	p="$(problem)" || p="the check could not run: the log above says why"
+	[ -z "$p" ] || {
+		log "$p"
 		return 1
-	fi
-	at_cluster "$(cluster_of "$PGDATA")"
-	finish="$(newest_base_finish)"
-	if [ -z "$finish" ]; then
-		log "there is no base backup of this cluster in the bucket"
-		return 1
-	fi
-	# A day and two hours: one missed daily backup is reported the same day.
-	limit="$(iso $(($(date -u +%s) - 26 * 3600)))"
-	if [ "$(digits "$finish")" -lt "$(digits "$limit")" ]; then
-		log "the newest base backup is from $finish: older than 26 hours"
-		return 1
-	fi
-	return 0
+	}
+}
+
+# Tells msgproxy's database how this service is set up (backup_service).
+announce() {
+	verify=false
+	! grep -qs 'PRIVATE KEY BLOCK' "${WALG_PGP_KEY_PATH:-/nonexistent}" || verify=true
+	beat=false
+	[ -z "${BACKUP_HEARTBEAT_URL:-}" ] || beat=true
+	record -v started="$(stamp)" -v bucket="$BASE" -v keep="$KEEP_DAYS" -v at="$AT" \
+		-v day="$VERIFY_DAY" -v verify="$verify" -v beat="$beat" <<'SQL'
+INSERT INTO backup_service (id, started_at, bucket, keep_days, backup_at, verify_day,
+                            verify_possible, heartbeat)
+VALUES (true, :'started', :'bucket', :'keep', :'at', :'day', :'verify', :'beat')
+ON CONFLICT (id) DO UPDATE SET
+    started_at = EXCLUDED.started_at, bucket = EXCLUDED.bucket,
+    keep_days = EXCLUDED.keep_days, backup_at = EXCLUDED.backup_at,
+    verify_day = EXCLUDED.verify_day, verify_possible = EXCLUDED.verify_possible,
+    heartbeat = EXCLUDED.heartbeat, check_ok = NULL, check_detail = NULL, check_at = NULL;
+SQL
+}
+
+# Records the check's result: $1 = the problem, empty when there is none.
+record_check() {
+	ok=true
+	[ -z "$1" ] || ok=false
+	record -v ok="$ok" -v detail="$1" -v at="$(stamp)" <<'SQL'
+UPDATE backup_service SET check_ok = :'ok', check_detail = nullif(:'detail', ''),
+                          check_at = :'at';
+SQL
 }
 
 as_postgres() {
@@ -259,9 +371,13 @@ recover() {
 		"SELECT 'timeline ' || timeline_id FROM pg_control_checkpoint()")"
 }
 
+# A test restore. Run it through `job`: every failing command ends it.
 verify() {
 	configured
-	at_cluster "$(cluster_of "$PGDATA")"
+	note detail "the test restore of the newest base backup failed"
+	id="$(cluster_of "$PGDATA")"
+	note cluster "$id"
+	at_cluster "$id"
 	dir="$(mktemp -d /tmp/msgproxy-verify.XXXXXX)"
 	chmod 700 "$dir"
 	[ "$(id -u)" != 0 ] || chown postgres:postgres "$dir"
@@ -274,16 +390,21 @@ verify() {
 	tenants="$(q 'SELECT count(*) FROM tenants')"
 	messages="$(q 'SELECT count(*) FROM messages')"
 	newest="$(q "SELECT coalesce(max(created_at)::text, 'none') FROM messages")"
-	log "restored: migration $migration, $tenants tenant(s), $messages message(s), newest $newest"
+	restored="restored: migration $migration, $tenants tenant(s), $messages message(s), newest $newest"
+	log "$restored"
 	stop_postgres "$dir"
+	note detail "the newest dump could not be read"
 	name="$(newest_dump)"
 	[ -n "$name" ] || die "there is no dump in the bucket"
+	note dump "$name"
 	at_base
 	as_postgres wal-g st get "$DUMPS/$name" "$dir/check.dump"
 	tables="$(pg_restore --list "$dir/check.dump" | grep -c ' TABLE DATA ')"
 	log "dump $name reads: $tables table(s) with data"
+	note bytes "$(wc -c <"$dir/check.dump" | tr -d ' ')"
 	rm -rf "$dir"
 	trap - EXIT
+	note detail "$restored; the dump reads: $tables table(s) with data"
 	log "test restore passed"
 }
 
@@ -379,7 +500,11 @@ list() {
 run() {
 	if [ -z "$BASE" ]; then
 		log "backups are OFF: set BACKUP_S3_PREFIX (docs/operations.md, \"Backups and restore\")"
-		while :; do sleep 3600; done
+		recorded=0
+		while :; do
+			[ "$recorded" = 1 ] || announce
+			sleep 300
+		done
 	fi
 	configured
 	minute() {
@@ -391,10 +516,21 @@ run() {
 	at="$(minute "$AT")"
 	log "cluster $(cluster_of "$PGDATA"); daily backup at $AT UTC, kept $KEEP_DAYS days," \
 		"test restore on day $VERIFY_DAY of the week"
+	# msgproxy migrates the database when it starts: wait for it (2 minutes at most), so that
+	# the first backup holds its schema and is recorded.
+	tries=0
+	until [ "$(psql -XAtq -c "SELECT to_regclass('backup_runs') IS NOT NULL" 2>/dev/null)" = t ]; do
+		[ "$tries" != 0 ] || log "waiting for msgproxy to migrate the database"
+		tries=$((tries + 1))
+		[ "$tries" -lt 24 ] || break
+		sleep 5
+	done
+	announce
+	announced="$recorded"
 	at_cluster "$(cluster_of "$PGDATA")"
 	if [ -z "$(newest_base_finish)" ]; then
 		log "no base backup of this cluster yet: taking the first one now"
-		(now) || heartbeat fail
+		job backup now
 	fi
 	# Today's run is done when a base backup finished after today's BACKUP_AT (a restart does
 	# not take a second one); otherwise it runs at BACKUP_AT, or now if that has passed.
@@ -404,26 +540,37 @@ run() {
 		last="$(date -u +%F)"
 	fi
 	checked=0
+	reported="none yet"
 	while :; do
 		today="$(date -u +%F)"
 		if [ "$last" != "$today" ] && [ "$(minute "$(date -u +%H:%M)")" -ge "$at" ]; then
 			last="$today"
-			# In a subshell: an error ends the job, not the service.
-			(now) || heartbeat fail
+			job backup now
 			if [ "$(date -u +%u)" != "$VERIFY_DAY" ]; then
 				:
 			elif ! grep -q 'PRIVATE KEY BLOCK' "$WALG_PGP_KEY_PATH"; then
 				log "weekly test restore skipped: this service has only the public key;" \
 					"run msgproxy-backup verify with the private key yourself"
-			elif (verify); then
-				heartbeat ok
 			else
-				heartbeat fail
+				job verify verify
 			fi
 		fi
 		if [ $(($(date -u +%s) - checked)) -ge 300 ]; then
 			checked="$(date -u +%s)"
-			(check) || heartbeat fail
+			if [ "$announced" = 0 ]; then
+				announce
+				announced="$recorded"
+			fi
+			p="$(problem)" || p="the check could not run: the log above says why"
+			if [ -n "$p" ]; then
+				log "$p"
+				heartbeat fail
+			fi
+			# Written when it changes, not every 5 minutes: each write is WAL to archive.
+			if [ "$announced" = 1 ] && [ "$p" != "$reported" ]; then
+				record_check "$p"
+				[ "$recorded" = 0 ] || reported="$p"
+			fi
 		fi
 		sleep 30
 	done
@@ -433,15 +580,21 @@ cmd="${1:-}"
 [ $# -eq 0 ] || shift
 case "$cmd" in
 run) run ;;
-now) now ;;
+now)
+	job backup now
+	exit "$job_status"
+	;;
 list) list ;;
 check) check && log "ok" ;;
-verify) verify ;;
+verify)
+	job verify verify
+	exit "$job_status"
+	;;
 restore-pitr) restore_pitr "$@" ;;
 restore-dump) restore_dump "$@" ;;
 wal-push) wal_push "${1:?wal-push needs a path}" ;;
 *)
-	sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//' >&2
+	sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 	;;
 esac

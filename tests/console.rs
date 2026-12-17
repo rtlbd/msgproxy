@@ -1220,3 +1220,140 @@ async fn a_plans_retention_is_set_in_the_console(db: PgPool) {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
     }
 }
+
+// ---- backups ------------------------------------------------------------------------------------
+
+/// A job of the backup service, as `job` in ops/backup/msgproxy-backup records it.
+async fn backup_run(h: &Harness, kind: &str, ok: bool, finished: OffsetDateTime, cluster: &str) {
+    sqlx::query(
+        "INSERT INTO backup_runs (kind, started_at, finished_at, ok, cluster, base_name, \
+                                  dump_name, dump_bytes, detail) \
+         VALUES ($1, $2, $3, $4, $5, 'base_000000010000000000000004', \
+                 'msgproxy-20261216T213000Z.dump', 4096, $6)",
+    )
+    .bind(kind)
+    .bind(finished - time::Duration::minutes(2))
+    .bind(finished)
+    .bind(ok)
+    .bind(cluster)
+    .bind((!ok).then_some("the dump failed"))
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+}
+
+fn series(text: &str, name_and_labels: &str) -> Option<f64> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(name_and_labels)?.strip_prefix(' '))
+        .map(|v| v.parse().unwrap())
+}
+
+#[sqlx::test]
+async fn the_backups_page_shows_what_the_backup_service_recorded(db: PgPool) {
+    let h = console(db).await;
+    let (console, app, secret) = operator(&h).await;
+
+    // Nothing set up (the test server does not archive its WAL): off, and nothing to fix.
+    let (status, b) = console.get(&h, "/console/v1/backups").await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    assert_eq!(b["state"], "off");
+    assert_eq!(b["problems"], json!([]));
+    assert_eq!(b["service"], Value::Null);
+    assert_eq!(b["archiver"]["mode"], "off");
+    assert!(b["database_bytes"].as_i64().unwrap() > 0, "{b}");
+    assert_eq!(b["runs"], json!([]));
+    assert_eq!(b["window"], Value::Null);
+    let (_, overview) = console.get(&h, "/console/v1/overview").await;
+    assert_eq!(overview["backups"]["state"], "off");
+    let metrics = msgproxy::metrics::gather(&h.state).await;
+    assert_eq!(series(&metrics, "msgproxy_backup_failing"), Some(0.0));
+
+    // What the backup service writes: how it is set up, its jobs.
+    let now = OffsetDateTime::now_utc();
+    sqlx::query(
+        "INSERT INTO backup_service (started_at, bucket, keep_days, backup_at, verify_day, \
+                                     verify_possible, heartbeat, check_ok, check_at) \
+         VALUES ($1, 's3://backups/msgproxy', 7, '21:30', 7, false, true, true, $1)",
+    )
+    .bind(now - time::Duration::days(4))
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    let first = now - time::Duration::days(3);
+    let newest = now - time::Duration::hours(20);
+    backup_run(&h, "backup", true, now - time::Duration::days(12), "old").await;
+    backup_run(&h, "backup", true, first, "7450").await;
+    backup_run(&h, "verify", true, now - time::Duration::days(2), "7450").await;
+    backup_run(&h, "backup", true, newest, "7450").await;
+    backup_run(&h, "backup", false, now - time::Duration::hours(1), "7450").await;
+
+    let (status, b) = console.get(&h, "/console/v1/backups").await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    // PostgreSQL does not archive, and the last backup failed.
+    assert_eq!(b["state"], "failing", "{b}");
+    let problems: Vec<&str> = b["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["text"].as_str().unwrap())
+        .collect();
+    assert!(problems[0].contains("archive_mode is off"), "{problems:?}");
+    assert!(
+        problems[1].starts_with("The last backup") && problems[1].ends_with("the dump failed."),
+        "{problems:?}"
+    );
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert_eq!(b["service"]["bucket"], "s3://backups/msgproxy");
+    assert_eq!(b["service"]["verify_possible"], false);
+    assert_eq!(b["last_backup"]["finished_at"], rfc3339(newest));
+    assert_eq!(b["last_backup"]["dump_bytes"], 4096);
+    assert_eq!(b["last_verify"]["kind"], "verify");
+    // The oldest backup of the same cluster within the retention, to the newest (no WAL).
+    assert_eq!(b["window"]["from"], rfc3339(first));
+    assert_eq!(b["window"]["to"], rfc3339(newest));
+    let runs = b["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 5);
+    assert_eq!(runs[0]["ok"], false);
+    assert_eq!(runs[0]["detail"], "the dump failed");
+    assert_eq!(b["restored"], Value::Null);
+
+    let (_, overview) = console.get(&h, "/console/v1/overview").await;
+    assert_eq!(overview["backups"]["state"], "failing");
+    assert_eq!(overview["backups"]["problems"].as_array().unwrap().len(), 2);
+    assert_eq!(overview["backups"]["last_backup_at"], rfc3339(newest));
+    let metrics = msgproxy::metrics::gather(&h.state).await;
+    assert_eq!(series(&metrics, "msgproxy_backup_failing"), Some(1.0));
+    assert_eq!(
+        series(
+            &metrics,
+            "msgproxy_backup_last_success_timestamp_seconds{kind=\"backup\"}"
+        ),
+        Some(newest.unix_timestamp() as f64)
+    );
+
+    // A restore is shown with who ran `msgproxy after-restore`.
+    let alice = Actor::Operator {
+        user: "alice".into(),
+    };
+    msgproxy::restore::settle(&h.state.db, &alice, now)
+        .await
+        .unwrap();
+    // It ended every login, the operator's too.
+    let (status, _) = console.get(&h, "/console/v1/backups").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let console = console_login(&h, OPERATOR, &secret, 1).await;
+    let (_, b) = console.get(&h, "/console/v1/backups").await;
+    assert_eq!(b["restored"]["by"], "alice", "{b}");
+    assert_eq!(b["restored"]["messages_unknown"], 0);
+
+    // Only the Console's login reaches it, not the App's.
+    let (status, _) = app.get(&h, "/console/v1/backups").await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+fn rfc3339(at: OffsetDateTime) -> String {
+    at.replace_nanosecond(at.microsecond() * 1000)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+}

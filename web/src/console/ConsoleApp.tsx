@@ -43,6 +43,7 @@ import { NodesPage } from "./pages/nodes";
 import { NumbersOverviewPage } from "./pages/numbers";
 import { OperatorsPage } from "./pages/operators";
 import { OverviewBoard } from "./pages/overview";
+import { BackupsPage } from "./pages/backups";
 import { DeletionsPage } from "./pages/deletions";
 import { PlansPage } from "./pages/plans";
 import { TenantPage, TenantsPage } from "./pages/tenants";
@@ -239,6 +240,7 @@ const SECTIONS: { to: string; label: string; end?: boolean }[] = [
   { to: "/webhooks", label: "Webhooks" },
   { to: "/audit", label: "Audit log" },
   { to: "/operators", label: "Operators" },
+  { to: "/backups", label: "Backups" },
 ];
 
 const CONSOLE_TABS: Tab[] = [
@@ -397,6 +399,7 @@ export const routes: RouteObject[] = [
           { path: "/webhooks", element: <WebhooksPage /> },
           { path: "/audit", element: <AuditLogPage /> },
           { path: "/operators", element: <OperatorsPage /> },
+          { path: "/backups", element: <BackupsPage /> },
           { path: "*", element: <NotFound /> },
         ],
       },

@@ -564,6 +564,42 @@ async fn shared_gauges(state: &AppState, out: &mut String) -> sqlx::Result<()> {
         &[],
         events.endpoints_paused,
     );
+
+    // ---- backups ------------------------------------------------------------------------------
+    let backups = crate::backups::status(&state.db, now).await?;
+    header(
+        out,
+        "msgproxy_backup_failing",
+        "gauge",
+        "1 when a restore would lose data or fail: WAL archiving fails, the newest backup is \
+         older than 26 hours, or the last backup or test restore failed (Console, Backups).",
+    );
+    gauge(
+        out,
+        "msgproxy_backup_failing",
+        &[],
+        u8::from(backups.state == crate::backups::State::Failing),
+    );
+    header(
+        out,
+        "msgproxy_backup_last_success_timestamp_seconds",
+        "gauge",
+        "When the newest backup (kind=backup) and test restore (kind=verify) that succeeded \
+         finished, in Unix seconds.",
+    );
+    for (kind, run) in [
+        ("backup", &backups.last_backup),
+        ("verify", &backups.last_verify),
+    ] {
+        if let Some(run) = run {
+            gauge(
+                out,
+                "msgproxy_backup_last_success_timestamp_seconds",
+                &[("kind", kind)],
+                run.finished_at.unix_timestamp(),
+            );
+        }
+    }
     Ok(())
 }
 

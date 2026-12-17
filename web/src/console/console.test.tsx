@@ -12,7 +12,7 @@ import { api } from "../api/client";
 import { KNOWN_ERROR_CODES } from "../api/errors";
 import { apiError, fakeApi } from "../test/http";
 import { makeConsoleQueryClient, routes } from "./ConsoleApp";
-import { amountText, duration, parseAmount, planChange, pointAtConsole, priceChanges, retentionChange, type Plan, type Tenant } from "./api";
+import { amountText, duration, parseAmount, planChange, pointAtConsole, priceChanges, retentionChange, type Backups, type BackupRun, type Overview, type Plan, type Tenant } from "./api";
 import { requester } from "./pages/deletions";
 import { revenueByMonth } from "./pages/billing";
 import { dayBefore } from "./pages/webhooks";
@@ -543,5 +543,115 @@ describe("retention and deletions", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Cancel the deletion" }));
     await screen.findByText(/The deletion is cancelled/);
     expect(calls.some((c) => c.method === "DELETE" && c.path === `/tenants/${acme.id}/deletion`)).toBe(true);
+  });
+});
+
+describe("backups", () => {
+  const run = (id: number, kind: BackupRun["kind"], ok: boolean, finished_at: string): BackupRun => ({
+    id,
+    kind,
+    started_at: finished_at.replace(/:(\d\d)Z$/, ":00Z"),
+    finished_at,
+    ok,
+    cluster: "7450",
+    base_name: "base_000000010000000000000004",
+    dump_name: kind === "backup" && ok ? "msgproxy-20261216T213012Z.dump" : null,
+    dump_bytes: kind === "backup" && ok ? 5_242_880 : null,
+    detail: ok ? (kind === "verify" ? "restored: migration 39, 3 tenant(s)" : null) : "the dump failed",
+  });
+  const healthy: Backups = {
+    at: "2026-12-17T12:00:00Z",
+    state: "ok",
+    problems: [],
+    service: {
+      started_at: "2026-12-14T08:00:00Z",
+      bucket: "s3://backups/msgproxy",
+      keep_days: 7,
+      backup_at: "21:30",
+      verify_day: 7,
+      verify_possible: false,
+      heartbeat: true,
+      check_ok: true,
+      check_detail: null,
+      check_at: "2026-12-17T11:58:00Z",
+    },
+    archiver: {
+      mode: "on",
+      archived_count: 1234,
+      last_archived_wal: "000000010000000000000010",
+      last_archived_at: "2026-12-17T11:59:00Z",
+      failed_count: 0,
+      last_failed_wal: null,
+      last_failed_at: null,
+    },
+    database_bytes: 52_428_800,
+    last_backup: run(3, "backup", true, "2026-12-16T21:31:12Z"),
+    last_verify: run(2, "verify", true, "2026-12-15T10:00:00Z"),
+    window: { from: "2026-12-09T21:31:00Z", to: "2026-12-17T11:59:00Z" },
+    runs: [run(3, "backup", true, "2026-12-16T21:31:12Z"), run(2, "verify", true, "2026-12-15T10:00:00Z")],
+    restored: null,
+  };
+
+  it("says backups work, and what a restore can reach", async () => {
+    fakeApi({ ...me, "GET /backups": { body: healthy } });
+    renderConsole("/backups");
+    expect(await screen.findByText("Backups are working")).toBeInTheDocument();
+    expect(screen.getByText(/A restore can bring back any moment from/)).toBeInTheDocument();
+    expect(screen.getByText("s3://backups/msgproxy")).toBeInTheDocument();
+    expect(screen.getByText(/by hand, with the private key/)).toBeInTheDocument();
+    expect(screen.getByText(/msgproxy-20261216T213012Z.dump \(5(\.0)? MB\)/)).toBeInTheDocument();
+    expect(screen.getByText("restored: migration 39, 3 tenant(s)")).toBeInTheDocument();
+    // Read only: there is nothing to press.
+    expect(screen.queryByRole("button", { name: /back up|restore/i })).not.toBeInTheDocument();
+  });
+
+  it("lists what is wrong, a recent restore, and a failed job", async () => {
+    fakeApi({
+      ...me,
+      "GET /backups": {
+        body: {
+          ...healthy,
+          state: "failing",
+          problems: [
+            { level: "failing", text: "The last backup, 2026-12-17 11:00 UTC, failed: the dump failed." },
+            { level: "warning", text: "No test restore since 2026-12-08 10:00 UTC." },
+          ],
+          runs: [run(4, "backup", false, "2026-12-17T11:00:00Z"), ...healthy.runs],
+          restored: { at: "2026-12-16T08:00:00Z", by: "alice", messages_unknown: 3, tenants: 1, logins_ended: 5 },
+        } satisfies Backups,
+      },
+    });
+    renderConsole("/backups");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Backups need attention now");
+    expect(alert).toHaveTextContent("Now: The last backup, 2026-12-17 11:00 UTC, failed: the dump failed.");
+    expect(alert).toHaveTextContent("No test restore since");
+    expect(screen.getByText(/Restored from a backup/)).toBeInTheDocument();
+    expect(screen.getByText(/alice ran msgproxy after-restore/)).toHaveTextContent(
+      /3 messages that were waiting ended as unknown in 1 workspace, and 5 logins ended/,
+    );
+    expect(screen.getAllByText("failed")).toHaveLength(1);
+  });
+
+  it("says when backups are off, and the overview says so too", async () => {
+    const off: Backups = { ...healthy, state: "off", service: null, archiver: { ...healthy.archiver, mode: "off" }, last_backup: null, last_verify: null, window: null, runs: [] };
+    const overview: Overview = {
+      at: "2026-12-17T12:00:00Z",
+      queue: { queued: 0, sending: 0, due: 0, oldest_due_secs: 0 },
+      sends: { from: "2026-12-17T11:31:00Z", minutes: [], totals: {} },
+      nodes: { total: 1, open: [], disabled: [] },
+      numbers: { assigned: 0, ready: 0, not_ready: [], unassigned: 0 },
+      webhooks: { paused: 0, failing: 0, events_pending: 0, events_delivering: 0 },
+      tenants: { total: 1, suspended: 0 },
+      backups: { state: "off", problems: [], last_backup_at: null },
+    };
+    fakeApi({ ...me, "GET /backups": { body: off }, "GET /overview": { body: overview } });
+    const { router } = renderConsole("/");
+    expect(await screen.findByText("This database is not backed up.")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("link", { name: "See the backups" }));
+    expect(router.state.location.pathname).toBe("/backups");
+    expect(await screen.findByText(/Set BACKUP_S3_PREFIX/)).toBeInTheDocument();
+    expect(screen.getByText("No job recorded yet")).toBeInTheDocument();
+    expect(screen.getByText("not set up")).toBeInTheDocument();
   });
 });

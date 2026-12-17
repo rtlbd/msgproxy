@@ -905,6 +905,8 @@ reports the same value: use `max` (or one instance).
 | `msgproxy_node_sessions{node}`, `msgproxy_node_max_sessions{node}` | gauge | Sessions on the node, and its capacity when it has one |
 | `msgproxy_tenant_events{status}` | gauge | Events not yet delivered: `pending`, `delivering` |
 | `msgproxy_webhook_endpoints_paused` | gauge | Tenant endpoints paused after failures |
+| `msgproxy_backup_failing` | gauge | 1 when a restore would lose data or fail ([Backups and restore](#backups-and-restore)) |
+| `msgproxy_backup_last_success_timestamp_seconds{kind}` | gauge | When the newest `backup` and test restore (`verify`) that succeeded finished |
 | `msgproxy_draining`, `msgproxy_database_up`, `msgproxy_build_info{version}` | gauge | This instance |
 
 No series is per tenant. Worth alerting on:
@@ -921,6 +923,9 @@ No series is per tenant. Worth alerting on:
   for: 5m
 - alert: MsgproxyUncertainSends    # sends whose outcome the gateway could not tell
   expr: sum(rate(msgproxy_send_attempts_total{outcome=~"ambiguous|unknown"}[10m])) > 0.1
+  for: 10m
+- alert: MsgproxyBackupFailing     # the archive fails, or no good backup in 26 hours
+  expr: max(msgproxy_backup_failing) == 1
   for: 10m
 ```
 
@@ -1071,7 +1076,15 @@ restores, and every 5 minutes a check of the archiver). Without `BACKUP_S3_PREFI
    or so. (Giving the service the private key, by pointing `BACKUP_PGP_PUBLIC_KEY_FILE` at it,
    turns the weekly run on, but then the host can read every backup.)
 
-**Knowing that it works.** `BACKUP_HEARTBEAT_URL` (healthchecks.io, Uptime Kuma, …) is called
+**Knowing that it works.** The Console's **Backups** page shows the state (ok, warning,
+failing, off) and why, the newest backup and test restore, the span a restore reaches, the
+setup and the last 30 jobs; its Overview says so when backups fail or are off, and `/metrics`
+has `msgproxy_backup_failing`. The backup service writes these to the database itself
+(`backup_runs`, `backup_service`: each job, its own start, and its check when the result
+changes), best effort: a backup never fails because they could not be written. The page only
+reads; it cannot take or restore a backup. A test restore run by hand (`verify`, above) is
+recorded too, when it can reach the database (with `run`, as above, it can).
+`BACKUP_HEARTBEAT_URL` (healthchecks.io, Uptime Kuma, …) is called
 after each daily backup, and with `/fail` appended when a backup, a test restore or a check
 fails: set the monitor to expect one call a day. `check` fails when the archiver's last attempt
 failed or the newest base backup is older than 26 hours. When the archiver fails, WAL piles up

@@ -6512,3 +6512,130 @@ pub async fn user_memberships(
         .fetch_all(db)
         .await
 }
+
+// ---- backups ----------------------------------------------------------------------------------
+// Written by the backup service (ops/backup/msgproxy-backup); msgproxy only reads them.
+
+/// A job of the backup service: the daily backup, or a test restore.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct BackupRun {
+    pub id: i64,
+    /// `backup` (a base backup, a dump and the retention) or `verify` (a test restore).
+    pub kind: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
+    pub ok: bool,
+    pub cluster: Option<String>,
+    pub base_name: Option<String>,
+    pub dump_name: Option<String>,
+    pub dump_bytes: Option<i64>,
+    pub detail: Option<String>,
+}
+
+macro_rules! backup_runs {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, kind, started_at, finished_at, ok, cluster, base_name, dump_name, \
+                    dump_bytes, detail FROM backup_runs ",
+            $rest
+        )
+    };
+}
+
+/// The newest jobs, newest first.
+pub async fn backup_runs(db: &PgPool, limit: i64) -> sqlx::Result<Vec<BackupRun>> {
+    sqlx::query_as(backup_runs!("ORDER BY finished_at DESC, id DESC LIMIT $1"))
+        .bind(limit)
+        .fetch_all(db)
+        .await
+}
+
+/// The newest job of a kind; with `ok`, the newest that went that way.
+pub async fn newest_backup_run(
+    db: &PgPool,
+    kind: &str,
+    ok: Option<bool>,
+) -> sqlx::Result<Option<BackupRun>> {
+    sqlx::query_as(backup_runs!(
+        "WHERE kind = $1 AND ($2::boolean IS NULL OR ok = $2) \
+         ORDER BY finished_at DESC, id DESC LIMIT 1"
+    ))
+    .bind(kind)
+    .bind(ok)
+    .fetch_optional(db)
+    .await
+}
+
+/// The oldest successful backup of a cluster that finished at or after `since`.
+pub async fn oldest_backup_since(
+    db: &PgPool,
+    cluster: &str,
+    since: OffsetDateTime,
+) -> sqlx::Result<Option<BackupRun>> {
+    sqlx::query_as(backup_runs!(
+        "WHERE kind = 'backup' AND ok AND cluster = $1 AND finished_at >= $2 \
+         ORDER BY finished_at, id LIMIT 1"
+    ))
+    .bind(cluster)
+    .bind(since)
+    .fetch_optional(db)
+    .await
+}
+
+/// The backup service as it last described itself.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct BackupService {
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    pub bucket: String,
+    pub keep_days: i32,
+    pub backup_at: String,
+    pub verify_day: i32,
+    pub verify_possible: bool,
+    pub heartbeat: bool,
+    pub check_ok: Option<bool>,
+    pub check_detail: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub check_at: Option<OffsetDateTime>,
+}
+
+pub async fn backup_service(db: &PgPool) -> sqlx::Result<Option<BackupService>> {
+    sqlx::query_as(
+        "SELECT started_at, bucket, keep_days, backup_at, verify_day, verify_possible, heartbeat, \
+                check_ok, check_detail, check_at \
+         FROM backup_service",
+    )
+    .fetch_optional(db)
+    .await
+}
+
+/// PostgreSQL's WAL archiver (`pg_stat_archiver`), and the size of msgproxy's database.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct Archiver {
+    /// `archive_mode`: `on` when PostgreSQL hands each WAL segment to the backups.
+    pub mode: String,
+    pub archived_count: i64,
+    pub last_archived_wal: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_archived_at: Option<OffsetDateTime>,
+    pub failed_count: i64,
+    pub last_failed_wal: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_failed_at: Option<OffsetDateTime>,
+    #[serde(skip)]
+    pub database_bytes: i64,
+}
+
+pub async fn archiver(db: &PgPool) -> sqlx::Result<Archiver> {
+    sqlx::query_as(
+        "SELECT current_setting('archive_mode') AS mode, archived_count, last_archived_wal, \
+                last_archived_time AS last_archived_at, failed_count, last_failed_wal, \
+                last_failed_time AS last_failed_at, \
+                pg_database_size(current_database()) AS database_bytes \
+         FROM pg_stat_archiver",
+    )
+    .fetch_one(db)
+    .await
+}

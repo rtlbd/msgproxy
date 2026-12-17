@@ -256,6 +256,76 @@ export interface Overview {
   numbers: { assigned: number; ready: number; not_ready: SessionInfo[]; unassigned: number };
   webhooks: { paused: number; failing: number; events_pending: number; events_delivering: number };
   tenants: { total: number; suspended: number };
+  backups: { state: BackupState; problems: BackupProblem[]; last_backup_at: string | null };
+}
+
+/** `off`: not set up; `failing`: a restore would lose data or fail; `warning`: see to it. */
+export type BackupState = "ok" | "warning" | "failing" | "off";
+
+/** What a state means, in a sentence. */
+export const BACKUP_STATE_TITLE: Record<BackupState, string> = {
+  ok: "Backups are working",
+  warning: "Backups are written, with something to see to",
+  failing: "Backups need attention now",
+  off: "Backups are off",
+};
+
+export interface BackupProblem {
+  level: "failing" | "warning";
+  text: string;
+}
+
+/** A job of the backup service: the daily backup, or a test restore. */
+export interface BackupRun {
+  id: number;
+  kind: "backup" | "verify";
+  started_at: string;
+  finished_at: string;
+  ok: boolean;
+  cluster: string | null;
+  base_name: string | null;
+  dump_name: string | null;
+  dump_bytes: number | null;
+  detail: string | null;
+}
+
+export interface Backups {
+  at: string;
+  state: BackupState;
+  problems: BackupProblem[];
+  service: {
+    started_at: string;
+    bucket: string;
+    keep_days: number;
+    backup_at: string;
+    verify_day: number;
+    verify_possible: boolean;
+    heartbeat: boolean;
+    check_ok: boolean | null;
+    check_detail: string | null;
+    check_at: string | null;
+  } | null;
+  archiver: {
+    mode: string;
+    archived_count: number;
+    last_archived_wal: string | null;
+    last_archived_at: string | null;
+    failed_count: number;
+    last_failed_wal: string | null;
+    last_failed_at: string | null;
+  };
+  database_bytes: number;
+  last_backup: BackupRun | null;
+  last_verify: BackupRun | null;
+  window: { from: string; to: string } | null;
+  runs: BackupRun[];
+  restored: {
+    at: string;
+    by: string | null;
+    messages_unknown: number;
+    tenants: number;
+    logins_ended: number;
+  } | null;
 }
 
 export interface TroubledEndpoint {
@@ -313,6 +383,7 @@ export const consoleApi = {
     api.setCsrf(null);
   },
   overview: () => api.request<Overview>("GET", "/overview"),
+  backups: () => api.request<Backups>("GET", "/backups"),
 
   tenants: async () => (await api.request<{ tenants: Tenant[] }>("GET", "/tenants")).tenants,
   tenant: (id: string) => api.request<TenantPage>("GET", `/tenants/${enc(id)}`),

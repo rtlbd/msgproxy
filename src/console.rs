@@ -114,6 +114,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/console/v1/webhooks", get(troubled_webhooks))
         .route("/console/v1/audit-logs", get(audit_logs))
         .route("/console/v1/operators", get(operators))
+        .route("/console/v1/backups", get(backups))
         // Billing (phase 4).
         .merge(crate::console_billing::routes())
         // View as tenant: the App's pages a viewer reads, read-only.
@@ -332,6 +333,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError
         .filter(|e| e.paused_until.is_some_and(|u| u > now))
         .count();
     let tenants = store::list_tenants(&state.db).await?;
+    let backups = crate::backups::status(&state.db, now).await?;
     Ok(Json(json!({
         "at": rfc3339(now),
         "queue": {
@@ -358,7 +360,22 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             "total": tenants.len(),
             "suspended": tenants.iter().filter(|t| t.status == "suspended").count(),
         },
+        "backups": {
+            "state": backups.state,
+            "problems": backups.problems,
+            "last_backup_at": backups.last_backup.map(|b| rfc3339(b.finished_at)),
+        },
     })))
+}
+
+// ---- backups ------------------------------------------------------------------------------------
+
+/// `GET /console/v1/backups`: the state of the database backups. Read only: backups are taken
+/// and restored with the backup service's commands (docs/operations.md).
+async fn backups(State(state): State<AppState>) -> Result<Json<crate::backups::Status>, ApiError> {
+    Ok(Json(
+        crate::backups::status(&state.db, OffsetDateTime::now_utc()).await?,
+    ))
 }
 
 fn minute_of(at: OffsetDateTime) -> OffsetDateTime {

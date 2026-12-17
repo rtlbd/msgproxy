@@ -83,6 +83,7 @@ All below need an operator's login.
 | `GET /console/v1/webhooks` | `{"endpoints": [...]}`: tenants' endpoints that are `failing` or `paused`, with `consecutive_failures`, `paused_until`, the last error and `failed_events` (failed for good, replayable) |
 | `GET /console/v1/audit-logs` | The whole log, every actor type, newest first: `?tenant=`, `?action=`, `?actor_type=api_key\|operator\|system\|user`, `?actor_id=`, `?before=`, `?limit=`, `?reads=true` to include `console.read`. Each record with `tenant_name` |
 | `GET /console/v1/operators` | Read-only: `email`, `name`, `operator_since`, `two_factor_enabled`, `disabled`, `last_seen_at` |
+| `GET /console/v1/backups` | See [Backups](#backups) |
 
 ### Data
 
@@ -130,12 +131,59 @@ The figures of `/metrics`, for people without Grafana, from the same sources:
   "nodes": { "total": 3, "open": [ { … a node … } ], "disabled": [] },
   "numbers": { "assigned": 40, "ready": 38, "not_ready": [ { … a number … } ], "unassigned": 2 },
   "webhooks": { "paused": 1, "failing": 0, "events_pending": 4, "events_delivering": 0 },
-  "tenants": { "total": 25, "suspended": 1 }
+  "tenants": { "total": 25, "suspended": 1 },
+  "backups": { "state": "ok", "problems": [], "last_backup_at": "2026-12-10T21:31:12Z" }
 }
 ```
 
 `sends` counts the calls to nodes' send endpoints in the last 30 minutes, every minute present,
-by outcome (`message_attempts`, every instance's).
+by outcome (`message_attempts`, every instance's). `backups` is the `state` and `problems` of
+[Backups](#backups).
+
+### Backups
+
+The state of the database backups (operations.md, [Backups and restore](operations.md#backups-and-restore)),
+read only: nothing in the Console takes or restores a backup. The backup service records its
+jobs and its setup in the database (`backup_runs`, `backup_service`); PostgreSQL's WAL archiver
+is read live, so a failing archive shows even when that service does not run.
+
+```json
+{
+  "at": "2026-12-17T12:00:00Z",
+  "state": "failing",
+  "problems": [
+    { "level": "failing", "text": "The last backup, 2026-12-17 11:00 UTC, failed: the dump failed." },
+    { "level": "warning", "text": "No test restore since 2026-12-08 10:00 UTC: …" }
+  ],
+  "service": { "started_at": "…", "bucket": "s3://msgproxy-backups/production", "keep_days": 7,
+               "backup_at": "21:30", "verify_day": 7, "verify_possible": false, "heartbeat": true,
+               "check_ok": true, "check_detail": null, "check_at": "…" },
+  "archiver": { "mode": "on", "archived_count": 1234, "last_archived_wal": "…", "last_archived_at": "…",
+                "failed_count": 0, "last_failed_wal": null, "last_failed_at": null },
+  "database_bytes": 52428800,
+  "last_backup": { … a job … },
+  "last_verify": { … a job … },
+  "window": { "from": "2026-12-09T21:31:00Z", "to": "2026-12-17T11:59:00Z" },
+  "runs": [ { "id": 41, "kind": "backup", "started_at": "…", "finished_at": "…", "ok": false,
+              "cluster": "7450…", "base_name": null, "dump_name": null, "dump_bytes": null,
+              "detail": "the dump failed" } ],
+  "restored": { "at": "…", "by": "alice", "messages_unknown": 3, "tenants": 1, "logins_ended": 5 }
+}
+```
+
+| `state` | |
+|---|---|
+| `ok` | A backup in the last 26 hours, the archive works, a test restore in the last 8 days, and failures are reported (`BACKUP_HEARTBEAT_URL`) |
+| `warning` | Backups are written, but: no test restore in 8 days, no heartbeat, or the backup service has not reported to the database |
+| `failing` | A restore would lose data or not work: WAL archiving fails or is off, no backup in 26 hours (or none at all), the last backup or test restore failed, the service runs without a bucket, or its own check fails |
+| `off` | Not set up: no bucket and no archiving |
+
+`problems` says each, worst first. `service` is `null` until the backup service has started
+once against a migrated database. `last_backup` and `last_verify` are the newest jobs that
+succeeded; `runs` the newest 30, of either result. `window` is an estimate of the span a
+restore reaches (from the oldest base backup the retention keeps to the newest archived WAL);
+`msgproxy-backup list` shows what the bucket holds. `restored` is the newest
+`database.after_restore` in the audit log.
 
 ## View as tenant
 

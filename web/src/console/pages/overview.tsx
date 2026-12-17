@@ -6,7 +6,7 @@ import { useId, useState } from "react";
 import { Link } from "react-router";
 import { errorMessage } from "../../api/errors";
 import { Notice, PageHeader, Panel, Spinner, Table, cx, formatCount, relativeTime, td, th } from "../../ui";
-import { consoleApi, duration, type Overview } from "../api";
+import { BACKUP_STATE_TITLE, consoleApi, duration, type Overview } from "../api";
 
 /** Outcomes of a call to a node, in the order they are stacked; colours as the App's chart. */
 export const OUTCOMES = [
@@ -31,7 +31,7 @@ export function OverviewBoard() {
   );
 }
 
-function Figure({ label, value, note, alarm }: { label: string; value: string; note?: string; alarm?: boolean }) {
+export function Figure({ label, value, note, alarm }: { label: string; value: string; note?: string; alarm?: boolean }) {
   return (
     <div
       className={cx(
@@ -55,8 +55,21 @@ function Figure({ label, value, note, alarm }: { label: string; value: string; n
 
 function Board({ o }: { o: Overview }) {
   const oldStuck = o.queue.oldest_due_secs >= 60;
+  const backups = o.backups;
   return (
     <div className="flex flex-col gap-6">
+      {(backups.state === "failing" || backups.state === "off") && (
+        <Notice tone={backups.state === "failing" ? "error" : "warning"} title={BACKUP_STATE_TITLE[backups.state]}>
+          <p>
+            {backups.state === "off"
+              ? "This database is not backed up."
+              : backups.problems.filter((p) => p.level === "failing")[0]?.text}{" "}
+            <Link className="font-semibold underline underline-offset-4" to="/backups">
+              See the backups
+            </Link>
+          </p>
+        </Notice>
+      )}
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
         <Figure
           label="Waiting to be sent"
