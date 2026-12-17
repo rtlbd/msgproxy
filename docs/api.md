@@ -181,7 +181,7 @@ The message as above, current state. `404` for another tenant's message.
 | `delivered` | WhatsApp delivered it to the phone. | no |
 | `read` | The recipient read it. | yes |
 | `failed` | Not sent: refused (`error` has the gateway's reason), `expired`, or `too_many_attempts`. Also when WhatsApp reported a failure after `sent`. | yes |
-| `unknown` | It **may** have been sent: the gateway could not tell. Check the chat before sending it again with a new key. | yes, with one exception: through the official API, a status Meta reports later still corrects it (to `sent`, `delivered`, `read` or `failed`) |
+| `unknown` | It **may** have been sent: the gateway could not tell, or msgproxy's database was restored from a backup taken before the message went (`error` says so). Check the chat before sending it again with a new key. | yes, with one exception: through the official API, a status Meta reports later still corrects it (to `sent`, `delivered`, `read` or `failed`) |
 
 `delivered` and `read` need the provider's webhook (see below). A message that stays `sent` was
 accepted by the gateway; receipts may simply not have arrived.

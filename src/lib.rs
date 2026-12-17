@@ -42,6 +42,7 @@ pub mod quota;
 pub mod ratelimit;
 pub mod recovery;
 pub mod registration;
+pub mod restore;
 pub mod router;
 pub mod secrets;
 pub mod server;

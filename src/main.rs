@@ -83,6 +83,15 @@ enum Command {
     /// The dashboard's users: list them, disable or enable one, make one an operator.
     #[command(subcommand)]
     User(UserCommand),
+    /// After restoring the database from a backup, before `serve`: ends every message that
+    /// may have been sent after the backup was taken as `unknown` (never sending it again), and
+    /// ends every login. Without --yes, only says what it would do. Run it with every msgproxy
+    /// stopped.
+    AfterRestore {
+        /// Make the changes.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Exit 0 when a running server answers its liveness check (for container healthchecks).
     /// Does not read the configuration.
     Healthcheck {
@@ -415,6 +424,7 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Command::AfterRestore { yes } => after_restore(&db, &operator, yes).await,
         Command::Healthcheck { .. } => unreachable!("handled before loading the configuration"),
     }
 }
@@ -437,6 +447,47 @@ fn done<'a>(
         request_id: None,
         at: OffsetDateTime::now_utc(),
     }
+}
+
+async fn after_restore(db: &sqlx::PgPool, operator: &Actor, yes: bool) -> anyhow::Result<()> {
+    // A backup taken before an upgrade has the older schema; the changes need the current one.
+    msgproxy::migrate(db).await?;
+    let when = |at: Option<OffsetDateTime>| {
+        at.and_then(|at| {
+            at.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| "none".to_owned())
+    };
+    let report = if yes {
+        msgproxy::restore::settle(db, operator, OffsetDateTime::now_utc()).await?
+    } else {
+        msgproxy::restore::preview(db).await?
+    };
+    println!("the restored database ends about here (what came later is not in it):");
+    println!("  newest message        {}", when(report.last_message));
+    println!("  newest audit record   {}", when(report.last_audit));
+    println!("  newest payment        {}", when(report.last_payment));
+    let (messages, logins) = if yes {
+        ("ended as unknown", "ended")
+    } else {
+        ("to end as unknown", "to end")
+    };
+    println!(
+        "messages queued or sending, {messages}: {} (in {} workspace(s))",
+        report.messages, report.tenants
+    );
+    println!("logins {logins}: {}", report.logins);
+    if !yes {
+        println!("nothing was changed: run `msgproxy after-restore --yes` to make these changes");
+        return Ok(());
+    }
+    println!(
+        "next: start msgproxy; check payments made after the newest payment above with \
+         SSLCommerz and Stripe, and redo what was done after the backup (keys revoked, tenants \
+         suspended, deletions asked for): docs/operations.md, \"Backups and restore\""
+    );
+    Ok(())
 }
 
 async fn healthcheck(url: &str) -> anyhow::Result<()> {

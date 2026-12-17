@@ -1,0 +1,447 @@
+#!/bin/sh
+# msgproxy-backup: msgproxy's database backups, with WAL-G, to an S3-compatible bucket
+# (Cloudflare R2, AWS S3, MinIO, ...). docs/operations.md, "Backups and restore".
+#
+#   run                 the backup service: a daily base backup and dump at BACKUP_AT (UTC),
+#                       the retention, the archiver's health every 5 minutes, a test restore
+#                       every week (BACKUP_VERIFY_DAY)
+#   now                 a base backup and a dump now, then the retention
+#   list                the clusters' base backups, and the dumps, in the bucket
+#   check               exit 1 when WAL archiving fails or the newest base backup is too old
+#   verify              restore the newest base backup and its WAL into a scratch directory,
+#                       check what it holds, and check that the newest dump reads; changes
+#                       nothing (needs the private key)
+#   restore-pitr [--to TIME] [--cluster ID] [--force]
+#                       restore into $PGDATA, up to TIME (UTC, 2026-12-17T08:30:00Z) or up to
+#                       the end of the archive, from the cluster ID or the one backed up last;
+#                       run with PostgreSQL stopped, as root, on the postgres service
+#                       (ops/backup/restore.sh does) (needs the private key)
+#   restore-dump NAME|latest
+#                       load a dump into the empty database of a fresh PostgreSQL (needs the
+#                       private key)
+#   wal-push PATH       PostgreSQL's archive_command
+#
+# The bucket, under BACKUP_S3_PREFIX:
+#   clusters/<id>/      a cluster's base backups and WAL; <id> is PostgreSQL's system
+#                       identifier, so a new cluster (a dump loaded, a major upgrade) never
+#                       mixes its WAL with an older one's
+#   dumps/              the daily dumps
+#
+# Configuration, from compose.prod.yaml: WALG_S3_PREFIX, AWS_ENDPOINT, AWS_REGION,
+# AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_S3_FORCE_PATH_STYLE, WALG_PGP_KEY_PATH (the
+# public key to back up; the private one, with WALG_PGP_KEY_PASSPHRASE, to restore); PGHOST,
+# PGUSER, PGPASSWORD, PGDATABASE; BACKUP_AT, BACKUP_KEEP_DAYS, BACKUP_VERIFY_DAY,
+# BACKUP_HEARTBEAT_URL.
+set -eu
+
+KEEP_DAYS="${BACKUP_KEEP_DAYS:-7}"
+AT="${BACKUP_AT:-21:30}"
+VERIFY_DAY="${BACKUP_VERIFY_DAY:-7}" # 1 = Monday ... 7 = Sunday
+PGDATA="${PGDATA:-/var/lib/postgresql/data}"
+BASE="${WALG_S3_PREFIX:-}"
+BASE="${BASE%/}"
+DUMPS=dumps
+
+log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) msgproxy-backup: $*" >&2; }
+die() {
+	log "error: $*"
+	exit 1
+}
+
+configured() {
+	[ -n "$BASE" ] || die "backups are not configured: set BACKUP_S3_PREFIX"
+	[ -s "${WALG_PGP_KEY_PATH:-/nonexistent}" ] ||
+		die "no key in ${WALG_PGP_KEY_PATH:-WALG_PGP_KEY_PATH}: backups are only written encrypted"
+}
+
+# WAL-G works on the bucket's top (the dumps) or on one cluster's folder. A function run in
+# $(...) sets it only in that subshell: set it again before using WAL-G afterwards.
+at_base() { export WALG_S3_PREFIX="$BASE"; }
+at_cluster() { export WALG_S3_PREFIX="$BASE/clusters/$1"; }
+
+# The system identifier of the cluster in a data directory.
+cluster_of() {
+	id="$(pg_controldata "$1" 2>/dev/null | sed -n 's/^Database system identifier: *//p')"
+	[ -n "$id" ] || die "cannot read the cluster in $1 (pg_controldata)"
+	echo "$id"
+}
+
+# The clusters with a folder in the bucket.
+clusters() {
+	at_base
+	wal-g st ls clusters/ 2>/dev/null | awk '$1 == "dir" { sub("/$", "", $NF); print $NF }'
+}
+
+# Tells BACKUP_HEARTBEAT_URL (healthchecks.io and the like) that a job succeeded, or with
+# /fail that it did not. Never fails the job.
+heartbeat() {
+	[ -n "${BACKUP_HEARTBEAT_URL:-}" ] || return 0
+	url="${BACKUP_HEARTBEAT_URL%/}"
+	[ "$1" = ok ] || url="$url/fail"
+	wget -q -T 10 -O /dev/null "$url" 2>/dev/null || log "heartbeat $url did not answer"
+}
+
+# The digits of a time: a number that sorts like the time (20261217T052956Z,
+# 2026-12-17T05:29:56Z, 2026-12-17 05:29:56).
+digits() { echo "$1" | tr -cd 0-9 | cut -c1-14; }
+
+epoch_days_ago() { echo $(($(date -u +%s) - $1 * 86400)); }
+iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+
+# The newest base backup's finish time (RFC 3339, UTC) in the current folder, empty when there
+# is none.
+newest_base_finish() {
+	wal-g backup-list --detail 2>/dev/null | awk 'NR > 1 { print $6 }' | sort | tail -n 1
+}
+
+# The cluster whose newest base backup is the newest in the bucket.
+newest_cluster() {
+	best=""
+	best_at=0
+	for id in $(clusters); do
+		at_cluster "$id"
+		finish="$(newest_base_finish)"
+		[ -n "$finish" ] || continue
+		if [ "$(digits "$finish")" -gt "$best_at" ]; then
+			best="$id"
+			best_at="$(digits "$finish")"
+		fi
+	done
+	echo "$best"
+}
+
+wal_push() {
+	at_cluster "$(cluster_of "$PGDATA")"
+	exec wal-g wal-push "$1"
+}
+
+base_backup() {
+	id="$(cluster_of "$PGDATA")"
+	at_cluster "$id"
+	log "base backup of $PGDATA to clusters/$id"
+	wal-g backup-push "$PGDATA"
+}
+
+dump() {
+	at_base
+	name="msgproxy-$(date -u +%Y%m%dT%H%M%SZ).dump"
+	tmp="$(mktemp -d)"
+	log "dump $DUMPS/$name"
+	# The exports' files are a day's copies of data that is in the dump anyway.
+	pg_dump --format=custom --no-owner --exclude-table-data=exports --file="$tmp/$name"
+	pg_restore --list "$tmp/$name" >/dev/null
+	wal-g st put "$tmp/$name" "$DUMPS/$name"
+	rm -rf "$tmp"
+}
+
+# The dumps in the bucket, oldest first, by file name.
+dumps() {
+	at_base
+	wal-g st ls "$DUMPS/" 2>/dev/null | grep -o 'msgproxy-[0-9]\{8\}T[0-9]\{6\}Z\.dump[^ ]*' | sort -u
+}
+
+newest_dump() { dumps | tail -n 1; }
+
+# Keeps what restores any moment of the last KEEP_DAYS days: every base backup of the last
+# KEEP_DAYS + 1 days (the oldest one starts the window) and the WAL after it, and the dumps
+# of the last KEEP_DAYS + 1 days. Older ones are deleted, and so is the folder of another
+# cluster (one replaced by a restored dump) that has not been written to in that time.
+prune() {
+	current="$(cluster_of "$PGDATA")"
+	cutoff="$(iso "$(epoch_days_ago $((KEEP_DAYS + 1)))")"
+	at_cluster "$current"
+	log "deleting base backups and WAL older than the newest base backup before $cutoff"
+	wal-g delete retain FULL 1 --after "$cutoff" --use-sentinel-time --confirm
+	for id in $(clusters); do
+		[ "$id" != "$current" ] || continue
+		at_base
+		newest="$(wal-g st ls -r "clusters/$id/" 2>/dev/null |
+			awk '$1 == "obj" { print $3 "T" $4 }' | sort | tail -n 1)"
+		if [ -z "$newest" ] || [ "$(digits "$newest")" -lt "$(digits "$cutoff")" ]; then
+			log "deleting clusters/$id: an older cluster, last written ${newest:-never}"
+			wal-g st rm "clusters/$id/"
+		fi
+	done
+	stamp="$(digits "$cutoff")"
+	for name in $(dumps); do
+		if [ "$(digits "${name#msgproxy-}")" -lt "$stamp" ]; then
+			log "deleting $DUMPS/$name"
+			at_base
+			wal-g st rm "$DUMPS/$name"
+		fi
+	done
+}
+
+now() {
+	configured
+	if base_backup && dump && prune; then
+		log "backup done"
+		heartbeat ok
+	else
+		log "backup FAILED"
+		heartbeat fail
+		return 1
+	fi
+}
+
+check() {
+	configured
+	failing="$(psql -XAtq -c "SELECT last_failed_time > coalesce(last_archived_time, 'epoch') \
+	                               FROM pg_stat_archiver")"
+	if [ "$failing" = t ]; then
+		log "WAL archiving FAILS: $(psql -XAtq -c "SELECT last_failed_wal || ' at ' || \
+		     last_failed_time FROM pg_stat_archiver") (the PostgreSQL log says why)"
+		return 1
+	fi
+	at_cluster "$(cluster_of "$PGDATA")"
+	finish="$(newest_base_finish)"
+	if [ -z "$finish" ]; then
+		log "there is no base backup of this cluster in the bucket"
+		return 1
+	fi
+	# A day and two hours: one missed daily backup is reported the same day.
+	limit="$(iso $(($(date -u +%s) - 26 * 3600)))"
+	if [ "$(digits "$finish")" -lt "$(digits "$limit")" ]; then
+		log "the newest base backup is from $finish: older than 26 hours"
+		return 1
+	fi
+	return 0
+}
+
+as_postgres() {
+	if [ "$(id -u)" = 0 ]; then gosu postgres "$@"; else "$@"; fi
+}
+
+# psql on the socket of a PostgreSQL started here: $1 = its directory, $2 = database, $3 = SQL.
+# The superuser is the one the image made (POSTGRES_USER), or PGUSER.
+local_psql() {
+	as_postgres psql -XAtq -h "$1" -p 5432 -U "${PGUSER:-${POSTGRES_USER:-postgres}}" -d "$2" -c "$3"
+}
+
+stop_postgres() { as_postgres pg_ctl -D "$1" stop -m fast -w >/dev/null; }
+
+# Runs PostgreSQL on a restored data directory, without listening, until recovery ends; then
+# leaves it running. $1 = data directory, $2 = recovery target time (RFC 3339) or empty,
+# $3 = "archive" to archive the new timeline (a real restore) or empty (a test).
+recover() {
+	dir="$1"
+	target="$2"
+	mode="$3"
+	set -- -D "$dir" -c listen_addresses= -c "unix_socket_directories=$dir" -c port=5432 \
+		-c 'restore_command=wal-g wal-fetch %f %p' -c recovery_target_timeline=latest
+	if [ -n "$target" ]; then
+		# PostgreSQL reads 2026-12-17 08:30:00+00, not the RFC 3339 form.
+		pgtime="$(echo "$target" | sed 's/T/ /; s/Z$/+00/')"
+		set -- "$@" -c "recovery_target_time=$pgtime" -c recovery_target_action=promote
+	fi
+	if [ "$mode" = archive ]; then
+		set -- "$@" -c archive_mode=on -c 'archive_command=msgproxy-backup wal-push %p'
+	else
+		set -- "$@" -c archive_mode=off
+	fi
+	touch "$dir/recovery.signal"
+	as_postgres postgres "$@" &
+	pid=$!
+	log "replaying WAL (PostgreSQL pid $pid; \"does not exist\" errors at the end are normal)"
+	tries=0
+	while :; do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid" || true
+			die "PostgreSQL stopped during recovery: its log above says why"
+		fi
+		state="$(local_psql "$dir" postgres 'SELECT pg_is_in_recovery()' 2>&1 || true)"
+		[ "$state" = f ] && break
+		tries=$((tries + 1))
+		[ $((tries % 30)) -ne 0 ] || log "still recovering ($state)"
+		sleep 2
+	done
+	log "recovery done: $(local_psql "$dir" postgres \
+		"SELECT 'timeline ' || timeline_id FROM pg_control_checkpoint()")"
+}
+
+verify() {
+	configured
+	at_cluster "$(cluster_of "$PGDATA")"
+	dir="$(mktemp -d /tmp/msgproxy-verify.XXXXXX)"
+	chmod 700 "$dir"
+	[ "$(id -u)" != 0 ] || chown postgres:postgres "$dir"
+	trap 'stop_postgres "$dir" 2>/dev/null || true; rm -rf "$dir"' EXIT
+	log "test restore of the newest base backup into $dir"
+	as_postgres wal-g backup-fetch "$dir" LATEST
+	recover "$dir" "" ""
+	q() { local_psql "$dir" "${PGDATABASE:-msgproxy}" "$1"; }
+	migration="$(q 'SELECT max(version) FROM _sqlx_migrations WHERE success')"
+	tenants="$(q 'SELECT count(*) FROM tenants')"
+	messages="$(q 'SELECT count(*) FROM messages')"
+	newest="$(q "SELECT coalesce(max(created_at)::text, 'none') FROM messages")"
+	log "restored: migration $migration, $tenants tenant(s), $messages message(s), newest $newest"
+	stop_postgres "$dir"
+	name="$(newest_dump)"
+	[ -n "$name" ] || die "there is no dump in the bucket"
+	at_base
+	as_postgres wal-g st get "$DUMPS/$name" "$dir/check.dump"
+	tables="$(pg_restore --list "$dir/check.dump" | grep -c ' TABLE DATA ')"
+	log "dump $name reads: $tables table(s) with data"
+	rm -rf "$dir"
+	trap - EXIT
+	log "test restore passed"
+}
+
+restore_pitr() {
+	to=""
+	cluster=""
+	force=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--to)
+			to="${2:?--to needs a time}"
+			shift 2
+			;;
+		--cluster)
+			cluster="${2:?--cluster needs an id}"
+			shift 2
+			;;
+		--force)
+			force=1
+			shift
+			;;
+		*) die "restore-pitr: unknown argument $1" ;;
+		esac
+	done
+	configured
+	[ "$(id -u)" = 0 ] || die "restore-pitr runs as root (it hands the files to postgres)"
+	if [ -n "$to" ]; then
+		echo "$to" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ||
+			die "--to is a UTC time such as 2026-12-17T08:30:00Z"
+	fi
+	[ -n "$cluster" ] || cluster="$(newest_cluster)"
+	[ -n "$cluster" ] || die "there is no base backup in the bucket"
+	at_cluster "$cluster"
+	if [ -n "$(ls -A "$PGDATA" 2>/dev/null)" ]; then
+		[ -n "$force" ] || die "$PGDATA is not empty: pass --force to replace it"
+		if [ -e "$PGDATA/postmaster.pid" ] && as_postgres pg_ctl -D "$PGDATA" status >/dev/null 2>&1; then
+			die "PostgreSQL is running on $PGDATA: stop it first"
+		fi
+		log "emptying $PGDATA"
+		find "$PGDATA" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+	fi
+	mkdir -p "$PGDATA"
+	chown postgres:postgres "$PGDATA"
+	chmod 700 "$PGDATA"
+	if [ -n "$to" ]; then
+		# The newest base backup that was complete before the target.
+		name="$(wal-g backup-list --detail | awk -v to="$to" 'NR > 1 && $6 <= to { print $6, $1 }' |
+			sort | tail -n 1 | cut -d' ' -f2)"
+		[ -n "$name" ] || die "cluster $cluster has no base backup finished before $to"
+	else
+		name=LATEST
+	fi
+	log "fetching base backup $name of cluster $cluster"
+	as_postgres wal-g backup-fetch "$PGDATA" "$name"
+	recover "$PGDATA" "$to" archive
+	stop_postgres "$PGDATA"
+	log "restored into $PGDATA${to:+ up to $to}: start PostgreSQL, then run msgproxy after-restore"
+}
+
+restore_dump() {
+	name="${1:?restore-dump needs a dump name, or latest}"
+	configured
+	[ "$name" != latest ] || name="$(newest_dump)"
+	[ -n "$name" ] || die "there is no dump in the bucket"
+	tables="$(psql -XAtq -c "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")"
+	[ "$tables" = 0 ] || die "the database ${PGDATABASE:-} is not empty ($tables tables)"
+	at_base
+	tmp="$(mktemp -d)"
+	log "loading $DUMPS/$name"
+	wal-g st get "$DUMPS/$name" "$tmp/$name"
+	pg_restore --no-owner --exit-on-error --single-transaction \
+		--dbname="${PGDATABASE:-msgproxy}" "$tmp/$name"
+	rm -rf "$tmp"
+	log "loaded: run msgproxy after-restore"
+}
+
+list() {
+	configured
+	current="$(pg_controldata "$PGDATA" 2>/dev/null |
+		sed -n 's/^Database system identifier: *//p' || true)"
+	for id in $(clusters); do
+		at_cluster "$id"
+		mark=""
+		[ "$id" != "$current" ] || mark=" (this one)"
+		echo "cluster $id$mark: base backups (any moment from the first one's finish_time on):"
+		wal-g backup-list --detail 2>/dev/null || echo "  none"
+		echo
+	done
+	echo "dumps:"
+	dumps
+}
+
+run() {
+	if [ -z "$BASE" ]; then
+		log "backups are OFF: set BACKUP_S3_PREFIX (docs/operations.md, \"Backups and restore\")"
+		while :; do sleep 3600; done
+	fi
+	configured
+	minute() {
+		h="${1%%:*}"
+		m="${1##*:}"
+		echo $((${h#0} * 60 + ${m#0}))
+	}
+	echo "$AT" | grep -qE '^[0-2][0-9]:[0-5][0-9]$' || die "BACKUP_AT is HH:MM (UTC), not $AT"
+	at="$(minute "$AT")"
+	log "cluster $(cluster_of "$PGDATA"); daily backup at $AT UTC, kept $KEEP_DAYS days," \
+		"test restore on day $VERIFY_DAY of the week"
+	at_cluster "$(cluster_of "$PGDATA")"
+	if [ -z "$(newest_base_finish)" ]; then
+		log "no base backup of this cluster yet: taking the first one now"
+		(now) || heartbeat fail
+	fi
+	# Today's run is done when a base backup finished after today's BACKUP_AT (a restart does
+	# not take a second one); otherwise it runs at BACKUP_AT, or now if that has passed.
+	at_cluster "$(cluster_of "$PGDATA")"
+	last=""
+	if [ "$(digits "$(newest_base_finish)")" -ge "$(digits "$(date -u +%Y%m%d)${AT}00")" ]; then
+		last="$(date -u +%F)"
+	fi
+	checked=0
+	while :; do
+		today="$(date -u +%F)"
+		if [ "$last" != "$today" ] && [ "$(minute "$(date -u +%H:%M)")" -ge "$at" ]; then
+			last="$today"
+			# In a subshell: an error ends the job, not the service.
+			(now) || heartbeat fail
+			if [ "$(date -u +%u)" != "$VERIFY_DAY" ]; then
+				:
+			elif ! grep -q 'PRIVATE KEY BLOCK' "$WALG_PGP_KEY_PATH"; then
+				log "weekly test restore skipped: this service has only the public key;" \
+					"run msgproxy-backup verify with the private key yourself"
+			elif (verify); then
+				heartbeat ok
+			else
+				heartbeat fail
+			fi
+		fi
+		if [ $(($(date -u +%s) - checked)) -ge 300 ]; then
+			checked="$(date -u +%s)"
+			(check) || heartbeat fail
+		fi
+		sleep 30
+	done
+}
+
+cmd="${1:-}"
+[ $# -eq 0 ] || shift
+case "$cmd" in
+run) run ;;
+now) now ;;
+list) list ;;
+check) check && log "ok" ;;
+verify) verify ;;
+restore-pitr) restore_pitr "$@" ;;
+restore-dump) restore_dump "$@" ;;
+wal-push) wal_push "${1:?wal-push needs a path}" ;;
+*)
+	sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//' >&2
+	exit 2
+	;;
+esac

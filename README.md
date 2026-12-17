@@ -60,7 +60,9 @@ $MP session list                      # the node's sessions; assign one with `se
 ```
 
 The image is `ghcr.io/rtlbd/msgproxy`, published for every release tag. Cloudflare's settings,
-upgrades and every setting: [docs/operations.md](docs/operations.md#behind-cloudflare).
+upgrades and every setting: [docs/operations.md](docs/operations.md#behind-cloudflare). Backups
+(encrypted, to an S3-compatible bucket such as Cloudflare R2, restorable to any moment of the last
+7 days) and restores: [Backups and restore](docs/operations.md#backups-and-restore).
 
 ## Documentation
 
@@ -71,7 +73,7 @@ upgrades and every setting: [docs/operations.md](docs/operations.md#behind-cloud
 | [docs/architecture.md](docs/architecture.md) | Data model, health score, routing, **delivery semantics** |
 | [docs/api.md](docs/api.md) | HTTP API reference |
 | [docs/app-api.md](docs/app-api.md) | The dashboard's accounts API: sign-up, login, workspaces, members |
-| [docs/operations.md](docs/operations.md) | Deploy, configure, CLI, sizing, development |
+| [docs/operations.md](docs/operations.md) | Deploy, configure, CLI, backups, sizing, development |
 | [docs/networking.md](docs/networking.md) | Private networking (WireGuard) between msgproxy and its nodes |
 
 ## Quick start (development)

@@ -1,0 +1,12 @@
+# compose.prod.yaml for the end-to-end test (e2e.sh): the S3 server runs on the host, msgproxy
+# is the image under test, no nginx.
+services:
+  postgres:
+    extra_hosts: ["objstore:host-gateway"]
+  backup:
+    extra_hosts: ["objstore:host-gateway"]
+  msgproxy:
+    image: ${MSGPROXY_IMAGE:-ghcr.io/rtlbd/msgproxy:latest}
+    ports: !reset []
+  nginx:
+    profiles: [off]

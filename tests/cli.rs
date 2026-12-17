@@ -1295,3 +1295,51 @@ async fn the_cli_makes_operators_disables_users_and_suspends_and_deletes_tenants
         assert!(audited.iter().any(|a| a == action), "{action}: {audited:?}");
     }
 }
+
+#[sqlx::test]
+async fn after_restore_says_what_it_would_do_and_does_it_only_when_told(db: PgPool) {
+    let cli = Cli::new(&db);
+    let tenant = cli.ok(&["tenant", "create", "acme"]);
+    let tenant_id: uuid::Uuid = tenant
+        .split_whitespace()
+        .find_map(|word| word.parse().ok())
+        .expect("the new tenant's id");
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, request_hash, recipient, body, status, \
+                               expires_at) \
+         VALUES (gen_random_uuid(), $1, '\\x00', '8801712345678', 'hi', 'queued', \
+                 now() + interval '1 hour')",
+    )
+    .bind(tenant_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let status = || async {
+        sqlx::query_scalar::<_, String>("SELECT status FROM messages")
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+
+    let preview = cli.ok(&["after-restore"]);
+    assert!(
+        preview.contains("to end as unknown: 1 (in 1 workspace(s))"),
+        "{preview}"
+    );
+    assert!(preview.contains("nothing was changed"), "{preview}");
+    assert_eq!(status().await, "queued");
+
+    let done = cli.ok(&["after-restore", "--yes"]);
+    assert!(
+        done.contains("ended as unknown: 1 (in 1 workspace(s))"),
+        "{done}"
+    );
+    assert_eq!(status().await, "unknown");
+    assert!(
+        actions(&db)
+            .await
+            .iter()
+            .any(|(action, _, name)| action == "database.after_restore"
+                && name.as_deref() == Some("alice"))
+    );
+}

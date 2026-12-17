@@ -701,7 +701,7 @@ addresses:
 | Actor | Recorded |
 |---|---|
 | `api_key` (a client) | Every request that changes something: `message.create`, `webhook.set`, `webhook.rotate_secret`, `webhook.delete`, `event.replay`, `events.replay`. With the key's id and prefix, the client address and the request id. |
-| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `tenant.suspend`, `tenant.reinstate`, `tenant.delete`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.add`, `node.update`, `node.remove`, `node.enable`, `node.disable`, `node.circuit_reset`, `user.operator_grant`, `user.operator_revoke`, `user.disable`, `user.enable`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
+| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `tenant.suspend`, `tenant.reinstate`, `tenant.delete`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.add`, `node.update`, `node.remove`, `node.enable`, `node.disable`, `node.circuit_reset`, `user.operator_grant`, `user.operator_revoke`, `user.disable`, `user.enable`, `database.after_restore`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
 | `operator` (the Console) | The same actions as the CLI, through the same code (`src/ops.rs`), with the user's id and address; also `operator.login`, `console.read` (every read, with its path), `tenant.view_as` and `message.text_viewed` (in the tenant's log) ([console-api.md](console-api.md#audit)). |
 | `system` (msgproxy) | `node.circuit_opened`, `node.circuit_closed`, `session.recovery_*`, `session.recovered`. |
 
