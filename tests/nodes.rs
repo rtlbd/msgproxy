@@ -1164,6 +1164,18 @@ async fn a_creation_goes_on_when_the_client_hangs_up(db: PgPool) {
     assert_eq!(fake.sessions().len(), 1);
 }
 
+/// Waits (up to 10 seconds) until the node holds `n` sessions: a request spawned a moment ago
+/// reaches it after a time that depends on the machine, so a fixed sleep is not enough.
+async fn until_the_node_has(fake: &FakeNode, n: usize) {
+    for _ in 0..1000 {
+        if fake.sessions().len() == n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(fake.sessions().len(), n, "{:?}", fake.calls());
+}
+
 #[sqlx::test]
 async fn a_poll_in_the_middle_of_a_creation_does_not_get_in_its_way(db: PgPool) {
     let (h, fake) = provisioning(db, Some(5)).await;
@@ -1185,8 +1197,7 @@ async fn a_poll_in_the_middle_of_a_creation_does_not_get_in_its_way(db: PgPool) 
     // The node has the session already and has not answered yet, when a poll lists the node:
     // the poll makes a row for a session it does not know.
     let creating = request();
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    assert_eq!(fake.sessions().len(), 1);
+    until_the_node_has(&fake, 1).await;
     assert_eq!(h.poll().await.sessions_seen, 1);
     assert_eq!(h.count("SELECT count(*) FROM sessions").await, 1);
     // The creation takes that row over instead of failing on it.
@@ -1623,8 +1634,7 @@ async fn a_number_created_while_the_workspace_is_deleted_is_not_kept(db: PgPool)
         app.oneshot(request).await.unwrap().status()
     });
     // The node is creating it when the owner deletes the workspace.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    assert_eq!(fake.sessions().len(), 1);
+    until_the_node_has(&fake, 1).await;
     start_deleting(&h).await;
 
     // The creation does not hand the workspace a number to send through: the session is
