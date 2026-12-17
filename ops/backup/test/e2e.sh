@@ -45,6 +45,14 @@ psql_() { "${C[@]}" exec -T postgres psql -U msgproxy -d msgproxy -XAtq -c "$1";
 cluster() { "${C[@]}" exec -T postgres sh -c 'pg_controldata "$PGDATA"' | sed -n 's/^Database system identifier: *//p'; }
 tenants() { psql_ "SELECT string_agg(name, ',' ORDER BY name) FROM tenants"; }
 backup() { "${C[@]}" exec -T backup msgproxy-backup "$@"; }
+# Waits up to 10 minutes (a slow bucket) until the SQL query answers t.
+until_true() {
+	for _ in $(seq 300); do
+		[ "$(psql_ "$1" 2>/dev/null)" = t ] && return 0
+		sleep 2
+	done
+	return 1
+}
 with_private_key() {
 	"${C[@]}" run --rm --no-deps -T -v "$work/backup-private.asc:/etc/msgproxy-backup/private.asc:ro" \
 		-e WALG_PGP_KEY_PATH=/etc/msgproxy-backup/private.asc -e WALG_PGP_KEY_PASSPHRASE \
@@ -65,6 +73,7 @@ cleanup() {
 	set +e
 	[ -z "${moto:-}" ] || kill "$moto" 2>/dev/null
 	if [ -n "${E2E_S3_PREFIX:-}" ] && [ -e "$work/.env" ]; then
+		"${C[@]}" stop >/dev/null 2>&1 # postgres archives no more WAL into the folder
 		"${C[@]}" run --rm --no-deps -T backup sh -c 'for d in clusters/ dumps/; do wal-g st rm "$d"; done' \
 			>/dev/null 2>&1 || echo "could not delete everything in $prefix" >&2
 	fi
@@ -110,7 +119,7 @@ echo "bucket: $prefix at $endpoint"
 
 step "start: the first base backup and dump are taken at once"
 "${C[@]}" up -d --wait >/dev/null
-for _ in $(seq 60); do backup check >/dev/null 2>&1 && break; sleep 2; done
+until_true "SELECT count(*) > 0 FROM backup_runs" || fail "no backup recorded within 10 minutes"
 backup check
 c1="$(cluster)"
 echo "cluster $c1"
@@ -122,12 +131,9 @@ grep -q 'msgproxy-.*\.dump' <<<"$(in_bucket dumps/)" || fail "no dump"
             AND base_name LIKE 'base_%' AND dump_name LIKE 'msgproxy-%.dump' AND dump_bytes > 0
             AND detail IS NULL")" = 1 ] || fail "the first backup is not recorded: $(psql_ 'TABLE backup_runs')"
 
-step "a backup asked for in the Console (a row in backup_requests) is taken within 30 seconds"
+step "a backup asked for in the Console (a row in backup_requests) is taken"
 psql_ "INSERT INTO backup_requests (requested_at, requested_by_name) VALUES (now(), 'e2e')"
-for _ in $(seq 45); do
-	[ "$(psql_ 'SELECT finished_at IS NOT NULL FROM backup_requests')" = f ] || break
-	sleep 2
-done
+until_true 'SELECT finished_at IS NOT NULL FROM backup_requests' || true
 [ "$(psql_ "SELECT ok AND run_id = (SELECT max(id) FROM backup_runs) FROM backup_requests")" = t ] ||
 	fail "the backup asked for was not taken: $(psql_ 'TABLE backup_requests')"
 [ "$(psql_ "SELECT count(*) FROM backup_runs WHERE kind = 'backup' AND ok")" = 2 ] ||
