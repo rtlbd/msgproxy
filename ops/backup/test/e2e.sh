@@ -42,6 +42,7 @@ fail() {
 	exit 1
 }
 psql_() { "${C[@]}" exec -T postgres psql -U msgproxy -d msgproxy -XAtq -c "$1"; }
+# shellcheck disable=SC2016 # expanded by the shell in the container
 cluster() { "${C[@]}" exec -T postgres sh -c 'pg_controldata "$PGDATA"' | sed -n 's/^Database system identifier: *//p'; }
 tenants() { psql_ "SELECT string_agg(name, ',' ORDER BY name) FROM tenants"; }
 backup() { "${C[@]}" exec -T backup msgproxy-backup "$@"; }
@@ -58,6 +59,7 @@ with_private_key() {
 		-e WALG_PGP_KEY_PATH=/etc/msgproxy-backup/private.asc -e WALG_PGP_KEY_PASSPHRASE \
 		backup msgproxy-backup "$@"
 }
+# shellcheck disable=SC2016 # expanded by the shell in the container
 in_bucket() { "${C[@]}" exec -T backup sh -c 'WALG_S3_PREFIX="$WALG_S3_PREFIX/$0" wal-g st ls' "$1" 2>/dev/null; }
 
 cleanup() {
@@ -74,6 +76,7 @@ cleanup() {
 	[ -z "${moto:-}" ] || kill "$moto" 2>/dev/null
 	if [ -n "${E2E_S3_PREFIX:-}" ] && [ -e "$work/.env" ]; then
 		"${C[@]}" stop >/dev/null 2>&1 # postgres archives no more WAL into the folder
+		# shellcheck disable=SC2016 # expanded by the shell in the container
 		"${C[@]}" run --rm --no-deps -T backup sh -c 'for d in clusters/ dumps/; do wal-g st rm "$d"; done' \
 			>/dev/null 2>&1 || echo "could not delete everything in $prefix" >&2
 	fi
