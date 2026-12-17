@@ -64,5 +64,8 @@ describe("words", () => {
     expect(relativeTime("2026-12-11T12:00:00Z", now)).toBe("in 2 h");
     expect(relativeTime(null, now)).toBe("never");
     expect(relativeTime("2026-12-11T09:59:58Z", now)).toBe("just now");
+    // 1.6 days rounds to 2: the unit follows the number shown.
+    expect(relativeTime("2026-12-09T19:36:00Z", now)).toBe("2 days ago");
+    expect(relativeTime("2026-12-10T08:00:00Z", now)).toBe("1 day ago");
   });
 });

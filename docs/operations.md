@@ -19,13 +19,13 @@ chmod 644 config.toml                    # see below
 mkdir certs                              # the Cloudflare origin certificate (below)
 ./nginx/cloudflare-ips.sh                # Cloudflare's addresses, for nginx (below)
 docker compose -f compose.prod.yaml up -d
-docker compose -f compose.prod.yaml ps   # all three services: running (healthy)
+docker compose -f compose.prod.yaml ps   # running (healthy); backups: see Backups and restore
 ```
 
 | File | |
 |---|---|
-| `compose.prod.yaml` | PostgreSQL 17 with a volume; msgproxy; nginx (`imzami/nginx`) on ports 80 and 443. All restarted unless stopped, read-only, without capabilities, logs rotated. msgproxy itself is on `127.0.0.1:8080` of the host only. |
-| `.env` | `POSTGRES_PASSWORD` (required). Optional: `MSGPROXY_VERSION` (an image version; default `latest`), `MSGPROXY_SECRET_KEY` (only for nodes added with `node add`), `MSGPROXY_BIND` (msgproxy without nginx; default `127.0.0.1:8080`), `NGINX_IMAGE` (default `imzami/nginx:latest`). Not committed; keep it private. |
+| `compose.prod.yaml` | PostgreSQL 17 with a volume (with WAL-G, built from `ops/backup`); its backups (`backup`, [Backups and restore](#backups-and-restore)); msgproxy; nginx (`imzami/nginx`) on ports 80 and 443. All restarted unless stopped, read-only, without capabilities, logs rotated. msgproxy itself is on `127.0.0.1:8080` of the host only. |
+| `.env` | `POSTGRES_PASSWORD` (required). Optional: `MSGPROXY_VERSION` (an image version; default `latest`), `MSGPROXY_SECRET_KEY` (only for nodes added with `node add`), `MSGPROXY_BIND` (msgproxy without nginx; default `127.0.0.1:8080`), `NGINX_IMAGE` (default `imzami/nginx:latest`), the backups' `BACKUP_*`. Not committed; keep it private. |
 | `config.toml` | From `config.minimal.toml` (one node, `trusted_proxy_hops = 1` for nginx, everything else by default) or `config.example.toml` (every setting). Not committed. |
 | `nginx/msgproxy.conf` | The site: only Cloudflare may connect; HTTP redirected to HTTPS; everything on HTTPS passed to msgproxy with the client's real address. |
 | `nginx/cloudflare-ips.sh` | Writes Cloudflare's address ranges to `nginx/cloudflare/` (not committed). |
@@ -136,8 +136,11 @@ Several instances can run against one database (the queue uses row locks).
 version in `.env` (`MSGPROXY_VERSION=0.2.0`) to upgrade when you choose to:
 
 ```bash
-docker compose -f compose.prod.yaml pull && docker compose -f compose.prod.yaml up -d
+docker compose -f compose.prod.yaml pull --ignore-buildable && docker compose -f compose.prod.yaml up -d --build
 ```
+
+(`--ignore-buildable` and `--build`: the PostgreSQL image is built on the host from
+`ops/backup`, not pulled.)
 
 A package on ghcr.io starts out private. Either make it public (the package's settings on
 GitHub), or log the host in once with a token that may read packages:
@@ -591,7 +594,7 @@ key and instance, outside the request: it never holds up `/v1`. It can lag by a 
 The dashboard's pages are a single-page application in `web/` (TypeScript, React, Vite,
 Tailwind CSS, TanStack Query): sign-up, verification, login with two-factor, password reset,
 account settings, workspaces, members and invitations, and each workspace's overview, numbers,
-messages, inbound messages, test sends, API keys, webhook, usage and audit log. It is built to static files; there is no
+messages, inbound messages, test sends, API keys, API docs, webhook, usage and audit log. It is built to static files; there is no
 Node server in production. It needs nothing but `/app/v1` on the same origin.
 
 **Develop.** Node 22 or later:
@@ -610,7 +613,7 @@ npm run dev        # http://localhost:5173, sends /app/v1 to msgproxy on 127.0.0
 
 `MSGPROXY_URL` points the dev server elsewhere. `app.url` must be the address the browser
 opens (`http://localhost:5173`): msgproxy refuses changes from any other origin. With
-`email.log_only`, run msgproxy with `RUST_LOG=info,msgproxy=debug` to see the e-mails' links.
+`email.log_only`, run msgproxy with `MSGPROXY_LOG=info,msgproxy=debug` to see the e-mails' links.
 
 **Check**, as CI does (the `web` job):
 
@@ -902,6 +905,8 @@ reports the same value: use `max` (or one instance).
 | `msgproxy_node_sessions{node}`, `msgproxy_node_max_sessions{node}` | gauge | Sessions on the node, and its capacity when it has one |
 | `msgproxy_tenant_events{status}` | gauge | Events not yet delivered: `pending`, `delivering` |
 | `msgproxy_webhook_endpoints_paused` | gauge | Tenant endpoints paused after failures |
+| `msgproxy_backup_failing` | gauge | 1 when a restore would lose data or fail ([Backups and restore](#backups-and-restore)) |
+| `msgproxy_backup_last_success_timestamp_seconds{kind}` | gauge | When the newest `backup` and test restore (`verify`) that succeeded finished |
 | `msgproxy_draining`, `msgproxy_database_up`, `msgproxy_build_info{version}` | gauge | This instance |
 
 No series is per tenant. Worth alerting on:
@@ -918,6 +923,9 @@ No series is per tenant. Worth alerting on:
   for: 5m
 - alert: MsgproxyUncertainSends    # sends whose outcome the gateway could not tell
   expr: sum(rate(msgproxy_send_attempts_total{outcome=~"ambiguous|unknown"}[10m])) > 0.1
+  for: 10m
+- alert: MsgproxyBackupFailing     # the archive fails, or no good backup in 26 hours
+  expr: max(msgproxy_backup_failing) == 1
   for: 10m
 ```
 
@@ -992,10 +1000,176 @@ Until message retention lands (M4), prune it periodically, keeping at least the 
 DELETE FROM message_attempts WHERE started_at < now() - interval '30 days';
 ```
 
+## Backups and restore
+
+`compose.prod.yaml` backs the database up to an S3-compatible bucket (Cloudflare R2, AWS S3, or
+any other) with [WAL-G](https://github.com/wal-g/wal-g), encrypted on the host to an OpenPGP key
+whose private half never is on it.
+
+| What | When | Restores |
+|---|---|---|
+| WAL (every change) | As it is written; at the latest `BACKUP_ARCHIVE_TIMEOUT` (60) seconds after the last change | Any moment of the last `BACKUP_KEEP_DAYS` (7) days, with a base backup |
+| Base backup (a copy of the data directory) | Daily at `BACKUP_AT` (21:30 UTC, 03:30 in Dhaka), and at once when there is none | The starting point of a restore |
+| Dump (`pg_dump`, without the exports' files) | With the base backup | The database as it was then, into any PostgreSQL 17; for when the WAL cannot be used |
+| Test restore (`verify`) | By hand, with the private key; weekly (`BACKUP_VERIFY_DAY`, 7 = Sunday) when the service has that key | Nothing: it restores the newest base backup and its WAL into a scratch directory and reads them, and reads the newest dump |
+
+At most a minute of changes is lost with the host. Data is kept between 7 and 8 days (the base
+backup that starts the 7-day window, and the WAL after it), then deleted, dumps included: a
+privacy policy can say "backups are kept for 8 days".
+
+Two services do it, from one image built from `ops/backup/Dockerfile` (the official
+`postgres:17-alpine` with WAL-G; the data directory is the same): `postgres` archives the WAL
+(`archive_command`), `backup` runs `msgproxy-backup run` (base backups, dumps, retention, test
+restores, and every 5 minutes a check of the archiver). Without `BACKUP_S3_PREFIX` both say
+`backups are OFF` in their logs and nothing else changes.
+
+### Setting it up
+
+1. **A bucket** and a key for this host alone, allowed to read and write that bucket only.
+   For R2: a bucket, then an API token with "Object Read & Write" on it; the endpoint is
+   `https://<account id>.r2.cloudflarestorage.com`. Turn on the bucket's versioning or object
+   lock if the provider has it, so that a stolen key cannot erase the backups.
+
+   **Nothing between the host and the bucket may change a request's headers.** WAL-G's S3
+   client (aws-sdk-go-v2) signs `Accept-Encoding: identity` with the rest; an HTTPS proxy that
+   rewrites it makes the service answer every request `403 Invalid signature`.
+   `ops/backup/test/e2e.sh` can run against the bucket before you rely on it (its header says
+   how); it uses a folder of its own and deletes it at the end.
+2. **An OpenPGP key pair**, made on your own computer, not on the server:
+
+   ```bash
+   gpg --quick-gen-key 'msgproxy backups' rsa4096 encr never      # asks for a passphrase
+   gpg --armor --export 'msgproxy backups' > backup-public.asc
+   gpg --armor --export-secret-keys 'msgproxy backups' > backup-private.asc
+   ```
+
+   Put `backup-public.asc` next to `compose.prod.yaml` (`chmod 644`). Keep
+   `backup-private.asc` and its passphrase off the server, in two places (a password manager
+   and an offline copy): without them no backup can be read.
+3. **`.env`** (`.env.example` lists them):
+
+   ```bash
+   BACKUP_S3_PREFIX=s3://msgproxy-backups/production
+   BACKUP_S3_ENDPOINT=https://<account id>.r2.cloudflarestorage.com
+   BACKUP_S3_REGION=auto
+   BACKUP_S3_ACCESS_KEY_ID=…
+   BACKUP_S3_SECRET_ACCESS_KEY=…
+   BACKUP_PGP_PUBLIC_KEY_FILE=./backup-public.asc
+   BACKUP_HEARTBEAT_URL=https://hc-ping.com/…    # optional, see below
+   ```
+
+   One prefix per deployment: two databases must never write to the same one.
+4. `docker compose -f compose.prod.yaml up -d --build`. The `backup` service takes the first
+   base backup and dump at once; then:
+
+   ```bash
+   docker compose -f compose.prod.yaml exec backup msgproxy-backup list    # what is there
+   docker compose -f compose.prod.yaml exec backup msgproxy-backup check   # ok, or why not
+   ```
+
+5. Run a test restore now, with the private key, from your computer or the server (it changes
+   nothing):
+
+   ```bash
+   docker compose -f compose.prod.yaml run --rm --no-deps \
+     -v "$PWD/backup-private.asc:/etc/msgproxy-backup/private.asc:ro" \
+     -e WALG_PGP_KEY_PATH=/etc/msgproxy-backup/private.asc -e WALG_PGP_KEY_PASSPHRASE \
+     backup msgproxy-backup verify
+   ```
+
+   The `backup` service's weekly test restore needs the private key too. It has only the public
+   one, so it logs `weekly test restore skipped` instead: run the line above yourself every week
+   or so. (Giving the service the private key, by pointing `BACKUP_PGP_PUBLIC_KEY_FILE` at it,
+   turns the weekly run on, but then the host can read every backup.)
+
+**Knowing that it works.** The Console's **Backups** page shows the state (ok, warning,
+failing, off) and why, the newest backup and test restore, the span a restore reaches, the
+setup and the last 30 jobs; its Overview says so when backups fail or are off, and `/metrics`
+has `msgproxy_backup_failing`. The backup service writes these to the database itself
+(`backup_runs`, `backup_service`: each job, its own start, and its check when the result
+changes), best effort: a backup never fails because they could not be written. The page only
+reads, with one exception: **Back up now** asks the backup service for a backup (a row in
+`backup_requests`, which it looks for every 30 seconds), for before an upgrade or a risky
+change. It never restores. A test restore run by hand (`verify`, above) is recorded too, when it
+can reach the database (with `run`, as above, it can).
+`BACKUP_HEARTBEAT_URL` (healthchecks.io, Uptime Kuma, …) is called
+after each daily backup, and with `/fail` appended when a backup, a test restore or a check
+fails: set the monitor to expect one call a day. `check` fails when the archiver's last attempt
+failed or the newest base backup is older than 26 hours. When the archiver fails, WAL piles up
+in the data directory until the disk is full: the PostgreSQL log says why (a wrong key, an
+unreachable bucket).
+
+The bucket holds `clusters/<id>/` (a cluster's base backups and WAL; the id is PostgreSQL's
+system identifier, so a database loaded from a dump, which is a new cluster, never mixes its WAL
+with the old one's) and `dumps/`. The folder of a cluster that is no longer written to goes
+after the same 8 days.
+
+### Restoring
+
+`ops/backup/restore.sh`, on the host, with the private key:
+
+```bash
+export WALG_PGP_KEY_PASSPHRASE='…'
+ops/backup/restore.sh --key backup-private.asc                            # up to the newest WAL
+ops/backup/restore.sh --key backup-private.asc --to 2026-12-17T08:30:00Z  # as it was then (UTC)
+ops/backup/restore.sh --key backup-private.asc --dump latest              # from a dump
+```
+
+The Console's Backups page writes this command for what you choose (a moment in your time zone,
+turned into UTC and checked against what the backups reach, the newest data, or a dump). It shows
+what is in the bucket and asks, then:
+
+1. stops msgproxy, the backup service and PostgreSQL;
+2. copies the data directory to a volume `msgproxy_pgdata_before_restore_<time>` (not with
+   `--no-copy`, for when the disk is short or the data directory is lost anyway);
+3. fetches the newest base backup finished before the target and replays the WAL up to it, as a
+   new timeline (or loads the dump into a new, empty database);
+4. starts PostgreSQL and runs **`msgproxy after-restore --yes`**;
+5. starts everything and takes a base backup of the restored database.
+
+On a new host: install as in [Run with Docker Compose](#run-with-docker-compose), with the
+same `.env`, `config.toml` and public key, then run `restore.sh` before the first `up` (it
+restores into the empty volume). When it fails, msgproxy stays stopped: fix the cause (it
+prints it) and run it again.
+
+**Why `after-restore`.** A backup is older than what it replaces. A message that was `queued`
+or `sending` in it may have been sent after the backup was taken, and that sending is not in the
+database: sending it again could deliver it twice (OpenWA's idempotency key does not cover
+another session, and the Cloud API has none). `msgproxy after-restore --yes` ends every such
+message as `unknown`, with `error` "restored from a backup: it may have been sent after the
+backup was taken" and a `message.unknown` event for the tenant's webhook, so none is sent again.
+It also ends every login and every unused password-reset link (a login ended after the backup
+would otherwise work again), recounts the daily counts, and records `database.after_restore` in
+the audit log. Without `--yes` it only says what it would change. `restore.sh` runs it; after a
+restore done any other way, run it before the first `msgproxy serve`, with every instance
+stopped.
+
+**After a restore**, what happened after the backup's end is gone, and some of it has to be done
+again by hand. `after-restore` prints where the database ends (its newest message, audit record
+and payment). The Console's Backups page shows the same as a checklist (with the workspaces whose
+messages ended `unknown`, and whether a backup was taken since), and its Overview asks until an
+operator marks it done (`database.restore_reviewed`):
+
+- payments made after that: check them with SSLCommerz and Stripe, and mark them in the
+  Console's Billing;
+- what was undone: API keys revoked, tenants suspended, workspace deletions asked for, plan
+  changes (the logs of that time, or the people who did them, tell);
+- tell the tenants which hours were lost: keys made then are gone, and messages queued then
+  ended `unknown`;
+- `docker volume rm` the `…_before_restore_…` copy once it is no longer needed.
+
+A restore with `--to` goes back within one database (cluster); `--cluster ID` picks one from
+`msgproxy-backup list` when the bucket holds more than one (after a dump was loaded), otherwise
+the one backed up last is used.
+
+`ops/backup/test/e2e.sh` runs all of this against a local S3 server (CI runs it): a backup, a
+restore up to a time, a restore from a dump, the test restore and the retention.
+
 ## Upgrading
 
 Pull or build the new image and restart. Migrations are forward-only and run at start; take a
-database backup first.
+database backup first (`docker compose -f compose.prod.yaml exec backup msgproxy-backup now`,
+[Backups and restore](#backups-and-restore)).
 
 Upgrading from the first release (migration `0001` only) to this one:
 

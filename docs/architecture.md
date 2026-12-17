@@ -58,6 +58,9 @@ are in the database. Only the request-rate buckets are per instance.
 | `refunds` | Refunds an operator recorded: payment, amount, reason. |
 | `payment_events` | `(provider, event id)` of callbacks already applied: SSLCommerz's `val_id`, Stripe's event id. Written in the transaction that applies the payment, so a duplicate changes nothing. |
 | `exports` | A workspace's export, a job: who asked (user id and address), status (`queued`, `running`, `ready`, `failed`, `expired`), the lease (`locked_until`, `lease_id`) and tries, the gzip file (`data`, or `path` under `data.export_dir`), its size and `counts`, when its link expires, downloads. At most one queued or running per tenant (`exports_one_waiting`). |
+| `backup_runs` | Each job of the backup service (`ops/backup/msgproxy-backup`), written by it: `kind` (`backup`: a base backup, a dump and the retention; `verify`: a test restore), started and finished, `ok`, the cluster (PostgreSQL's system identifier), the base backup's and the dump's names, the dump's size, and what failed or what the test found. Kept 90 days. msgproxy only reads it (Console, Backups; `/metrics`). |
+| `backup_requests` | Backups asked for in the Console: when and by whom, when the backup service took it and finished, `ok`, the job it ran (`run_id`), or why it was given up. At most one open (`backup_requests_one_open`). Kept 90 days. |
+| `backup_service` | One row: how the backup service last started (bucket, days kept, the daily time, the test restore's weekday and whether it holds the private key, whether a heartbeat is set) and the result of its check, written when it changes. |
 | `workspace_deletions` | One per tenant being deleted: when and by whom (`requested_by_type`, `_id`, `_name`), the status and reason it had before (restored on cancel), `purge_at`, and `purge_started_at` once the purge began (no cancelling after that). |
 
 `users.operator_since` marks an operator (set by `user operator grant`, the Console's only way
@@ -701,8 +704,8 @@ addresses:
 | Actor | Recorded |
 |---|---|
 | `api_key` (a client) | Every request that changes something: `message.create`, `webhook.set`, `webhook.rotate_secret`, `webhook.delete`, `event.replay`, `events.replay`. With the key's id and prefix, the client address and the request id. |
-| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `tenant.suspend`, `tenant.reinstate`, `tenant.delete`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.add`, `node.update`, `node.remove`, `node.enable`, `node.disable`, `node.circuit_reset`, `user.operator_grant`, `user.operator_revoke`, `user.disable`, `user.enable`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
-| `operator` (the Console) | The same actions as the CLI, through the same code (`src/ops.rs`), with the user's id and address; also `operator.login`, `console.read` (every read, with its path), `tenant.view_as` and `message.text_viewed` (in the tenant's log) ([console-api.md](console-api.md#audit)). |
+| `operator` (the CLI) | `tenant.create`, `tenant.set_plan`, `tenant.suspend`, `tenant.reinstate`, `tenant.delete`, `plan.set`, `plan.delete`, `key.create`, `key.revoke`, `session.assign`, `session.unassign`, `node.add`, `node.update`, `node.remove`, `node.enable`, `node.disable`, `node.circuit_reset`, `user.operator_grant`, `user.operator_revoke`, `user.disable`, `user.enable`, `database.after_restore`, and the webhook commands. With the operating-system user (`--operator` / `MSGPROXY_OPERATOR` overrides it). |
+| `operator` (the Console) | The same actions as the CLI, through the same code (`src/ops.rs`), with the user's id and address; also `operator.login`, `console.read` (every read, with its path), `tenant.view_as` and `message.text_viewed` (in the tenant's log), `backup.request` and `database.restore_reviewed` ([console-api.md](console-api.md#audit)). |
 | `system` (msgproxy) | `node.circuit_opened`, `node.circuit_closed`, `session.recovery_*`, `session.recovered`. |
 
 An API or CLI record is written in the transaction that makes the change: there is no change

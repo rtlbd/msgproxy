@@ -1,0 +1,24 @@
+#!/bin/sh
+# The entrypoint of msgproxy-postgres: the official image's, and with backups configured
+# (WALG_S3_PREFIX and the public key) every WAL segment is archived to the bucket as soon as it
+# is written, or archive_timeout seconds after the last one when traffic is low.
+# docs/operations.md, "Backups and restore".
+set -eu
+
+if [ "${1:-}" = postgres ]; then
+	if [ -z "${WALG_S3_PREFIX:-}" ]; then
+		echo "msgproxy-postgres: backups are OFF: BACKUP_S3_PREFIX is not set" >&2
+	elif [ ! -s "${WALG_PGP_KEY_PATH:-/nonexistent}" ]; then
+		echo "msgproxy-postgres: backups are OFF: no public key in BACKUP_PGP_PUBLIC_KEY_FILE" \
+			"(backups are only written encrypted)" >&2
+	else
+		shift
+		set -- postgres \
+			-c archive_mode=on \
+			-c 'archive_command=msgproxy-backup wal-push %p' \
+			-c "archive_timeout=${BACKUP_ARCHIVE_TIMEOUT:-60}" \
+			"$@"
+		echo "msgproxy-postgres: archiving WAL to ${WALG_S3_PREFIX}" >&2
+	fi
+fi
+exec docker-entrypoint.sh "$@"

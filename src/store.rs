@@ -6512,3 +6512,238 @@ pub async fn user_memberships(
         .fetch_all(db)
         .await
 }
+
+// ---- backups ----------------------------------------------------------------------------------
+// Written by the backup service (ops/backup/msgproxy-backup); msgproxy only reads them.
+
+/// A job of the backup service: the daily backup, or a test restore.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct BackupRun {
+    pub id: i64,
+    /// `backup` (a base backup, a dump and the retention) or `verify` (a test restore).
+    pub kind: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub finished_at: OffsetDateTime,
+    pub ok: bool,
+    pub cluster: Option<String>,
+    pub base_name: Option<String>,
+    pub dump_name: Option<String>,
+    pub dump_bytes: Option<i64>,
+    pub detail: Option<String>,
+}
+
+macro_rules! backup_runs {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, kind, started_at, finished_at, ok, cluster, base_name, dump_name, \
+                    dump_bytes, detail FROM backup_runs ",
+            $rest
+        )
+    };
+}
+
+/// The newest jobs, newest first.
+pub async fn backup_runs(db: &PgPool, limit: i64) -> sqlx::Result<Vec<BackupRun>> {
+    sqlx::query_as(backup_runs!("ORDER BY finished_at DESC, id DESC LIMIT $1"))
+        .bind(limit)
+        .fetch_all(db)
+        .await
+}
+
+/// The newest job of a kind; with `ok`, the newest that went that way.
+pub async fn newest_backup_run(
+    db: &PgPool,
+    kind: &str,
+    ok: Option<bool>,
+) -> sqlx::Result<Option<BackupRun>> {
+    sqlx::query_as(backup_runs!(
+        "WHERE kind = $1 AND ($2::boolean IS NULL OR ok = $2) \
+         ORDER BY finished_at DESC, id DESC LIMIT 1"
+    ))
+    .bind(kind)
+    .bind(ok)
+    .fetch_optional(db)
+    .await
+}
+
+/// The oldest successful backup of a cluster that finished at or after `since`.
+pub async fn oldest_backup_since(
+    db: &PgPool,
+    cluster: &str,
+    since: OffsetDateTime,
+) -> sqlx::Result<Option<BackupRun>> {
+    sqlx::query_as(backup_runs!(
+        "WHERE kind = 'backup' AND ok AND cluster = $1 AND finished_at >= $2 \
+         ORDER BY finished_at, id LIMIT 1"
+    ))
+    .bind(cluster)
+    .bind(since)
+    .fetch_optional(db)
+    .await
+}
+
+/// The backup service as it last described itself.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct BackupService {
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+    pub bucket: String,
+    pub keep_days: i32,
+    pub backup_at: String,
+    pub verify_day: i32,
+    pub verify_possible: bool,
+    pub heartbeat: bool,
+    pub check_ok: Option<bool>,
+    pub check_detail: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub check_at: Option<OffsetDateTime>,
+}
+
+pub async fn backup_service(db: &PgPool) -> sqlx::Result<Option<BackupService>> {
+    sqlx::query_as(
+        "SELECT started_at, bucket, keep_days, backup_at, verify_day, verify_possible, heartbeat, \
+                check_ok, check_detail, check_at \
+         FROM backup_service",
+    )
+    .fetch_optional(db)
+    .await
+}
+
+/// PostgreSQL's WAL archiver (`pg_stat_archiver`), and the size of msgproxy's database.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct Archiver {
+    /// `archive_mode`: `on` when PostgreSQL hands each WAL segment to the backups.
+    pub mode: String,
+    pub archived_count: i64,
+    pub last_archived_wal: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_archived_at: Option<OffsetDateTime>,
+    pub failed_count: i64,
+    pub last_failed_wal: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_failed_at: Option<OffsetDateTime>,
+    #[serde(skip)]
+    pub database_bytes: i64,
+}
+
+pub async fn archiver(db: &PgPool) -> sqlx::Result<Archiver> {
+    sqlx::query_as(
+        "SELECT current_setting('archive_mode') AS mode, archived_count, last_archived_wal, \
+                last_archived_time AS last_archived_at, failed_count, last_failed_wal, \
+                last_failed_time AS last_failed_at, \
+                pg_database_size(current_database()) AS database_bytes \
+         FROM pg_stat_archiver",
+    )
+    .fetch_one(db)
+    .await
+}
+
+/// A backup asked for in the Console.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct BackupRequest {
+    pub id: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub requested_at: OffsetDateTime,
+    pub requested_by_name: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    pub ok: Option<bool>,
+    pub run_id: Option<i64>,
+    pub detail: Option<String>,
+}
+
+macro_rules! backup_requests {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, requested_at, requested_by_name, started_at, finished_at, ok, run_id, \
+                    detail FROM backup_requests ",
+            $rest
+        )
+    };
+}
+
+/// The newest backup asked for in the Console.
+pub async fn newest_backup_request(db: &PgPool) -> sqlx::Result<Option<BackupRequest>> {
+    sqlx::query_as(backup_requests!("ORDER BY id DESC LIMIT 1"))
+        .fetch_optional(db)
+        .await
+}
+
+/// Ends requests the backup service never took (`waited` after they were made) or never
+/// finished (`ran` after it took them): it was not running, or it restarted.
+pub async fn abandon_backup_requests(
+    conn: &mut PgConnection,
+    now: OffsetDateTime,
+    waited: time::Duration,
+    ran: time::Duration,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE backup_requests SET finished_at = $1, ok = false, \
+                detail = CASE WHEN started_at IS NULL \
+                              THEN 'the backup service did not take it' \
+                              ELSE 'the backup service did not finish it' END \
+         WHERE finished_at IS NULL \
+           AND ((started_at IS NULL AND requested_at < $1 - $2::interval) \
+                OR started_at < $1 - $3::interval)",
+    )
+    .bind(now)
+    .bind(waited)
+    .bind(ran)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
+/// Asks the backup service for a backup. `None`: one is already asked for and not finished
+/// (`backup_requests_one_open`).
+pub async fn request_backup(
+    conn: &mut PgConnection,
+    now: OffsetDateTime,
+    by_id: Option<&str>,
+    by_name: Option<&str>,
+) -> sqlx::Result<Option<BackupRequest>> {
+    sqlx::query_as(
+        "INSERT INTO backup_requests (requested_at, requested_by_id, requested_by_name) \
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING \
+         RETURNING id, requested_at, requested_by_name, started_at, finished_at, ok, run_id, \
+                   detail",
+    )
+    .bind(now)
+    .bind(by_id)
+    .bind(by_name)
+    .fetch_optional(conn)
+    .await
+}
+
+/// An ok backup that finished after `at`.
+pub async fn backed_up_since(db: &PgPool, at: OffsetDateTime) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM backup_runs WHERE kind = 'backup' AND ok AND finished_at > $1)",
+    )
+    .bind(at)
+    .fetch_one(db)
+    .await
+}
+
+/// The newest restore (`msgproxy after-restore`) in the audit log (index `audit_log_restores`).
+pub const LAST_RESTORE_SQL: &str = "SELECT id, at, tenant_id, actor_type, actor_id, actor_name, \
+        action, target_type, target_id, detail, ip, request_id FROM audit_log \
+        WHERE action = 'database.after_restore' ORDER BY id DESC LIMIT 1";
+/// The newest review of a restore, in the Console.
+pub const LAST_RESTORE_REVIEW_SQL: &str = "SELECT id, at, tenant_id, actor_type, actor_id, \
+        actor_name, action, target_type, target_id, detail, ip, request_id FROM audit_log \
+        WHERE action = 'database.restore_reviewed' ORDER BY id DESC LIMIT 1";
+
+pub async fn last_restore(db: &PgPool) -> sqlx::Result<Option<AuditRow>> {
+    sqlx::query_as(LAST_RESTORE_SQL).fetch_optional(db).await
+}
+
+pub async fn last_restore_review(db: &PgPool) -> sqlx::Result<Option<AuditRow>> {
+    sqlx::query_as(LAST_RESTORE_REVIEW_SQL)
+        .fetch_optional(db)
+        .await
+}

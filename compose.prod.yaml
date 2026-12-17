@@ -12,22 +12,48 @@
 # To run a build of your own instead:
 #   docker build -t ghcr.io/rtlbd/msgproxy:latest .
 #
+# Backups (docs/operations.md, "Backups and restore"): set BACKUP_* in .env and the public key
+# file, then build the PostgreSQL image with WAL-G:
+#   docker compose -f compose.prod.yaml build
+#
 # The admin CLI runs in the container:
 #   docker compose -f compose.prod.yaml exec msgproxy msgproxy tenant create acme
 #
 # docs/operations.md has the rest.
 name: msgproxy
 
+# Where backups go: an S3-compatible bucket (Cloudflare R2, AWS S3, ...), set in .env. Not set:
+# no backups (both services say so in their logs).
+x-backup-env: &backup-env
+  WALG_S3_PREFIX: ${BACKUP_S3_PREFIX:-}
+  AWS_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+  AWS_REGION: ${BACKUP_S3_REGION:-auto}
+  AWS_S3_FORCE_PATH_STYLE: ${BACKUP_S3_FORCE_PATH_STYLE:-true}
+  AWS_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
+  # Everything is encrypted to this public key; the private key, kept away from this host,
+  # is only needed to restore.
+  WALG_PGP_KEY_PATH: /etc/msgproxy-backup/public.asc
+  # Never replace a WAL segment already in the bucket with another one.
+  WALG_PREVENT_WAL_OVERWRITE: "true"
+
 services:
   postgres:
-    image: postgres:17-alpine
+    # postgres:17-alpine with WAL-G (ops/backup/Dockerfile): the same data directory.
+    image: msgproxy-postgres:17
+    build: ./ops/backup
     restart: unless-stopped
     environment:
+      <<: *backup-env
       POSTGRES_USER: msgproxy
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: msgproxy
+      # Seconds after which a WAL segment is archived even when traffic is low: at most this
+      # much is lost with the host.
+      BACKUP_ARCHIVE_TIMEOUT: ${BACKUP_ARCHIVE_TIMEOUT:-60}
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ${BACKUP_PGP_PUBLIC_KEY_FILE:-/dev/null}:/etc/msgproxy-backup/public.asc:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U msgproxy -d msgproxy"]
       interval: 5s
@@ -59,6 +85,33 @@ services:
     # Longer than shutdown.drain_delay_secs + shutdown.grace_secs, so sends in flight finish.
     stop_grace_period: 50s
     read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    logging: *logging
+
+  # The daily base backup and dump, the retention, the archiver's health and a weekly test
+  # restore (ops/backup/msgproxy-backup). Reads the data directory, never writes it.
+  backup:
+    image: msgproxy-postgres:17
+    build: ./ops/backup
+    restart: unless-stopped
+    command: ["msgproxy-backup", "run"]
+    user: postgres
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      <<: *backup-env
+      PGHOST: postgres
+      PGUSER: msgproxy
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: msgproxy
+      BACKUP_AT: ${BACKUP_AT:-21:30}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-7}
+      BACKUP_VERIFY_DAY: ${BACKUP_VERIFY_DAY:-7}
+      BACKUP_HEARTBEAT_URL: ${BACKUP_HEARTBEAT_URL:-}
+    volumes:
+      - pgdata:/var/lib/postgresql/data:ro
+      - ${BACKUP_PGP_PUBLIC_KEY_FILE:-/dev/null}:/etc/msgproxy-backup/public.asc:ro
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     logging: *logging

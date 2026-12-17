@@ -571,7 +571,7 @@ function SendView({ workspace }: { workspace: Workspace }) {
         It goes the way your applications&apos; messages go: it counts against your plan, and you
         follow it on its page.
       </PageHeader>
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
         <Panel>
           <form
             className="flex flex-col gap-5"

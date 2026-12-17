@@ -2,11 +2,13 @@
 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent, type ReactNode } from "react";
-import { Link } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { api } from "../../api/client";
 import { errorMessage } from "../../api/errors";
 import { keys, useApiKeys, useAuditLog, useDeliveries, useUsage, useWebhook } from "../../api/queries";
 import type { ApiKey, AuditRecord, Endpoint, WebhookInfo, Workspace } from "../../api/types";
+import { holdKey } from "../../lib/heldKey";
+import type { DocsLinkState } from "./apidocs";
 import {
   Button,
   ConfirmDialog,
@@ -42,6 +44,8 @@ function ApiKeysView({ workspace }: { workspace: Workspace }) {
   const [name, setName] = useState("");
   const [created, setCreated] = useState<ApiKey | null>(null);
   const [revoking, setRevoking] = useState<ApiKey | null>(null);
+  const navigate = useNavigate();
+  const docs = `/w/${workspace.id}/api`;
   const refresh = () => qc.invalidateQueries({ queryKey: keys.apiKeys(workspace.id) });
   const create = useMutation({
     mutationFn: () => api.createApiKey(workspace.id, name.trim()),
@@ -86,9 +90,21 @@ function ApiKeysView({ workspace }: { workspace: Workspace }) {
             <div className="mt-5 flex flex-col gap-2 rounded-field border border-jute bg-jute-soft/60 p-4" role="status">
               <p className="font-semibold">Copy the key for {created.name} now: it is not shown again.</p>
               <CopyField label="New API key" value={created.key} />
-              <Button variant="quiet" size="sm" className="self-start" onClick={() => setCreated(null)}>
-                I have stored it
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    // In memory only: the docs page reads it from there, never from the URL.
+                    holdKey(workspace.id, created.key!);
+                    navigate(docs);
+                  }}
+                >
+                  Open API docs with this key
+                </Button>
+                <Button variant="quiet" size="sm" onClick={() => setCreated(null)}>
+                  I have stored it
+                </Button>
+              </div>
             </div>
           )}
         </Panel>
@@ -120,10 +136,20 @@ function ApiKeysView({ workspace }: { workspace: Workspace }) {
                     </span>
                   </td>
                   <td className={cx(td, "whitespace-nowrap")}>{k.last_used_at ? relativeTime(k.last_used_at) : "Never"}</td>
-                  <td className={cx(td, "text-right")}>
-                    <Button size="sm" variant="secondary" onClick={() => setRevoking(k)}>
-                      Revoke
-                    </Button>
+                  <td className={cx(td, "text-right whitespace-nowrap")}>
+                    <span className="inline-flex flex-wrap justify-end gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        aria-label={`API docs with ${k.name}`}
+                        onClick={() => navigate(docs, { state: { keyName: k.name, prefix: k.prefix } satisfies DocsLinkState })}
+                      >
+                        Docs
+                      </Button>
+                      <Button size="sm" variant="secondary" onClick={() => setRevoking(k)}>
+                        Revoke
+                      </Button>
+                    </span>
                   </td>
                 </tr>
               ))}

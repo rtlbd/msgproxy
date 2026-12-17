@@ -311,7 +311,7 @@ export function relativeTime(iso: string | null | undefined, now = Date.now()) {
         ? [Math.round(abs / 60), "min"]
         : abs < 86400
           ? [Math.round(abs / 3600), "h"]
-          : [Math.round(abs / 86400), abs < 2 * 86400 ? "day" : "days"];
+          : [Math.round(abs / 86400), Math.round(abs / 86400) === 1 ? "day" : "days"];
   if (abs < 5) return "just now";
   return secs < 0 ? `${n} ${unit} ago` : `in ${n} ${unit}`;
 }
