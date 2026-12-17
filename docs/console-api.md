@@ -84,6 +84,8 @@ All below need an operator's login.
 | `GET /console/v1/audit-logs` | The whole log, every actor type, newest first: `?tenant=`, `?action=`, `?actor_type=api_key\|operator\|system\|user`, `?actor_id=`, `?before=`, `?limit=`, `?reads=true` to include `console.read`. Each record with `tenant_name` |
 | `GET /console/v1/operators` | Read-only: `email`, `name`, `operator_since`, `two_factor_enabled`, `disabled`, `last_seen_at` |
 | `GET /console/v1/backups` | See [Backups](#backups) |
+| `POST /console/v1/backups/now` | Asks the backup service for a backup (a base backup and a dump, as the daily one): `202 {"request"}`. It takes it within 30 seconds. `409 backups_off` when backups are not set up or the backup service never started; `409 backup_requested` while one is open (one not taken in 10 minutes, or not finished in 6 hours, is given up). Audited as `backup.request` |
+| `POST /console/v1/backups/restore/review` | An operator went through the checklist after the newest restore: `{"restored"}`. `409 not_restored` when there is none left to review. Audited as `database.restore_reviewed` |
 
 ### Data
 
@@ -132,13 +134,14 @@ The figures of `/metrics`, for people without Grafana, from the same sources:
   "numbers": { "assigned": 40, "ready": 38, "not_ready": [ { … a number … } ], "unassigned": 2 },
   "webhooks": { "paused": 1, "failing": 0, "events_pending": 4, "events_delivering": 0 },
   "tenants": { "total": 25, "suspended": 1 },
-  "backups": { "state": "ok", "problems": [], "last_backup_at": "2026-12-10T21:31:12Z" }
+  "backups": { "state": "ok", "problems": [], "last_backup_at": "2026-12-10T21:31:12Z",
+               "restore_to_review": null }
 }
 ```
 
 `sends` counts the calls to nodes' send endpoints in the last 30 minutes, every minute present,
 by outcome (`message_attempts`, every instance's). `backups` is the `state` and `problems` of
-[Backups](#backups).
+[Backups](#backups), and `restore_to_review`, the time of a restore nobody has reviewed yet.
 
 ### Backups
 
@@ -167,7 +170,11 @@ is read live, so a failing archive shows even when that service does not run.
   "runs": [ { "id": 41, "kind": "backup", "started_at": "…", "finished_at": "…", "ok": false,
               "cluster": "7450…", "base_name": null, "dump_name": null, "dump_bytes": null,
               "detail": "the dump failed" } ],
-  "restored": { "at": "…", "by": "alice", "messages_unknown": 3, "tenants": 1, "logins_ended": 5 }
+  "restored": { "at": "…", "by": "alice", "messages_unknown": 3, "tenants": 1, "logins_ended": 5,
+                "data_until": "…", "per_tenant": [ { "tenant_id": "…", "name": "acme", "messages": 3 } ],
+                "backed_up_since": true, "reviewed": null },
+  "request": { "id": 7, "requested_at": "…", "requested_by_name": "ops@example.com",
+               "started_at": "…", "finished_at": null, "ok": null, "run_id": null, "detail": null }
 }
 ```
 
@@ -182,8 +189,16 @@ is read live, so a failing archive shows even when that service does not run.
 once against a migrated database. `last_backup` and `last_verify` are the newest jobs that
 succeeded; `runs` the newest 30, of either result. `window` is an estimate of the span a
 restore reaches (from the oldest base backup the retention keeps to the newest archived WAL);
-`msgproxy-backup list` shows what the bucket holds. `restored` is the newest
-`database.after_restore` in the audit log.
+`msgproxy-backup list` shows what the bucket holds.
+
+`restored` is the newest `database.after_restore` in the audit log: `data_until` is the newest
+message, audit record or payment the restored database held (roughly where the backup ends),
+`per_tenant` the workspaces whose waiting messages ended `unknown`, `backed_up_since` whether a
+backup succeeded after it, and `reviewed` (`{"at", "by"}`) once an operator went through the
+checklist. `request` is the newest backup asked for here: open while `finished_at` is `null`
+(`started_at` is when the backup service took it), then `ok` and the job it ran (`run_id`), or
+`detail` when it was given up. Restoring is never done from the Console: the page writes the
+`restore.sh` command for what the operator chooses.
 
 ## View as tenant
 

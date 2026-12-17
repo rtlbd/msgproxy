@@ -97,12 +97,22 @@ pub async fn settle(
     sqlx::query("DELETE FROM email_tokens WHERE kind = 'reset_password' AND used_at IS NULL")
         .execute(&mut *tx)
         .await?;
-    let mut tenants: Vec<Uuid> = settled.iter().map(|(t, _, _)| *t).collect();
-    tenants.sort_unstable();
-    tenants.dedup();
+    let mut per_tenant: std::collections::BTreeMap<Uuid, u64> = Default::default();
+    for (tenant_id, _, _) in &settled {
+        *per_tenant.entry(*tenant_id).or_default() += 1;
+    }
     report.messages = settled.len() as u64;
-    report.tenants = tenants.len() as u64;
+    report.tenants = per_tenant.len() as u64;
     report.logins = logins;
+    // Roughly where the backup ends: what happened after it is not in the database.
+    let data_until = [report.last_message, report.last_audit, report.last_payment]
+        .into_iter()
+        .flatten()
+        .max()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        });
     Record {
         actor: operator,
         tenant_id: None,
@@ -112,6 +122,8 @@ pub async fn settle(
             "messages_unknown": report.messages,
             "tenants": report.tenants,
             "logins_ended": report.logins,
+            "data_until": data_until,
+            "per_tenant": per_tenant,
         }),
         ip: None,
         request_id: None,

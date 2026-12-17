@@ -1357,3 +1357,129 @@ fn rfc3339(at: OffsetDateTime) -> String {
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap()
 }
+
+#[sqlx::test]
+async fn a_backup_is_asked_for_once_at_a_time_and_a_restore_is_reviewed(db: PgPool) {
+    let h = console(db).await;
+    let (console, _, secret) = operator(&h).await;
+    let sql = |q: &'static str| {
+        let db = h.state.db.clone();
+        async move { sqlx::query(q).execute(&db).await.unwrap() }
+    };
+
+    // Nothing would take it.
+    let (status, body) = console.post(&h, "/console/v1/backups/now", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "backups_off");
+
+    sql(
+        "INSERT INTO backup_service (started_at, bucket, keep_days, backup_at, verify_day, \
+                                     verify_possible, heartbeat) \
+         VALUES (now(), 's3://backups/msgproxy', 7, '21:30', 7, false, true)",
+    )
+    .await;
+    let (status, body) = console.post(&h, "/console/v1/backups/now", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["request"]["requested_by_name"], OPERATOR);
+    assert_eq!(body["request"]["started_at"], Value::Null);
+    let first = body["request"]["id"].as_i64().unwrap();
+    let (_, _, _, target, _) = last_record(&h, "backup.request").await;
+    assert_eq!(target, Some(first.to_string()));
+    recorded(&h, "backup.request", None).await;
+
+    // One at a time, while it waits and while it runs.
+    let (status, body) = console.post(&h, "/console/v1/backups/now", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "backup_requested");
+    sql("UPDATE backup_requests SET started_at = now()").await;
+    let (status, _) = console.post(&h, "/console/v1/backups/now", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, b) = console.get(&h, "/console/v1/backups").await;
+    assert_eq!(b["request"]["id"], first);
+    assert_eq!(b["request"]["finished_at"], Value::Null);
+
+    // The backup service finishes it, as ops/backup/msgproxy-backup does: another may come.
+    backup_run(&h, "backup", true, OffsetDateTime::now_utc(), "7450").await;
+    sql(
+        "UPDATE backup_requests SET finished_at = now(), ok = true, \
+            run_id = (SELECT max(id) FROM backup_runs)",
+    )
+    .await;
+    let (_, b) = console.get(&h, "/console/v1/backups").await;
+    assert_eq!(b["request"]["ok"], true);
+    assert_eq!(b["request"]["run_id"], b["runs"][0]["id"]);
+    let (status, body) = console.post(&h, "/console/v1/backups/now", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // One the backup service never takes is given up after 10 minutes.
+    sql(
+        "UPDATE backup_requests SET requested_at = now() - interval '11 minutes' \
+         WHERE finished_at IS NULL",
+    )
+    .await;
+    let (status, body) = console.post(&h, "/console/v1/backups/now", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let given_up: (bool, String) = sqlx::query_as(
+        "SELECT ok, detail FROM backup_requests WHERE finished_at IS NOT NULL \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&h.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        given_up,
+        (false, "the backup service did not take it".into())
+    );
+
+    // A restore: nothing to review before it.
+    let (status, body) = console
+        .post(&h, "/console/v1/backups/restore/review", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "not_restored");
+    sqlx::query(
+        "INSERT INTO messages (id, tenant_id, request_hash, recipient, body, status, expires_at) \
+         SELECT gen_random_uuid(), $1, '\\x00', '8801712345678', 'hi', 'queued', \
+                now() + interval '1 hour' FROM generate_series(1, 2)",
+    )
+    .bind(h.tenant_id)
+    .execute(&h.state.db)
+    .await
+    .unwrap();
+    let restored_at = OffsetDateTime::now_utc();
+    msgproxy::restore::settle(&h.state.db, &cli(), restored_at)
+        .await
+        .unwrap();
+    let console = console_login(&h, OPERATOR, &secret, 1).await;
+    let (_, b) = console.get(&h, "/console/v1/backups").await;
+    let r = &b["restored"];
+    assert_eq!(r["messages_unknown"], 2, "{r}");
+    assert_eq!(
+        r["per_tenant"],
+        json!([{ "tenant_id": h.tenant_id, "name": "acme", "messages": 2 }])
+    );
+    assert!(r["data_until"].is_string(), "{r}");
+    assert_eq!(r["backed_up_since"], false);
+    assert_eq!(r["reviewed"], Value::Null);
+    let (_, overview) = console.get(&h, "/console/v1/overview").await;
+    assert_eq!(
+        overview["backups"]["restore_to_review"],
+        rfc3339(restored_at)
+    );
+
+    // restore.sh takes a backup after it; an operator goes through the checklist.
+    backup_run(&h, "backup", true, OffsetDateTime::now_utc(), "7450").await;
+    let (status, body) = console
+        .post(&h, "/console/v1/backups/restore/review", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["restored"]["backed_up_since"], true);
+    assert_eq!(body["restored"]["reviewed"]["by"], OPERATOR);
+    recorded(&h, "database.restore_reviewed", None).await;
+    let (_, overview) = console.get(&h, "/console/v1/overview").await;
+    assert_eq!(overview["backups"]["restore_to_review"], Value::Null);
+    let (status, _) = console
+        .post(&h, "/console/v1/backups/restore/review", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

@@ -58,6 +58,16 @@ function Board({ o }: { o: Overview }) {
   const backups = o.backups;
   return (
     <div className="flex flex-col gap-6">
+      {backups.restore_to_review && (
+        <Notice tone="warning" title={`Restored from a backup ${relativeTime(backups.restore_to_review)}`}>
+          <p>
+            Payments, sign-ups and messages of the time lost need a look.{" "}
+            <Link className="font-semibold underline underline-offset-4" to="/backups">
+              Go through the checklist
+            </Link>
+          </p>
+        </Notice>
+      )}
       {(backups.state === "failing" || backups.state === "off") && (
         <Notice tone={backups.state === "failing" ? "error" : "warning"} title={BACKUP_STATE_TITLE[backups.state]}>
           <p>

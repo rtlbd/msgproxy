@@ -1082,8 +1082,10 @@ setup and the last 30 jobs; its Overview says so when backups fail or are off, a
 has `msgproxy_backup_failing`. The backup service writes these to the database itself
 (`backup_runs`, `backup_service`: each job, its own start, and its check when the result
 changes), best effort: a backup never fails because they could not be written. The page only
-reads; it cannot take or restore a backup. A test restore run by hand (`verify`, above) is
-recorded too, when it can reach the database (with `run`, as above, it can).
+reads, with one exception: **Back up now** asks the backup service for a backup (a row in
+`backup_requests`, which it looks for every 30 seconds), for before an upgrade or a risky
+change. It never restores. A test restore run by hand (`verify`, above) is recorded too, when it
+can reach the database (with `run`, as above, it can).
 `BACKUP_HEARTBEAT_URL` (healthchecks.io, Uptime Kuma, …) is called
 after each daily backup, and with `/fail` appended when a backup, a test restore or a check
 fails: set the monitor to expect one call a day. `check` fails when the archiver's last attempt
@@ -1107,7 +1109,9 @@ ops/backup/restore.sh --key backup-private.asc --to 2026-12-17T08:30:00Z  # as i
 ops/backup/restore.sh --key backup-private.asc --dump latest              # from a dump
 ```
 
-It shows what is in the bucket and asks, then:
+The Console's Backups page writes this command for what you choose (a moment in your time zone,
+turned into UTC and checked against what the backups reach, the newest data, or a dump). It shows
+what is in the bucket and asks, then:
 
 1. stops msgproxy, the backup service and PostgreSQL;
 2. copies the data directory to a volume `msgproxy_pgdata_before_restore_<time>` (not with
@@ -1136,7 +1140,9 @@ stopped.
 
 **After a restore**, what happened after the backup's end is gone, and some of it has to be done
 again by hand. `after-restore` prints where the database ends (its newest message, audit record
-and payment):
+and payment). The Console's Backups page shows the same as a checklist (with the workspaces whose
+messages ended `unknown`, and whether a backup was taken since), and its Overview asks until an
+operator marks it done (`database.restore_reviewed`):
 
 - payments made after that: check them with SSLCommerz and Stripe, and mark them in the
   Console's Billing;

@@ -1,13 +1,41 @@
 // Backups: the state of the database backups, as the backup service records it and PostgreSQL's
-// WAL archiver shows it (docs/console-api.md, "Backups"). Read only: backups are taken and
-// restored with the service's commands on the server, never from a browser.
+// WAL archiver shows it (docs/console-api.md, "Backups"). A backup can be asked for here (the
+// backup service takes it); a restore only runs on the server: this page writes its command,
+// and afterwards lists what to check.
 
-import { useQuery } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState, type ReactNode } from "react";
+import { Link } from "react-router";
 import { errorMessage } from "../../api/errors";
 import { formatBytes } from "../../app/pages/data";
-import { Empty, Notice, PageHeader, Panel, Spinner, Table, cx, formatDateTime, relativeTime, td, th } from "../../ui";
-import { BACKUP_STATE_TITLE, consoleApi, type BackupRun, type Backups } from "../api";
+import { localToRfc3339 } from "../../app/pages/messages";
+import {
+  Button,
+  Empty,
+  Field,
+  Input,
+  Notice,
+  PageHeader,
+  Panel,
+  Select,
+  Spinner,
+  Table,
+  cx,
+  formatDateTime,
+  relativeTime,
+  td,
+  th,
+} from "../../ui";
+import {
+  BACKUP_STATE_TITLE,
+  consoleApi,
+  restoreCommand,
+  type BackupRequest,
+  type BackupRun,
+  type Backups,
+  type RestorePlan,
+  type Restored,
+} from "../api";
 import { Figure } from "./overview";
 
 const DAY = 86_400_000;
@@ -15,14 +43,24 @@ const WEEKDAYS = ["", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "S
 
 const STATE_TONE = { ok: "success", warning: "warning", failing: "error", off: "warning" } as const;
 
+/** A request the backup service has not finished. */
+export function requestOpen(r: BackupRequest | null | undefined) {
+  return !!r && r.finished_at === null;
+}
+
 export function BackupsPage() {
-  const backups = useQuery({ queryKey: ["console", "backups"], queryFn: consoleApi.backups, refetchInterval: 60_000 });
+  const backups = useQuery({
+    queryKey: ["console", "backups"],
+    queryFn: consoleApi.backups,
+    // Every few seconds while a backup asked for here is on its way.
+    refetchInterval: (q) => (requestOpen(q.state.data?.request) ? 5_000 : 60_000),
+  });
   return (
     <>
       <PageHeader title="Backups">
-        The database&rsquo;s backups, as the backup service reports them. Nothing is changed from
-        here: backups are taken and restored with its commands on the server
-        (docs/operations.md, &ldquo;Backups and restore&rdquo;). Refreshed every minute.
+        The database&rsquo;s backups, as the backup service reports them (docs/operations.md,
+        &ldquo;Backups and restore&rdquo;). A backup can be asked for here; a restore runs on the
+        server, and this page writes its command. Refreshed every minute.
       </PageHeader>
       {backups.isPending && <Spinner label="Loading the backups" />}
       {backups.isError && <Notice tone="error">{errorMessage(backups.error)}</Notice>}
@@ -46,7 +84,6 @@ function Board({ b }: { b: Backups }) {
     b.archiver.last_failed_at !== null &&
     (b.archiver.last_archived_at === null || b.archiver.last_failed_at > b.archiver.last_archived_at);
   const archiving = b.archiver.mode !== "off";
-  const restoredLately = b.restored && age(b.restored.at) < 14 * DAY;
   return (
     <div className="flex flex-col gap-6">
       <Notice tone={STATE_TONE[b.state]} title={BACKUP_STATE_TITLE[b.state]}>
@@ -75,19 +112,18 @@ function Board({ b }: { b: Backups }) {
         )}
       </Notice>
 
-      {restoredLately && b.restored && (
+      {b.restored && !b.restored.reviewed && <Checklist r={b.restored} now={now} />}
+      {b.restored?.reviewed && age(b.restored.at) < 14 * DAY && (
         <Notice tone="info" title={`Restored from a backup ${relativeTime(b.restored.at, now)}`}>
           <p>
-            {b.restored.by ? `${b.restored.by} ran` : "Someone ran"} msgproxy after-restore on{" "}
-            {formatDateTime(b.restored.at)}: {b.restored.messages_unknown} message
-            {b.restored.messages_unknown === 1 ? "" : "s"} that were waiting ended as unknown
-            {b.restored.tenants ? ` in ${b.restored.tenants} workspace${b.restored.tenants === 1 ? "" : "s"}` : ""}, and{" "}
-            {b.restored.logins_ended} login{b.restored.logins_ended === 1 ? "" : "s"} ended. What happened between the
-            backup and the restore is not in the database: payments and sign-ups of that time
-            are best checked against the payment provider.
+            {b.restored.by ?? "Someone"} ran msgproxy after-restore on {formatDateTime(b.restored.at)};{" "}
+            {b.restored.reviewed.by ?? "an operator"} went through the checklist{" "}
+            {relativeTime(b.restored.reviewed.at, now)}.
           </p>
         </Notice>
       )}
+
+      {b.state !== "off" && <AskForBackup b={b} now={now} />}
 
       {b.state !== "off" && (
         <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
@@ -130,21 +166,7 @@ function Board({ b }: { b: Backups }) {
         </Panel>
       </div>
 
-      <Panel
-        title="Restoring"
-        description="On the server, never from here: it stops msgproxy, keeps a copy of the current data, and ends every waiting message as unknown so nothing is sent twice."
-      >
-        <pre className="overflow-x-auto rounded-field bg-paddy px-4 py-3 font-mono text-[0.85rem] leading-relaxed">
-          {"export WALG_PGP_KEY_PASSPHRASE='…'\n"}
-          {"# as it was at a moment (UTC); without --to, up to the newest WAL\n"}
-          {"ops/backup/restore.sh --key backup-private.asc --to 2026-12-17T08:30:00Z\n"}
-          {"# from a daily dump, when the WAL cannot be used\n"}
-          {"ops/backup/restore.sh --key backup-private.asc --dump latest"}
-        </pre>
-        <p className="mt-3 text-[0.95rem] text-moss">
-          docs/operations.md, &ldquo;Restoring&rdquo;, has the steps and what to check afterwards.
-        </p>
-      </Panel>
+      {b.state !== "off" && <RestorePlanner b={b} />}
     </div>
   );
 }
@@ -246,5 +268,331 @@ function Jobs({ runs, now }: { runs: BackupRun[]; now: number }) {
         ))}
       </tbody>
     </Table>
+  );
+}
+
+/** "Back up now", and how the last backup asked for here went. */
+function AskForBackup({ b, now }: { b: Backups; now: number }) {
+  const qc = useQueryClient();
+  const ask = useMutation({
+    mutationFn: consoleApi.backupNow,
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["console", "backups"] }),
+  });
+  const r = b.request;
+  const open = requestOpen(r);
+  const age = (iso: string) => now - new Date(iso).getTime();
+  let status: ReactNode = null;
+  if (r && r.finished_at === null && r.started_at === null) {
+    status =
+      age(r.requested_at) > 2 * 60_000 ? (
+        <Notice tone="warning" title="The backup service has not taken it yet">
+          Asked for {relativeTime(r.requested_at, now)}. It looks every 30 seconds: is the backup
+          service running (docker compose -f compose.prod.yaml ps backup)? After 10 minutes the
+          request is given up and another can be made.
+        </Notice>
+      ) : (
+        <Notice tone="info">
+          Asked for {relativeTime(r.requested_at, now)} by {r.requested_by_name ?? "an operator"}: waiting for
+          the backup service, which looks every 30 seconds.
+        </Notice>
+      );
+  } else if (r && r.finished_at === null && r.started_at) {
+    status = (
+      <Notice tone="info">
+        Backing up since {relativeTime(r.started_at, now)} (asked for by {r.requested_by_name ?? "an operator"}).
+      </Notice>
+    );
+  } else if (r && r.finished_at && age(r.finished_at) < 24 * 3_600_000) {
+    status = r.ok ? (
+      <Notice tone="success">
+        The backup asked for {relativeTime(r.requested_at, now)} is done ({relativeTime(r.finished_at, now)}).
+      </Notice>
+    ) : (
+      <Notice tone="error" title="The backup asked for here did not succeed">
+        {r.detail ?? "It failed: the job below, and the backup service's log, say why."}
+      </Notice>
+    );
+  }
+  return (
+    <Panel
+      title="Back up now"
+      description="A base backup and a dump, as the daily one, taken by the backup service within 30 seconds. Before an upgrade or a risky change."
+      actions={
+        <Button onClick={() => ask.mutate()} busy={ask.isPending} disabled={open}>
+          {open ? "Backup on its way" : "Back up now"}
+        </Button>
+      }
+    >
+      <div className="flex flex-col gap-3">
+        {ask.isError && <Notice tone="error">{errorMessage(ask.error)}</Notice>}
+        {status}
+        {!status && !ask.isError && (
+          <p className="text-[0.95rem] text-moss">Nothing asked for in the last day.</p>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
+/** A `datetime-local` value for an RFC 3339 time, in the browser's time zone, to the second. */
+function toLocalInput(iso: string) {
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** Writes the restore command: to a moment, to the newest data, or from a dump. */
+function RestorePlanner({ b }: { b: Backups }) {
+  const [mode, setMode] = useState<RestorePlan["mode"]>("moment");
+  const [local, setLocal] = useState("");
+  const [dump, setDump] = useState("latest");
+  const [keepCopy, setKeepCopy] = useState(true);
+  const dumps = b.runs.filter((r) => r.kind === "backup" && r.ok && r.dump_name).map((r) => r.dump_name!);
+  const at = local ? localToRfc3339(local) : undefined;
+  let error: string | undefined;
+  const t = (iso: string) => new Date(iso).getTime();
+  if (mode === "moment" && at && b.window) {
+    if (t(at) < t(b.window.from)) error = `Too early: the oldest moment kept is ${formatDateTime(b.window.from)}.`;
+    else if (t(at) > t(b.window.to)) error = `Later than the newest archived data (${formatDateTime(b.window.to)}): restore to the newest data instead.`;
+  }
+  const ready = mode !== "moment" || (at !== undefined && !error);
+  const choice = (value: RestorePlan["mode"], label: string, hint: string) => (
+    <label className="flex items-start gap-3">
+      <input
+        type="radio"
+        name="restore-mode"
+        className="mt-1.5 size-4 accent-bottle"
+        checked={mode === value}
+        onChange={() => setMode(value)}
+      />
+      <span>
+        <span className="block font-semibold">{label}</span>
+        <span className="block text-sm text-moss">{hint}</span>
+      </span>
+    </label>
+  );
+  return (
+    <Panel
+      title="Restore"
+      description="Only on the server, in the folder of compose.prod.yaml, with the private key: nothing here restores. Choose what to bring back, then run the command it writes."
+    >
+      <div className="grid gap-6 lg:grid-cols-2">
+        <fieldset className="flex flex-col gap-4">
+          <legend className="sr-only">What to restore</legend>
+          {choice("moment", "As it was at a moment", "Before a mistake: a deleted workspace, a bad change. What came after is lost.")}
+          {mode === "moment" && (
+            <div className="pl-7">
+              <Field
+                label="Moment (your time zone)"
+                hint={at ? `= ${at.replace(/\.\d+Z$/, "Z")} in UTC` : b.window ? `Between ${formatDateTime(b.window.from)} and ${formatDateTime(b.window.to)}` : undefined}
+                error={error}
+              >
+                {(p) => (
+                  <Input
+                    {...p}
+                    type="datetime-local"
+                    step={1}
+                    min={b.window ? toLocalInput(b.window.from) : undefined}
+                    max={b.window ? toLocalInput(b.window.to) : undefined}
+                    value={local}
+                    onChange={(e) => setLocal(e.target.value)}
+                  />
+                )}
+              </Field>
+            </div>
+          )}
+          {choice("newest", "Up to the newest data", "After losing the server or its disk: everything up to the last archived WAL.")}
+          {choice("dump", "From a daily dump", "When the WAL cannot be used. The database as it was at that backup.")}
+          {mode === "dump" && (
+            <div className="pl-7">
+              <Field label="Dump">
+                {(p) => (
+                  <Select {...p} value={dump} onChange={(e) => setDump(e.target.value)}>
+                    <option value="latest">The newest</option>
+                    {dumps.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
+            </div>
+          )}
+          <label className="flex items-start gap-3">
+            <input
+              type="checkbox"
+              className="mt-1.5 size-4 accent-bottle"
+              checked={keepCopy}
+              onChange={(e) => setKeepCopy(e.target.checked)}
+            />
+            <span>
+              <span className="block font-semibold">Keep a copy of the data as it is now</span>
+              <span className="block text-sm text-moss">In a Docker volume, to go back if the restore was the wrong one. Needs as much free disk as the database.</span>
+            </span>
+          </label>
+        </fieldset>
+        <div className="flex min-w-0 flex-col gap-3">
+          <h3 className="font-semibold">The command</h3>
+          {ready ? (
+            <Command text={restoreCommand({ mode, at, dump, keepCopy })} />
+          ) : (
+            <p className="text-[0.95rem] text-moss">Choose a moment first.</p>
+          )}
+          <ol className="flex list-decimal flex-col gap-1 pl-5 text-[0.95rem] text-moss">
+            <li>It shows what the bucket holds and asks you to type &ldquo;restore&rdquo;.</li>
+            <li>It stops msgproxy, the backup service and PostgreSQL{keepCopy ? ", and copies the data" : ""}.</li>
+            <li>It restores, then ends every waiting message as unknown and every login, so nothing is sent twice.</li>
+            <li>It starts everything again and takes a backup. Then this page lists what to check.</li>
+          </ol>
+        </div>
+      </div>
+    </Panel>
+  );
+}
+
+/** What to check after a restore, until an operator says it is done. */
+function Checklist({ r, now }: { r: Restored; now: number }) {
+  const qc = useQueryClient();
+  const review = useMutation({
+    mutationFn: consoleApi.reviewRestore,
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["console"] }),
+  });
+  const until = r.data_until ? formatDateTime(r.data_until) : "the moment restored";
+  const item = (done: boolean | null, title: ReactNode, body: ReactNode) => (
+    <li className="flex gap-3">
+      <span
+        aria-hidden="true"
+        className={cx(
+          "mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-full text-sm font-bold",
+          done === true ? "bg-bottle text-leaf" : done === false ? "bg-brick-soft text-brick" : "bg-jute-soft text-ink",
+        )}
+      >
+        {done === true ? "✓" : done === false ? "!" : "?"}
+      </span>
+      <div className="min-w-0">
+        <p className="font-semibold">
+          {title}
+          {done !== null && <span className="sr-only">{done ? " (done)" : " (not done)"}</span>}
+        </p>
+        <div className="text-[0.95rem] text-moss">{body}</div>
+      </div>
+    </li>
+  );
+  return (
+    <Panel
+      tone="danger"
+      title={`After the restore ${relativeTime(r.at, now)}: what to check`}
+      description={`${r.by ?? "Someone"} ran msgproxy after-restore on ${formatDateTime(r.at)}. The restored data ends around ${until}: what happened after it is not in the database.`}
+    >
+      <ol className="flex flex-col gap-4">
+        {item(
+          r.backed_up_since,
+          r.backed_up_since ? "A backup was taken after the restore" : "No backup since the restore",
+          r.backed_up_since
+            ? "restore.sh took one; the restored database can be restored again."
+            : "Ask for one above (Back up now): until then, a second failure would go back to before the restore.",
+        )}
+        {item(
+          null,
+          `${r.messages_unknown} waiting message${r.messages_unknown === 1 ? "" : "s"} ended as unknown`,
+          r.per_tenant.length > 0 ? (
+            <>
+              <p>
+                They may have been sent after the backup, so they are never sent again. Each
+                workspace&rsquo;s webhook was told (message.unknown); tell those who need to know,
+                and let them decide what to send again.
+              </p>
+              <ul className="mt-2 flex flex-col gap-1">
+                {r.per_tenant.map((t) => (
+                  <li key={t.tenant_id}>
+                    {t.name ? (
+                      <Link className="font-semibold text-bottle underline underline-offset-4" to={`/tenants/${t.tenant_id}`}>
+                        {t.name}
+                      </Link>
+                    ) : (
+                      <span className="font-mono text-sm">{t.tenant_id}</span>
+                    )}
+                    : {t.messages}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            "None was waiting."
+          ),
+        )}
+        {item(
+          null,
+          `Payments after ${until}`,
+          "Payments made in that time are not recorded here. Compare the payment provider's dashboard (SSLCommerz, Stripe) with Billing, and record bank transfers again.",
+        )}
+        {item(
+          null,
+          "Sign-ups, workspaces, keys and settings of that time",
+          <>
+            New accounts, workspaces, API keys and webhook settings of that time are gone and must
+            be made again. Numbers linked then are still on their nodes:{" "}
+            <Link className="font-semibold text-bottle underline underline-offset-4" to="/numbers">
+              Numbers
+            </Link>{" "}
+            lists those waiting for a workspace.
+          </>,
+        )}
+        {item(
+          null,
+          "Changes of that time that were undone",
+          "API keys revoked, workspaces suspended, deletions asked for and plan changes made then are undone: do them again (the people who made them, or the logs of that time, tell).",
+        )}
+        {item(
+          true,
+          `Everyone was logged out (${r.logins_ended} login${r.logins_ended === 1 ? "" : "s"})`,
+          "Logins and password-reset links of before the backup would have worked again.",
+        )}
+        {item(
+          null,
+          "The copy of the data from before the restore",
+          "restore.sh kept it in a Docker volume …_pgdata_before_restore_…: docker volume rm it once all is well.",
+        )}
+      </ol>
+      <div className="mt-5 flex flex-wrap items-center gap-3">
+        <Button onClick={() => review.mutate()} busy={review.isPending}>
+          All checked
+        </Button>
+        <span className="text-sm text-moss">Recorded in the audit log; the Overview stops asking.</span>
+      </div>
+      {review.isError && (
+        <Notice tone="error" className="mt-3">
+          {errorMessage(review.error)}
+        </Notice>
+      )}
+    </Panel>
+  );
+}
+
+/** A command to run on the server, with a button that copies it. */
+function Command({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <pre
+        aria-label="The restore command"
+        className="w-full rounded-field bg-paddy px-4 py-3 font-mono text-[0.85rem] leading-relaxed break-all whitespace-pre-wrap"
+      >
+        {text}
+      </pre>
+      <Button
+        variant="secondary"
+        size="sm"
+        onClick={() => {
+          void navigator.clipboard?.writeText(text).then(
+            () => setCopied(true),
+            () => setCopied(false),
+          );
+        }}
+      >
+        {copied ? "Copied" : "Copy the command"}
+      </Button>
+    </div>
   );
 }

@@ -12,7 +12,7 @@ import { api } from "../api/client";
 import { KNOWN_ERROR_CODES } from "../api/errors";
 import { apiError, fakeApi } from "../test/http";
 import { makeConsoleQueryClient, routes } from "./ConsoleApp";
-import { amountText, duration, parseAmount, planChange, pointAtConsole, priceChanges, retentionChange, type Backups, type BackupRun, type Overview, type Plan, type Tenant } from "./api";
+import { amountText, duration, parseAmount, planChange, pointAtConsole, priceChanges, restoreCommand, retentionChange, type Backups, type BackupRun, type Overview, type Plan, type Restored, type Tenant } from "./api";
 import { requester } from "./pages/deletions";
 import { revenueByMonth } from "./pages/billing";
 import { dayBefore } from "./pages/webhooks";
@@ -590,6 +590,18 @@ describe("backups", () => {
     window: { from: "2026-12-09T21:31:00Z", to: "2026-12-17T11:59:00Z" },
     runs: [run(3, "backup", true, "2026-12-16T21:31:12Z"), run(2, "verify", true, "2026-12-15T10:00:00Z")],
     restored: null,
+    request: null,
+  };
+  const restored: Restored = {
+    at: "2026-12-16T08:00:00Z",
+    by: "alice",
+    messages_unknown: 3,
+    tenants: 1,
+    logins_ended: 5,
+    data_until: "2026-12-16T06:30:00Z",
+    per_tenant: [{ tenant_id: acme.id, name: "acme", messages: 3 }],
+    backed_up_since: true,
+    reviewed: null,
   };
 
   it("says backups work, and what a restore can reach", async () => {
@@ -601,8 +613,9 @@ describe("backups", () => {
     expect(screen.getByText(/by hand, with the private key/)).toBeInTheDocument();
     expect(screen.getByText(/msgproxy-20261216T213012Z.dump \(5(\.0)? MB\)/)).toBeInTheDocument();
     expect(screen.getByText("restored: migration 39, 3 tenant(s)")).toBeInTheDocument();
-    // Read only: there is nothing to press.
-    expect(screen.queryByRole("button", { name: /back up|restore/i })).not.toBeInTheDocument();
+    // A backup can be asked for; nothing here restores.
+    expect(screen.getByRole("button", { name: "Back up now" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /restore/i })).not.toBeInTheDocument();
   });
 
   it("lists what is wrong, a recent restore, and a failed job", async () => {
@@ -617,7 +630,7 @@ describe("backups", () => {
             { level: "warning", text: "No test restore since 2026-12-08 10:00 UTC." },
           ],
           runs: [run(4, "backup", false, "2026-12-17T11:00:00Z"), ...healthy.runs],
-          restored: { at: "2026-12-16T08:00:00Z", by: "alice", messages_unknown: 3, tenants: 1, logins_ended: 5 },
+          restored: { ...restored, reviewed: { at: "2026-12-16T09:00:00Z", by: "bob@example.com" } },
         } satisfies Backups,
       },
     });
@@ -628,7 +641,7 @@ describe("backups", () => {
     expect(alert).toHaveTextContent("No test restore since");
     expect(screen.getByText(/Restored from a backup/)).toBeInTheDocument();
     expect(screen.getByText(/alice ran msgproxy after-restore/)).toHaveTextContent(
-      /3 messages that were waiting ended as unknown in 1 workspace, and 5 logins ended/,
+      /bob@example.com went through the checklist/,
     );
     expect(screen.getAllByText("failed")).toHaveLength(1);
   });
@@ -643,7 +656,7 @@ describe("backups", () => {
       numbers: { assigned: 0, ready: 0, not_ready: [], unassigned: 0 },
       webhooks: { paused: 0, failing: 0, events_pending: 0, events_delivering: 0 },
       tenants: { total: 1, suspended: 0 },
-      backups: { state: "off", problems: [], last_backup_at: null },
+      backups: { state: "off", problems: [], last_backup_at: null, restore_to_review: null },
     };
     fakeApi({ ...me, "GET /backups": { body: off }, "GET /overview": { body: overview } });
     const { router } = renderConsole("/");
@@ -653,5 +666,113 @@ describe("backups", () => {
     expect(await screen.findByText(/Set BACKUP_S3_PREFIX/)).toBeInTheDocument();
     expect(screen.getByText("No job recorded yet")).toBeInTheDocument();
     expect(screen.getByText("not set up")).toBeInTheDocument();
+  });
+
+  it("writes the restore command for each way of restoring", () => {
+    expect(restoreCommand({ mode: "moment", at: "2026-12-17T08:30:00.000Z", keepCopy: true })).toBe(
+      "export WALG_PGP_KEY_PASSPHRASE='…'   # the private key's passphrase\n" +
+        "ops/backup/restore.sh --key backup-private.asc --to 2026-12-17T08:30:00Z",
+    );
+    expect(restoreCommand({ mode: "newest", keepCopy: false }).split("\n")[1]).toBe(
+      "ops/backup/restore.sh --key backup-private.asc --no-copy",
+    );
+    expect(restoreCommand({ mode: "dump", dump: "msgproxy-20261216T213012Z.dump", keepCopy: true }).split("\n")[1]).toBe(
+      "ops/backup/restore.sh --key backup-private.asc --dump msgproxy-20261216T213012Z.dump",
+    );
+  });
+
+  it("checks the moment against what the backups reach", async () => {
+    fakeApi({ ...me, "GET /backups": { body: healthy } });
+    renderConsole("/backups");
+    const moment = await screen.findByLabelText("Moment (your time zone)");
+    expect(screen.getByText("Choose a moment first.")).toBeInTheDocument();
+    await userEvent.type(moment, "2026-12-01T10:00:00");
+    expect(screen.getByText(/Too early: the oldest moment kept is/)).toBeInTheDocument();
+    await userEvent.clear(moment);
+    await userEvent.type(moment, "2026-12-15T10:00:00");
+    const utc = new Date("2026-12-15T10:00:00").toISOString().replace(/\.\d+Z$/, "Z");
+    expect(screen.getByLabelText("The restore command")).toHaveTextContent(`--to ${utc}`);
+    await userEvent.click(screen.getByLabelText(/From a daily dump/));
+    await userEvent.selectOptions(screen.getByLabelText("Dump"), "msgproxy-20261216T213012Z.dump");
+    await userEvent.click(screen.getByLabelText(/Keep a copy of the data/));
+    expect(screen.getByLabelText("The restore command")).toHaveTextContent(
+      "--dump msgproxy-20261216T213012Z.dump --no-copy",
+    );
+  });
+
+  it("asks the backup service for a backup and follows it", async () => {
+    let request: Backups["request"] = null;
+    const { calls } = fakeApi({
+      ...me,
+      "GET /backups": () => ({ body: { ...healthy, request } }),
+      "POST /backups/now": () => {
+        request = {
+          id: 7,
+          requested_at: healthy.at,
+          requested_by_name: "ops@example.com",
+          started_at: null,
+          finished_at: null,
+          ok: null,
+          run_id: null,
+          detail: null,
+        };
+        return { status: 202, body: { request } };
+      },
+    });
+    renderConsole("/backups");
+    await userEvent.click(await screen.findByRole("button", { name: "Back up now" }));
+    expect(await screen.findByText(/waiting for the backup service/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Backup on its way" })).toBeDisabled();
+    expect(calls.find((c) => c.method === "POST")!.headers["x-csrf-token"]).toBe("csrf-c");
+  });
+
+  it("says why a backup cannot be asked for", async () => {
+    fakeApi({
+      ...me,
+      "GET /backups": { body: healthy },
+      "POST /backups/now": { status: 409, body: { error: { code: "backup_requested", message: "x" } } },
+    });
+    renderConsole("/backups");
+    await userEvent.click(await screen.findByRole("button", { name: "Back up now" }));
+    expect(await screen.findByText(/A backup was already asked for/)).toBeInTheDocument();
+  });
+
+  it("lists what to check after a restore until someone has", async () => {
+    let current: Restored = { ...restored, backed_up_since: false };
+    const { calls } = fakeApi({
+      ...me,
+      "GET /backups": () => ({ body: { ...healthy, restored: current } }),
+      "POST /backups/restore/review": () => {
+        current = { ...current, reviewed: { at: healthy.at, by: "ops@example.com" } };
+        return { body: { restored: current } };
+      },
+    });
+    renderConsole("/backups");
+    expect(await screen.findByText(/After the restore .*: what to check/)).toBeInTheDocument();
+    expect(screen.getByText("No backup since the restore")).toBeInTheDocument();
+    expect(screen.getByText("3 waiting messages ended as unknown")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "acme" })).toHaveAttribute("href", `/tenants/${acme.id}`);
+    expect(screen.getByText(/Everyone was logged out \(5 logins\)/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "All checked" }));
+    expect(await screen.findByText(/ops@example.com went through the checklist/)).toBeInTheDocument();
+    expect(screen.queryByText(/After the restore .*: what to check/)).not.toBeInTheDocument();
+    expect(calls.filter((c) => c.method === "POST")).toHaveLength(1);
+  });
+
+  it("reminds on the overview of a restore nobody went through", async () => {
+    const overview = {
+      at: "2026-12-17T12:00:00Z",
+      queue: { queued: 0, sending: 0, due: 0, oldest_due_secs: 0 },
+      sends: { from: "2026-12-17T11:31:00Z", minutes: [], totals: {} },
+      nodes: { total: 1, open: [], disabled: [] },
+      numbers: { assigned: 0, ready: 0, not_ready: [], unassigned: 0 },
+      webhooks: { paused: 0, failing: 0, events_pending: 0, events_delivering: 0 },
+      tenants: { total: 1, suspended: 0 },
+      backups: { state: "ok", problems: [], last_backup_at: null, restore_to_review: "2026-12-16T08:00:00Z" },
+    } satisfies Overview;
+    fakeApi({ ...me, "GET /overview": { body: overview } });
+    renderConsole("/");
+    expect(await screen.findByText(/Restored from a backup/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Go through the checklist" })).toHaveAttribute("href", "/backups");
   });
 });

@@ -6639,3 +6639,111 @@ pub async fn archiver(db: &PgPool) -> sqlx::Result<Archiver> {
     .fetch_one(db)
     .await
 }
+
+/// A backup asked for in the Console.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow, serde::Serialize)]
+pub struct BackupRequest {
+    pub id: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub requested_at: OffsetDateTime,
+    pub requested_by_name: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub finished_at: Option<OffsetDateTime>,
+    pub ok: Option<bool>,
+    pub run_id: Option<i64>,
+    pub detail: Option<String>,
+}
+
+macro_rules! backup_requests {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, requested_at, requested_by_name, started_at, finished_at, ok, run_id, \
+                    detail FROM backup_requests ",
+            $rest
+        )
+    };
+}
+
+/// The newest backup asked for in the Console.
+pub async fn newest_backup_request(db: &PgPool) -> sqlx::Result<Option<BackupRequest>> {
+    sqlx::query_as(backup_requests!("ORDER BY id DESC LIMIT 1"))
+        .fetch_optional(db)
+        .await
+}
+
+/// Ends requests the backup service never took (`waited` after they were made) or never
+/// finished (`ran` after it took them): it was not running, or it restarted.
+pub async fn abandon_backup_requests(
+    conn: &mut PgConnection,
+    now: OffsetDateTime,
+    waited: time::Duration,
+    ran: time::Duration,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE backup_requests SET finished_at = $1, ok = false, \
+                detail = CASE WHEN started_at IS NULL \
+                              THEN 'the backup service did not take it' \
+                              ELSE 'the backup service did not finish it' END \
+         WHERE finished_at IS NULL \
+           AND ((started_at IS NULL AND requested_at < $1 - $2::interval) \
+                OR started_at < $1 - $3::interval)",
+    )
+    .bind(now)
+    .bind(waited)
+    .bind(ran)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
+/// Asks the backup service for a backup. `None`: one is already asked for and not finished
+/// (`backup_requests_one_open`).
+pub async fn request_backup(
+    conn: &mut PgConnection,
+    now: OffsetDateTime,
+    by_id: Option<&str>,
+    by_name: Option<&str>,
+) -> sqlx::Result<Option<BackupRequest>> {
+    sqlx::query_as(
+        "INSERT INTO backup_requests (requested_at, requested_by_id, requested_by_name) \
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING \
+         RETURNING id, requested_at, requested_by_name, started_at, finished_at, ok, run_id, \
+                   detail",
+    )
+    .bind(now)
+    .bind(by_id)
+    .bind(by_name)
+    .fetch_optional(conn)
+    .await
+}
+
+/// An ok backup that finished after `at`.
+pub async fn backed_up_since(db: &PgPool, at: OffsetDateTime) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM backup_runs WHERE kind = 'backup' AND ok AND finished_at > $1)",
+    )
+    .bind(at)
+    .fetch_one(db)
+    .await
+}
+
+/// The newest restore (`msgproxy after-restore`) in the audit log (index `audit_log_restores`).
+pub const LAST_RESTORE_SQL: &str = "SELECT id, at, tenant_id, actor_type, actor_id, actor_name, \
+        action, target_type, target_id, detail, ip, request_id FROM audit_log \
+        WHERE action = 'database.after_restore' ORDER BY id DESC LIMIT 1";
+/// The newest review of a restore, in the Console.
+pub const LAST_RESTORE_REVIEW_SQL: &str = "SELECT id, at, tenant_id, actor_type, actor_id, \
+        actor_name, action, target_type, target_id, detail, ip, request_id FROM audit_log \
+        WHERE action = 'database.restore_reviewed' ORDER BY id DESC LIMIT 1";
+
+pub async fn last_restore(db: &PgPool) -> sqlx::Result<Option<AuditRow>> {
+    sqlx::query_as(LAST_RESTORE_SQL).fetch_optional(db).await
+}
+
+pub async fn last_restore_review(db: &PgPool) -> sqlx::Result<Option<AuditRow>> {
+    sqlx::query_as(LAST_RESTORE_REVIEW_SQL)
+        .fetch_optional(db)
+        .await
+}

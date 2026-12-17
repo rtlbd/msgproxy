@@ -4,7 +4,8 @@
 #
 #   run                 the backup service: a daily base backup and dump at BACKUP_AT (UTC),
 #                       the retention, the archiver's health every 5 minutes, a test restore
-#                       every week (BACKUP_VERIFY_DAY)
+#                       every week (BACKUP_VERIFY_DAY), and a backup when one is asked for in
+#                       the Console (it looks every 30 seconds)
 #   now                 a base backup and a dump now, then the retention
 #   list                the clusters' base backups, and the dumps, in the bucket
 #   check               exit 1 when WAL archiving fails or the newest base backup is too old
@@ -253,6 +254,7 @@ INSERT INTO backup_runs (kind, started_at, finished_at, ok, cluster, base_name, 
                          dump_bytes, detail)
 VALUES (:'kind', :'started', :'finished', :'ok', nullif(:'cluster', ''), nullif(:'base', ''),
         nullif(:'dump', ''), nullif(:'bytes', '')::bigint, nullif(:'detail', ''));
+DELETE FROM backup_requests WHERE requested_at < :'finished'::timestamptz - interval '90 days';
 DELETE FROM backup_runs WHERE finished_at < :'finished'::timestamptz - interval '90 days';
 SQL
 	rm -f "$notes"
@@ -307,6 +309,35 @@ ON CONFLICT (id) DO UPDATE SET
     keep_days = EXCLUDED.keep_days, backup_at = EXCLUDED.backup_at,
     verify_day = EXCLUDED.verify_day, verify_possible = EXCLUDED.verify_possible,
     heartbeat = EXCLUDED.heartbeat, check_ok = NULL, check_detail = NULL, check_at = NULL;
+-- A backup asked for in the Console that this service took and did not finish: it restarted.
+UPDATE backup_requests SET finished_at = :'started', ok = false,
+                           detail = 'the backup service restarted during the backup'
+WHERE started_at IS NOT NULL AND finished_at IS NULL;
+SQL
+}
+
+# Whether a backup was asked for in the Console (backup_requests). Quiet when the table is not
+# there (msgproxy not yet migrated).
+asked() {
+	[ "$(psql -XAtq -c "SELECT EXISTS (SELECT FROM backup_requests WHERE started_at IS NULL)" \
+		2>/dev/null)" = t ]
+}
+
+# Takes the backups asked for in the Console, runs one, and records how it went in them.
+asked_backup() {
+	record -v at="$(stamp)" <<'SQL'
+UPDATE backup_requests SET started_at = :'at' WHERE started_at IS NULL AND finished_at IS NULL;
+SQL
+	[ "$recorded" = 1 ] || return 0
+	log "a backup was asked for in the Console"
+	job backup now
+	ok=true
+	[ "$job_status" = 0 ] || ok=false
+	record -v at="$(stamp)" -v ok="$ok" <<'SQL'
+UPDATE backup_requests
+   SET finished_at = :'at', ok = :'ok',
+       run_id = (SELECT max(id) FROM backup_runs WHERE kind = 'backup')
+ WHERE started_at IS NOT NULL AND finished_at IS NULL;
 SQL
 }
 
@@ -555,6 +586,9 @@ run() {
 				job verify verify
 			fi
 		fi
+		if asked; then
+			asked_backup
+		fi
 		if [ $(($(date -u +%s) - checked)) -ge 300 ]; then
 			checked="$(date -u +%s)"
 			if [ "$announced" = 0 ]; then
@@ -594,7 +628,7 @@ restore-pitr) restore_pitr "$@" ;;
 restore-dump) restore_dump "$@" ;;
 wal-push) wal_push "${1:?wal-push needs a path}" ;;
 *)
-	sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' >&2
+	sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 	;;
 esac

@@ -2,7 +2,8 @@
 # Backups and restores, end to end, with compose.prod.yaml and a local S3 server (moto):
 #   the first backup; a restore up to a time T (later data gone, a message queued at T ends
 #   unknown); a restore from the newest dump (a new cluster, in its own folder); the weekly
-#   test restore; the retention; and what the backup service records for the Console.
+#   test restore; the retention; and what the backup service records for the Console, and a
+#   backup asked for there.
 #
 #   pipx install 'moto[server]'                   # moto_server on PATH
 #   MSGPROXY_IMAGE=msgproxy:dev ops/backup/test/e2e.sh
@@ -99,6 +100,17 @@ grep -q 'msgproxy-.*\.dump' <<<"$(in_bucket dumps/)" || fail "no dump"
             AND base_name LIKE 'base_%' AND dump_name LIKE 'msgproxy-%.dump' AND dump_bytes > 0
             AND detail IS NULL")" = 1 ] || fail "the first backup is not recorded: $(psql_ 'TABLE backup_runs')"
 
+step "a backup asked for in the Console (a row in backup_requests) is taken within 30 seconds"
+psql_ "INSERT INTO backup_requests (requested_at, requested_by_name) VALUES (now(), 'e2e')"
+for _ in $(seq 45); do
+	[ "$(psql_ 'SELECT finished_at IS NOT NULL FROM backup_requests')" = f ] || break
+	sleep 2
+done
+[ "$(psql_ "SELECT ok AND run_id = (SELECT max(id) FROM backup_runs) FROM backup_requests")" = t ] ||
+	fail "the backup asked for was not taken: $(psql_ 'TABLE backup_requests')"
+[ "$(psql_ "SELECT count(*) FROM backup_runs WHERE kind = 'backup' AND ok")" = 2 ] ||
+	fail "no second backup: $(psql_ 'TABLE backup_runs')"
+
 step "data before T; T; data after T"
 "${C[@]}" exec -T msgproxy msgproxy tenant create before-t >/dev/null
 tid="$(psql_ "SELECT id FROM tenants WHERE name = 'before-t'")"
@@ -124,6 +136,8 @@ step "restore up to T"
 [ "$(cluster)" = "$c1" ] || fail "a restore up to T changed the cluster"
 [ "$(psql_ "SELECT actor_name FROM audit_log WHERE action = 'database.after_restore'")" = e2e ] ||
 	fail "after-restore is not in the audit log"
+[ "$(psql_ "SELECT detail->'per_tenant'->>'$tid' FROM audit_log WHERE action = 'database.after_restore'")" = 1 ] ||
+	fail "after-restore does not name the workspace whose message ended unknown"
 grep -q "^${COMPOSE_PROJECT_NAME}_pgdata_before_restore_" <<<"$(docker volume ls -q)" ||
 	fail "no copy of the data directory as it was"
 backup check

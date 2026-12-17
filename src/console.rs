@@ -115,6 +115,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/console/v1/audit-logs", get(audit_logs))
         .route("/console/v1/operators", get(operators))
         .route("/console/v1/backups", get(backups))
+        .route("/console/v1/backups/now", post(backup_now))
+        .route("/console/v1/backups/restore/review", post(review_restore))
         // Billing (phase 4).
         .merge(crate::console_billing::routes())
         // View as tenant: the App's pages a viewer reads, read-only.
@@ -364,6 +366,10 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             "state": backups.state,
             "problems": backups.problems,
             "last_backup_at": backups.last_backup.map(|b| rfc3339(b.finished_at)),
+            "restore_to_review": backups
+                .restored
+                .filter(|r| r.reviewed.is_none())
+                .map(|r| rfc3339(r.at)),
         },
     })))
 }
@@ -376,6 +382,32 @@ async fn backups(State(state): State<AppState>) -> Result<Json<crate::backups::S
     Ok(Json(
         crate::backups::status(&state.db, OffsetDateTime::now_utc()).await?,
     ))
+}
+
+/// `POST /console/v1/backups/now`: asks the backup service for a backup. It runs on the server,
+/// within 30 seconds; the request's `finished_at` and `ok` say how it went.
+async fn backup_now(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    user: User,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let op = Operator::new(&user, &ctx);
+    let request =
+        crate::backups::request_backup(&state.db, op.who(), OffsetDateTime::now_utc()).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "request": request }))))
+}
+
+/// `POST /console/v1/backups/restore/review`: an operator went through the checklist after the
+/// newest restore.
+async fn review_restore(
+    State(state): State<AppState>,
+    ctx: RequestContext,
+    user: User,
+) -> Result<Json<Value>, ApiError> {
+    let op = Operator::new(&user, &ctx);
+    let restored =
+        crate::backups::review_restore(&state.db, op.who(), OffsetDateTime::now_utc()).await?;
+    Ok(Json(json!({ "restored": restored })))
 }
 
 fn minute_of(at: OffsetDateTime) -> OffsetDateTime {

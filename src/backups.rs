@@ -10,7 +10,9 @@
 use serde::Serialize;
 use time::{Duration, OffsetDateTime};
 
-use crate::store::{self, Archiver, AuditFilter, BackupRun, BackupService};
+use crate::error::ApiError;
+use crate::ops::Who;
+use crate::store::{self, Archiver, BackupRequest, BackupRun, BackupService};
 
 /// The newest backup must be younger than this: a day and two hours, so that one missed daily
 /// backup is reported the same day.
@@ -19,6 +21,11 @@ pub const STALE_AFTER: Duration = Duration::hours(26);
 pub const VERIFY_WITHIN: Duration = Duration::days(8);
 /// Jobs shown.
 const RUNS: i64 = 30;
+/// A backup asked for in the Console that the backup service has not taken in this time (it
+/// looks every 30 seconds) is given up, and another can be asked for.
+pub const REQUEST_WAIT: Duration = Duration::minutes(10);
+/// One it took but has not finished in this time (it restarted on the way) is given up too.
+pub const REQUEST_RUN: Duration = Duration::hours(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -224,7 +231,7 @@ pub struct Window {
     pub to: OffsetDateTime,
 }
 
-/// The last `msgproxy after-restore`, from the audit log.
+/// The last `msgproxy after-restore`, from the audit log, and what is left to check after it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Restored {
     #[serde(with = "time::serde::rfc3339")]
@@ -233,6 +240,149 @@ pub struct Restored {
     pub messages_unknown: i64,
     pub tenants: i64,
     pub logins_ended: i64,
+    /// The newest message, audit record or payment the restored database held: roughly where
+    /// the backup ends. `null` for a restore made by an older msgproxy.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub data_until: Option<OffsetDateTime>,
+    /// The workspaces whose waiting messages ended `unknown`, most first.
+    pub per_tenant: Vec<RestoredTenant>,
+    /// Whether a backup succeeded after it (restore.sh takes one).
+    pub backed_up_since: bool,
+    /// An operator went through the checklist in the Console.
+    pub reviewed: Option<Review>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RestoredTenant {
+    pub tenant_id: uuid::Uuid,
+    /// `null` once the tenant is gone.
+    pub name: Option<String>,
+    pub messages: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Review {
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+    pub by: Option<String>,
+}
+
+/// The newest restore, with its review.
+pub async fn restored(db: &sqlx::PgPool) -> sqlx::Result<Option<Restored>> {
+    let Some(r) = store::last_restore(db).await? else {
+        return Ok(None);
+    };
+    let detail = &r.detail.0;
+    let n = |k: &str| detail.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    let mut per_tenant: Vec<(uuid::Uuid, i64)> = detail
+        .get("per_tenant")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((k.parse().ok()?, v.as_i64()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    per_tenant.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let ids: Vec<uuid::Uuid> = per_tenant.iter().map(|(id, _)| *id).collect();
+    let names = store::tenant_names(db, &ids).await?;
+    let reviewed = store::last_restore_review(db)
+        .await?
+        .filter(|v| v.id > r.id)
+        .map(|v| Review {
+            at: v.at,
+            by: v.actor_name,
+        });
+    Ok(Some(Restored {
+        at: r.at,
+        by: r.actor_name.clone(),
+        messages_unknown: n("messages_unknown"),
+        tenants: n("tenants"),
+        logins_ended: n("logins_ended"),
+        data_until: detail
+            .get("data_until")
+            .and_then(|v| v.as_str())
+            .and_then(|t| {
+                OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+            }),
+        per_tenant: per_tenant
+            .into_iter()
+            .map(|(tenant_id, messages)| RestoredTenant {
+                tenant_id,
+                name: names.get(&tenant_id).cloned(),
+                messages,
+            })
+            .collect(),
+        backed_up_since: store::backed_up_since(db, r.at).await?,
+        reviewed,
+    }))
+}
+
+/// An operator went through the checklist after the newest restore: the Console stops asking.
+pub async fn review_restore(
+    db: &sqlx::PgPool,
+    who: Who<'_>,
+    now: OffsetDateTime,
+) -> Result<Restored, ApiError> {
+    let restore = restored(db).await?;
+    let Some(restore) = restore.filter(|r| r.reviewed.is_none()) else {
+        return Err(ApiError::conflict(
+            "not_restored",
+            "there is no restore left to review",
+        ));
+    };
+    let mut tx = db.begin().await?;
+    who.record(
+        None,
+        "database.restore_reviewed",
+        None,
+        serde_json::json!({ "after_restore_at": restore.at.format(
+            &time::format_description::well_known::Rfc3339).ok() }),
+        now,
+    )
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(restored(db).await?.unwrap_or(restore))
+}
+
+/// Asks the backup service for a backup now ("Back up now"). It takes the request within 30
+/// seconds and records how it went in the request.
+pub async fn request_backup(
+    db: &sqlx::PgPool,
+    who: Who<'_>,
+    now: OffsetDateTime,
+) -> Result<BackupRequest, ApiError> {
+    let service = store::backup_service(db).await?;
+    if !service.is_some_and(|s| !s.bucket.is_empty()) {
+        return Err(ApiError::conflict(
+            "backups_off",
+            "backups are not set up, or the backup service has not started: nothing would take \
+             the backup",
+        ));
+    }
+    let mut tx = db.begin().await?;
+    store::abandon_backup_requests(&mut tx, now, REQUEST_WAIT, REQUEST_RUN).await?;
+    let (_, by_id, by_name) = who.actor.columns();
+    let Some(request) = store::request_backup(&mut tx, now, by_id.as_deref(), by_name).await?
+    else {
+        return Err(ApiError::conflict(
+            "backup_requested",
+            "a backup was already asked for and has not finished",
+        ));
+    };
+    let id = request.id.to_string();
+    who.record(
+        None,
+        "backup.request",
+        Some(("backup_request", &id)),
+        serde_json::json!({}),
+        now,
+    )
+    .write(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(request)
 }
 
 /// Everything the Backups page shows.
@@ -252,6 +402,8 @@ pub struct Status {
     /// The newest jobs, newest first.
     pub runs: Vec<BackupRun>,
     pub restored: Option<Restored>,
+    /// The newest backup asked for in the Console.
+    pub request: Option<BackupRequest>,
 }
 
 pub async fn status(db: &sqlx::PgPool, now: OffsetDateTime) -> sqlx::Result<Status> {
@@ -292,27 +444,7 @@ pub async fn status(db: &sqlx::PgPool, now: OffsetDateTime) -> sqlx::Result<Stat
         });
     }
 
-    let restored = store::list_audit(
-        db,
-        &AuditFilter {
-            action: Some("database.after_restore".into()),
-            ..AuditFilter::default()
-        },
-        1,
-    )
-    .await?
-    .into_iter()
-    .next()
-    .map(|r| {
-        let n = |k: &str| r.detail.0.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-        Restored {
-            at: r.at,
-            by: r.actor_name.clone(),
-            messages_unknown: n("messages_unknown"),
-            tenants: n("tenants"),
-            logins_ended: n("logins_ended"),
-        }
-    });
+    let restored = restored(db).await?;
 
     Ok(Status {
         at: now,
@@ -326,6 +458,7 @@ pub async fn status(db: &sqlx::PgPool, now: OffsetDateTime) -> sqlx::Result<Stat
         window,
         runs: store::backup_runs(db, RUNS).await?,
         restored,
+        request: store::newest_backup_request(db).await?,
     })
 }
 

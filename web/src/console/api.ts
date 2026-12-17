@@ -256,7 +256,13 @@ export interface Overview {
   numbers: { assigned: number; ready: number; not_ready: SessionInfo[]; unassigned: number };
   webhooks: { paused: number; failing: number; events_pending: number; events_delivering: number };
   tenants: { total: number; suspended: number };
-  backups: { state: BackupState; problems: BackupProblem[]; last_backup_at: string | null };
+  backups: {
+    state: BackupState;
+    problems: BackupProblem[];
+    last_backup_at: string | null;
+    /** A restore no operator has gone through the checklist of yet. */
+    restore_to_review: string | null;
+  };
 }
 
 /** `off`: not set up; `failing`: a restore would lose data or fail; `warning`: see to it. */
@@ -319,13 +325,52 @@ export interface Backups {
   last_verify: BackupRun | null;
   window: { from: string; to: string } | null;
   runs: BackupRun[];
-  restored: {
-    at: string;
-    by: string | null;
-    messages_unknown: number;
-    tenants: number;
-    logins_ended: number;
-  } | null;
+  restored: Restored | null;
+  request: BackupRequest | null;
+}
+
+/** The newest `msgproxy after-restore`, and what is left to check after it. */
+export interface Restored {
+  at: string;
+  by: string | null;
+  messages_unknown: number;
+  tenants: number;
+  logins_ended: number;
+  data_until: string | null;
+  per_tenant: { tenant_id: string; name: string | null; messages: number }[];
+  backed_up_since: boolean;
+  reviewed: { at: string; by: string | null } | null;
+}
+
+/** A backup asked for in the Console ("Back up now"). */
+export interface BackupRequest {
+  id: number;
+  requested_at: string;
+  requested_by_name: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  ok: boolean | null;
+  run_id: number | null;
+  detail: string | null;
+}
+
+export interface RestorePlan {
+  mode: "moment" | "newest" | "dump";
+  /** RFC 3339, UTC: with `moment`. */
+  at?: string;
+  /** A dump's name, or `latest`: with `dump`. */
+  dump?: string;
+  /** Keep a copy of the data directory as it is now (the default). */
+  keepCopy: boolean;
+}
+
+/** The command that restores as planned, for the server (docs/operations.md, "Restoring"). */
+export function restoreCommand(plan: RestorePlan): string {
+  const args = ["ops/backup/restore.sh", "--key", "backup-private.asc"];
+  if (plan.mode === "moment" && plan.at) args.push("--to", plan.at.replace(/\.\d+Z$/, "Z"));
+  if (plan.mode === "dump") args.push("--dump", plan.dump || "latest");
+  if (!plan.keepCopy) args.push("--no-copy");
+  return `export WALG_PGP_KEY_PASSPHRASE='…'   # the private key's passphrase\n${args.join(" ")}`;
 }
 
 export interface TroubledEndpoint {
@@ -384,6 +429,8 @@ export const consoleApi = {
   },
   overview: () => api.request<Overview>("GET", "/overview"),
   backups: () => api.request<Backups>("GET", "/backups"),
+  backupNow: () => api.request<{ request: BackupRequest }>("POST", "/backups/now"),
+  reviewRestore: () => api.request<{ restored: Restored }>("POST", "/backups/restore/review"),
 
   tenants: async () => (await api.request<{ tenants: Tenant[] }>("GET", "/tenants")).tenants,
   tenant: (id: string) => api.request<TenantPage>("GET", `/tenants/${enc(id)}`),

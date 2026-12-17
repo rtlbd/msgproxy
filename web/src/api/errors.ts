@@ -98,6 +98,10 @@ const MESSAGES: Record<string, string> = {
   default_plan: "The default plan cannot be deleted: new workspaces start on it.",
   plan_in_use: "Workspaces are on this plan. Move them to another plan first.",
   not_suspended: "Suspend the workspace first; only a suspended workspace can be deleted.",
+  backups_off:
+    "Backups are not set up, or the backup service has not started, so nothing would take the backup.",
+  backup_requested: "A backup was already asked for and has not finished. Wait for it.",
+  not_restored: "There is no restore left to review.",
   confirmation: "Type the workspace's short name exactly to confirm.",
   invalid_reason: "Keep the reason under 500 characters.",
   invalid_node: "The node's settings are not valid.",
