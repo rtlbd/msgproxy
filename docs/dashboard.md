@@ -146,8 +146,19 @@ production); one workspace has several users. This is the "projects" of the M4 l
   and deleting the workspace (owner only, typed confirmation, a grace period; see
   [below](#retention-export-and-deletion)).
 
-### Help
-- Links to the API reference and a quick start with the workspace's own base URL filled in.
+### API docs
+- Every member's page (`/w/{id}/api`): a quick start and every client route of [api.md](api.md),
+  each with its fields, an example answer and the errors worth handling, and examples in curl,
+  Go, Rust and PHP. The examples carry the workspace's own API address (`app.api_url`), its
+  numbers and pools, and, for developers, its webhook URL. Routes for adding numbers show only
+  when the plan allows it. A section on checking webhook signatures, with code in each language.
+- **The key in the examples.** "Open API docs with this key" on a new key, or pasting a key,
+  fills it into every example. A key is shown once and stored as a hash, so an existing key's
+  "Docs" button can only name it and ask for it to be pasted (a key that does not start with
+  its prefix is refused). The key stays in the tab's memory: never in the URL, history state,
+  storage or a request to msgproxy; reloading, logging in or out forgets it. On screen it is
+  masked, the Copy buttons copy it whole.
+- A test fails when api.md documents a route the page does not have.
 
 ## What the Console has (v1)
 

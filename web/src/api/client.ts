@@ -41,6 +41,7 @@ import type {
   User,
   Workspace,
 } from "./types";
+import { forgetAllKeys } from "../lib/heldKey";
 
 export const BASE = "/app/v1";
 
@@ -200,6 +201,7 @@ export class Client {
       return { kind: "two_factor", challenge: answer.challenge, expires_in: answer.expires_in };
     }
     this.csrf = answer.csrf_token;
+    forgetAllKeys();
     return { kind: "logged_in", user: answer.user, csrf_token: answer.csrf_token };
   }
 
@@ -210,17 +212,20 @@ export class Client {
       { challenge, code: code.trim() },
     );
     this.csrf = answer.csrf_token;
+    forgetAllKeys();
     return { kind: "logged_in", user: answer.user, csrf_token: answer.csrf_token };
   }
 
   async logout() {
     await this.request<void>("POST", "/logout");
     this.csrf = null;
+    forgetAllKeys();
   }
 
   async logoutEverywhere() {
     await this.request<void>("POST", "/logout/everywhere");
     this.csrf = null;
+    forgetAllKeys();
   }
 
   forgotPassword(email: string) {

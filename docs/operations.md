@@ -591,7 +591,7 @@ key and instance, outside the request: it never holds up `/v1`. It can lag by a 
 The dashboard's pages are a single-page application in `web/` (TypeScript, React, Vite,
 Tailwind CSS, TanStack Query): sign-up, verification, login with two-factor, password reset,
 account settings, workspaces, members and invitations, and each workspace's overview, numbers,
-messages, inbound messages, test sends, API keys, webhook, usage and audit log. It is built to static files; there is no
+messages, inbound messages, test sends, API keys, API docs, webhook, usage and audit log. It is built to static files; there is no
 Node server in production. It needs nothing but `/app/v1` on the same origin.
 
 **Develop.** Node 22 or later:

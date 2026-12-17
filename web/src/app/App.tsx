@@ -4,6 +4,7 @@ import { Link, Outlet, RouterProvider, createBrowserRouter, type RouteObject } f
 import { AuthLayout } from "./AuthLayout";
 import { RequireLogin } from "./Shell";
 import { AccountPage } from "./pages/account";
+import { ApiDocsPage } from "./pages/apidocs";
 import {
   ForgotPasswordPage,
   LoginPage,
@@ -65,6 +66,7 @@ export const routes: RouteObject[] = [
           { path: "/w/:workspaceId/inbound", element: <InboundPage /> },
           { path: "/w/:workspaceId/send", element: <SendPage /> },
           { path: "/w/:workspaceId/keys", element: <ApiKeysPage /> },
+          { path: "/w/:workspaceId/api", element: <ApiDocsPage /> },
           { path: "/w/:workspaceId/webhook", element: <WebhookPage /> },
           { path: "/w/:workspaceId/usage", element: <UsagePage /> },
           { path: "/w/:workspaceId/audit", element: <AuditPage /> },

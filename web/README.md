@@ -17,10 +17,10 @@ npm run licenses && npm run typecheck && npm run lint && npm test && npm run bui
 | | |
 |---|---|
 | `src/api` | The `/app/v1` client (CSRF, errors; `configure` points it elsewhere), its error messages, TanStack Query hooks |
-| `src/app` | Routes, the frame (`Shell`, `AuthLayout`) and the pages |
+| `src/app` | Routes, the frame (`Shell`, `AuthLayout`) and the pages; `apidocs/` holds the API docs' routes and their examples in curl, Go, Rust and PHP |
 | `src/console` | The Console: its client (the App's, pointed at `/console/v1`), routes, frame and pages |
 | `src/ui` | Buttons, fields, notices, panels, the dialog, the mark |
-| `src/lib` | Tokens from the URL fragment, the invitation kept across sign-up |
+| `src/lib` | Tokens from the URL fragment, the invitation kept across sign-up, the API key the docs hold in memory |
 
 Developing against a local msgproxy and deploying behind nginx:
 [docs/operations.md](../docs/operations.md#the-app-web).

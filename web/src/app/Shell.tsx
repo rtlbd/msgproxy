@@ -246,6 +246,7 @@ function Rail({ me, open, onClose }: { me: Me; open: boolean; onClose: () => voi
                 <RailLink to={`/w/${current.id}/webhook`}>Webhook</RailLink>
               </>
             )}
+            <RailLink to={`/w/${current.id}/api`}>API docs</RailLink>
             <RailLink to={`/w/${current.id}/usage`}>Usage</RailLink>
             {atLeast(current.role, "developer") && <RailLink to={`/w/${current.id}/audit`}>Audit log</RailLink>}
           </ul>

@@ -234,8 +234,8 @@ export function useApiKeys(id: string) {
   return useQuery({ queryKey: keys.apiKeys(id), queryFn: () => api.apiKeys(id) });
 }
 
-export function useWebhook(id: string) {
-  return useQuery({ queryKey: keys.webhook(id), queryFn: () => api.webhook(id) });
+export function useWebhook(id: string, enabled = true) {
+  return useQuery({ queryKey: keys.webhook(id), queryFn: () => api.webhook(id), enabled });
 }
 
 export function useDeliveries(id: string, success?: boolean) {
