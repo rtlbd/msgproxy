@@ -11,6 +11,7 @@ pub mod app_api;
 pub mod app_billing;
 pub mod app_core;
 pub mod app_data;
+pub mod app_legal;
 pub mod audit;
 pub mod auth;
 pub mod backups;

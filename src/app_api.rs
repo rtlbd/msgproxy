@@ -124,6 +124,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .merge(private)
         // The public pricing, and the printable invoice's stylesheet and script.
         .merge(crate::app_billing::public_routes())
+        // The facts the privacy policy and the terms state.
+        .merge(crate::app_legal::public_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             accounts::same_origin,

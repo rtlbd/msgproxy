@@ -21,7 +21,7 @@ use common::{Harness, harness_with};
 use msgproxy::audit::Actor;
 use msgproxy::billing;
 use msgproxy::ops::{self, LimitArg, PlanChange, PriceChange, Who};
-use msgproxy::totp;
+use msgproxy::{store, totp};
 
 const SECRET_KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const CONSOLE_URL: &str = "https://console.example.com";
@@ -1298,6 +1298,71 @@ async fn the_pricing_is_public_and_shows_only_public_plans(db: PgPool) {
         ])
     );
     assert!(!plans.iter().any(|p| p["name"] == "secret"));
+}
+
+// ---- the privacy policy and the terms -----------------------------------------------------------
+
+#[sqlx::test]
+async fn the_legal_pages_are_told_who_runs_the_service_and_how_long_what_is_kept(db: PgPool) {
+    let b = billing_harness(db, "").await;
+    let (status, body) = Browser::default().get(&b.h, "/app/v1/legal").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Without [legal], the invoices' seller runs the service; nobody is named to write to.
+    assert_eq!(body["operator"], "Rtl Ltd");
+    assert_eq!(body["address"], "House 1, Road 2\nDhaka");
+    assert_eq!(body["contact_email"], Value::Null);
+    assert_eq!(body["jurisdiction"], Value::Null);
+    assert_eq!(body["payments"], json!(["SSLCommerz", "Stripe"]));
+    assert_eq!(body["trial_days"], 14);
+    assert_eq!(body["deletion_grace_days"], 7);
+    assert_eq!(body["export_link_hours"], 24);
+    assert_eq!(body["audit_days"], 365);
+    assert_eq!(body["events_days"], 30);
+    assert_eq!(body["emails_days"], 30);
+    assert_eq!(
+        body["backup_days"],
+        Value::Null,
+        "no backup service: no copies"
+    );
+    // Public plans only, with how long each keeps message texts (null: as long as it exists).
+    store::set_plan_retention(&b.h.state.db, "pro", Some(90))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO backup_service (started_at, bucket, keep_days, backup_at, verify_day, \
+                                     verify_possible, heartbeat) \
+         VALUES (now(), 's3://b/p', 7, '21:30', 7, false, false)",
+    )
+    .execute(&b.h.state.db)
+    .await
+    .unwrap();
+    let (_, body) = Browser::default().get(&b.h, "/app/v1/legal").await;
+    let plans = body["plans"].as_array().unwrap();
+    assert!(
+        plans.contains(&json!({ "name": "pro", "texts_kept_days": 90 })),
+        "{body}"
+    );
+    assert!(plans.contains(&json!({ "name": "default", "texts_kept_days": null })));
+    assert!(!plans.iter().any(|p| p["name"] == "secret"));
+    assert_eq!(body["backup_days"], 7);
+}
+
+#[sqlx::test]
+async fn the_legal_section_names_the_operator_and_where_to_write(db: PgPool) {
+    let b = billing_harness(
+        db,
+        "[legal]\noperator = \"Routes Bangladesh Ltd\"\n\
+         contact_email = \"privacy@rtl.example\"\njurisdiction = \"Bangladesh\"\n",
+    )
+    .await;
+    let (_, body) = Browser::default().get(&b.h, "/app/v1/legal").await;
+    assert_eq!(body["operator"], "Routes Bangladesh Ltd");
+    assert_eq!(
+        body["address"], "House 1, Road 2\nDhaka",
+        "still the seller's"
+    );
+    assert_eq!(body["contact_email"], "privacy@rtl.example");
+    assert_eq!(body["jurisdiction"], "Bangladesh");
 }
 
 // ---- the Console --------------------------------------------------------------------------------

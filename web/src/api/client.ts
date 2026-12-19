@@ -14,6 +14,7 @@ import type {
   Invoice,
   Payment,
   PlanChangeResult,
+  Legal,
   Pricing,
   Subscription,
   AuditPage,
@@ -493,6 +494,10 @@ export class Client {
 
   pricing() {
     return this.request<Pricing>("GET", "/pricing");
+  }
+
+  legal() {
+    return this.request<Legal>("GET", "/legal");
   }
 
   billing(id: string) {

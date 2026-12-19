@@ -13,6 +13,7 @@ import {
   VerifyEmailPage,
 } from "./pages/auth";
 import { BillingPage, PricingPage } from "./pages/billing";
+import { PrivacyPage, TermsPage } from "./pages/legal";
 import { DataPage } from "./pages/data";
 import { ApiKeysPage, AuditPage, UsagePage, WebhookPage } from "./pages/developer";
 import { InvitationPage } from "./pages/invitation";
@@ -53,6 +54,8 @@ export const routes: RouteObject[] = [
       { path: "/reset-password", element: <ResetPasswordPage /> },
       { path: "/invitation", element: <InvitationPage /> },
       { path: "/pricing", element: <PricingPage /> },
+      { path: "/privacy", element: <PrivacyPage /> },
+      { path: "/terms", element: <TermsPage /> },
       {
         element: <RequireLogin />,
         children: [

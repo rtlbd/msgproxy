@@ -473,6 +473,27 @@ No login. The public plans with their prices, for the pricing page (`/pricing` i
 
 `trial_days` and `trial_plan` are `null` while billing is off.
 
+### `GET /app/v1/legal`
+
+No login. What the privacy policy and the terms (`/privacy` and `/terms` in the App) state about
+this deployment:
+
+```json
+{"service": "msgproxy", "operator": "Example Ltd", "address": "House 1, Road 2, Dhaka",
+ "contact_email": "privacy@example.com", "jurisdiction": "Bangladesh",
+ "session_days": 30, "deletion_grace_days": 7, "export_link_hours": 24,
+ "audit_days": 365, "events_days": 30, "emails_days": 30, "backup_days": 7,
+ "trial_days": 14, "payments": ["SSLCommerz", "Stripe"],
+ "plans": [{"name": "default", "texts_kept_days": null}, {"name": "pro", "texts_kept_days": 90}]}
+```
+
+`operator`, `address`, `contact_email` and `jurisdiction` come from `[legal]` (the first two
+default to `billing.seller_name` and `billing.seller_address`) and are `null` when unset. A
+`*_days` of `null` means kept for as long as the workspace: `audit_days` and `events_days` when
+their retention is 0, `texts_kept_days` for a plan without `retention_days`. `backup_days` is
+`null` while no backup bucket is configured; `trial_days` is `null` and `payments` empty while
+billing is off. `plans` lists the public plans.
+
 ## Data
 
 How long a workspace keeps message texts, its exports, and deleting it. The jobs behind these
