@@ -34,6 +34,7 @@ export const keys = {
   data: (id: string) => ["workspace", id, "data"] as const,
   payment: (id: string, paymentId: string) => ["workspace", id, "payment", paymentId] as const,
   pricing: ["pricing"] as const,
+  legal: ["legal"] as const,
   audit: (id: string, filters: { action?: string; actor_type?: string }) =>
     ["workspace", id, "audit", filters] as const,
 };
@@ -165,6 +166,10 @@ export function useBilling(id: string) {
 
 export function usePricing() {
   return useQuery({ queryKey: keys.pricing, queryFn: () => api.pricing(), staleTime: 5 * 60_000 });
+}
+
+export function useLegal() {
+  return useQuery({ queryKey: keys.legal, queryFn: () => api.legal(), staleTime: 60 * 60_000 });
 }
 
 /** A payment after the provider sent the person back: asked again until it is settled. */

@@ -29,7 +29,7 @@ const PURGE_EVERY: Duration = Duration::from_secs(600);
 /// Expired tokens are kept this long, so that a late click says "expired", not "unknown".
 const KEEP_EXPIRED_TOKENS: time::Duration = time::Duration::days(7);
 /// Sent and failed e-mails (without their bodies) are kept this long.
-const KEEP_EMAILS: time::Duration = time::Duration::days(30);
+pub const KEEP_EMAILS: time::Duration = time::Duration::days(30);
 
 /// Where e-mail goes.
 pub enum Mailer {

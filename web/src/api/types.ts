@@ -545,6 +545,31 @@ export interface Checkout {
   invoice: Invoice;
 }
 
+/** What the privacy policy and the terms state about this deployment (`GET /legal`). */
+export interface Legal {
+  service: string;
+  /** Who runs the service; null when the configuration does not name them. */
+  operator: string | null;
+  address: string | null;
+  contact_email: string | null;
+  /** Whose law governs the terms, e.g. "Bangladesh". */
+  jurisdiction: string | null;
+  session_days: number;
+  deletion_grace_days: number;
+  export_link_hours: number;
+  /** null: kept as long as the workspace. */
+  audit_days: number | null;
+  events_days: number | null;
+  emails_days: number;
+  /** null: no backups are taken. */
+  backup_days: number | null;
+  /** null: billing is off. */
+  trial_days: number | null;
+  payments: string[];
+  /** texts_kept_days null: kept as long as the workspace. */
+  plans: { name: string; texts_kept_days: number | null }[];
+}
+
 export interface Pricing {
   plans: PlanOffer[];
   trial_days: number | null;

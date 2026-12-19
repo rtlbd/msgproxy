@@ -53,6 +53,8 @@ pub struct Config {
     pub billing: BillingConfig,
     #[serde(default)]
     pub data: DataConfig,
+    #[serde(default)]
+    pub legal: LegalConfig,
     /// The URL nodes reach msgproxy at, e.g. `https://msgproxy.internal` (no path). When set,
     /// msgproxy registers its webhook on every session a tenant uses.
     #[serde(default)]
@@ -67,6 +69,45 @@ pub struct Config {
     pub trusted_proxy_hops: usize,
     #[serde(default)]
     pub nodes: Vec<NodeConfig>,
+}
+
+/// Who runs the service, as the App's privacy policy and terms (`/privacy`, `/terms`) name it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LegalConfig {
+    /// The company or person that runs the service. Default: `billing.seller_name`.
+    pub operator: Option<String>,
+    /// Its postal address. Default: `billing.seller_address`.
+    pub address: Option<String>,
+    /// Where people write about their data and the terms.
+    pub contact_email: Option<String>,
+    /// Whose laws govern the terms and whose courts settle disputes, e.g. `Bangladesh`.
+    pub jurisdiction: Option<String>,
+}
+
+impl LegalConfig {
+    fn check(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("operator", &self.operator),
+            ("address", &self.address),
+            ("contact_email", &self.contact_email),
+            ("jurisdiction", &self.jurisdiction),
+        ] {
+            if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                return Err(format!(
+                    "legal.{name} must not be empty; leave it out instead"
+                ));
+            }
+        }
+        if let Some(email) = &self.contact_email
+            && email.parse::<lettre::Address>().is_err()
+        {
+            return Err(format!(
+                "legal.contact_email {email:?} is not an e-mail address"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1129,6 +1170,9 @@ impl Config {
         if let Err(reason) = self.data.check() {
             return bad(reason);
         }
+        if let Err(reason) = self.legal.check() {
+            return bad(reason);
+        }
         let meta = &self.meta_cloud;
         if !is_api_version(&meta.api_version) {
             return bad("meta_cloud.api_version must look like v25.0".into());
@@ -1910,6 +1954,30 @@ mod tests {
             ok.validate().unwrap_or_else(|e| panic!("{url}: {e}"));
         }
         assert_eq!(c.nodes[0].timeout_secs, default_node_timeout());
+    }
+
+    #[test]
+    fn the_legal_section_is_optional_but_checked() {
+        let with = |extra: &str| {
+            let c = Config::parse(&format!("{MINIMAL}\n{extra}")).unwrap();
+            c.validate().map(|()| c).map_err(|e| e.to_string())
+        };
+        let none = with("").unwrap();
+        assert!(none.legal.contact_email.is_none());
+        let set = with(
+            "[legal]\noperator = \"Rtl Ltd\"\ncontact_email = \"privacy@rtl.example\"\n\
+             jurisdiction = \"Bangladesh\"\n",
+        )
+        .unwrap();
+        assert_eq!(set.legal.jurisdiction.as_deref(), Some("Bangladesh"));
+        let err = with("[legal]\ncontact_email = \"not an address\"\n").unwrap_err();
+        assert!(err.contains("legal.contact_email"), "{err}");
+        let err = with("[legal]\noperator = \"  \"\n").unwrap_err();
+        assert!(err.contains("legal.operator must not be empty"), "{err}");
+        assert!(
+            Config::parse(&format!("{MINIMAL}\n[legal]\ncompany = \"x\"\n")).is_err(),
+            "unknown keys"
+        );
     }
 
     #[test]

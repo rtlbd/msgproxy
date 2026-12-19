@@ -19,7 +19,7 @@ import type {
   Workspace,
   WorkspaceBilling,
 } from "../../api/types";
-import { Wordmark } from "../../ui/brand";
+import { PublicLayout } from "../PublicLayout";
 import {
   Button,
   ConfirmDialog,
@@ -806,20 +806,7 @@ export function PricingPage() {
   const plans = p?.plans ?? [];
   const intervals = (["month", "year"] as const).filter((i) => plans.some((x) => x.prices.some((y) => y.interval === i)));
   return (
-    <div className="min-h-dvh">
-      <header className="bg-bottle px-5 py-5 text-leaf sm:px-10">
-        <div className="mx-auto flex max-w-[64rem] items-center justify-between gap-4">
-          <Link to="/" className="rounded">
-            <Wordmark />
-          </Link>
-          <nav className="flex gap-4 text-[0.95rem]">
-            <Link to="/login" className="rounded px-1 font-semibold">
-              Log in
-            </Link>
-          </nav>
-        </div>
-      </header>
-      <main className="mx-auto max-w-[64rem] px-5 py-10 sm:px-10">
+    <PublicLayout wide>
         <h1 className="text-[2.4rem] font-bold sm:text-[3rem]">Pricing</h1>
         <p className="mt-2 max-w-[60ch] text-moss">
           {p?.trial_days
@@ -856,8 +843,7 @@ export function PricingPage() {
             )}
           </>
         )}
-      </main>
-    </div>
+    </PublicLayout>
   );
 }
 

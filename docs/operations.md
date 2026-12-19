@@ -645,6 +645,24 @@ With Compose:
 
 A new build of the App is a new `web/dist`; nginx serves it at once, without a restart.
 
+**The privacy policy and the terms.** The App has both, at `/privacy` and `/terms`, linked from
+sign-up (which states that creating an account accepts them), from every page before logging in
+and from the pricing page. The text is fixed in `web/src/app/pages/legal.tsx`; the facts that
+differ between deployments come from `GET /app/v1/legal`: who runs the service and where to
+write (`[legal]` in `config.toml`), how long messages, events, the audit log, logins, e-mails,
+exports and backups are kept (the retention settings and each public plan's `retention_days`),
+the trial and the payment providers. Change a retention and the pages follow.
+
+Before launch:
+
+1. Set `[legal]`: at least `operator`, `contact_email` and `jurisdiction`
+   ([config.example.toml](../config.example.toml)). Unset, the pages say "the operator of
+   msgproxy" and give no address to write to.
+2. Have a lawyer review the text for your jurisdiction and your customers' (Bangladesh's data
+   protection law, the GDPR for customers in the EU, …). It is written from what msgproxy does,
+   not as legal advice. Edit `legal.tsx` and its `LEGAL_UPDATED` date together; the policy
+   promises an e-mail before a change that matters takes effect.
+
 ## The Console
 
 The operator Console ([console-api.md](console-api.md)) does from a browser what the CLI does:

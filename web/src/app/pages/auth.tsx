@@ -82,6 +82,17 @@ export function SignupPage() {
             <Input {...p} type="password" autoComplete="new-password" required minLength={10} maxLength={128} value={password} onChange={(e) => setPassword(e.target.value)} />
           )}
         </Field>
+        <p className="text-sm text-moss">
+          By creating an account you accept the{" "}
+          <Link className="font-semibold text-bottle underline underline-offset-4" to="/terms">
+            Terms of service
+          </Link>{" "}
+          and the{" "}
+          <Link className="font-semibold text-bottle underline underline-offset-4" to="/privacy">
+            Privacy policy
+          </Link>
+          .
+        </p>
         <Button type="submit" busy={signup.isPending}>
           Create account
         </Button>

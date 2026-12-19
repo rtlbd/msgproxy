@@ -4,6 +4,7 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { Route, Wordmark } from "../ui/brand";
+import { LegalLinks } from "./PublicLayout";
 
 export function AuthLayout({
   title,
@@ -39,6 +40,7 @@ export function AuthLayout({
           {intro && <div className="mt-2 text-moss">{intro}</div>}
           <div className="mt-7">{children}</div>
           {footer && <div className="mt-8 border-t border-line pt-5 text-[0.95rem]">{footer}</div>}
+          <LegalLinks />
         </div>
       </main>
     </div>

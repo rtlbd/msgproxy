@@ -185,6 +185,15 @@ per_poll = 5
 # live = false
 # tolerance_secs = 300                   # how old a webhook's signature may be
 
+# Who runs the service, as the App's privacy policy and terms (/privacy, /terms) name it. Every
+# key is optional; set them before launch. The pages take how long what is kept from the rest
+# of this file and from the plans, so they always state what msgproxy does.
+# [legal]
+# operator = "Example Ltd"               # default: billing.seller_name
+# address = "House 1, Road 2, Dhaka"     # default: billing.seller_address
+# contact_email = "privacy@example.com"  # where people write about their data
+# jurisdiction = "Bangladesh"            # whose law governs the terms
+
 # One block per wa-gateway node. REQUIRED to send anything.
 [[nodes]]
 name = "node-1"                          # stable id; sessions are keyed by it
